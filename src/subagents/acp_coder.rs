@@ -1,0 +1,526 @@
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail, ensure};
+use tokio::process::Command;
+use tokio_util::sync::CancellationToken;
+use tracing::info;
+
+use super::providers::validate_auth_path_isolation;
+use crate::config::{AcpCoderConfig, AgentConfig, MemoryConfig, WorkerModelConfig, expand_tilde};
+
+/// Sandbox coding adapter delegating heavy repository edits to `codex -a never exec ...`
+/// with Git worktree isolation, isolated `CODEX_HOME`, and `CancellationToken` kill-on-cancel.
+#[derive(Clone, Debug)]
+pub struct AcpCoderRunner {
+    cfg: AcpCoderConfig,
+    memory_root: PathBuf,
+    service_auth: PathBuf,
+    db_path: PathBuf,
+}
+
+impl AcpCoderRunner {
+    pub fn new(cfg: AcpCoderConfig) -> Self {
+        Self::with_memory_root(cfg, MemoryConfig::default().repo_path)
+    }
+
+    pub fn with_memory_root(cfg: AcpCoderConfig, memory_root: PathBuf) -> Self {
+        Self::with_protected_paths(
+            cfg,
+            memory_root,
+            WorkerModelConfig::default().codex_auth_path,
+            AgentConfig::default().db_path,
+        )
+    }
+
+    pub fn with_protected_paths(
+        cfg: AcpCoderConfig,
+        memory_root: PathBuf,
+        service_auth: PathBuf,
+        db_path: PathBuf,
+    ) -> Self {
+        Self {
+            cfg,
+            memory_root,
+            service_auth,
+            db_path,
+        }
+    }
+
+    pub(crate) fn check_auxiliary_directory(&self, dir: &Path) -> Result<()> {
+        let protected = canonical_location(&self.memory_root)?;
+        reject_overlap(&dir.canonicalize()?, &protected)
+    }
+
+    async fn checked_workspace(
+        &self,
+        repo_path: Option<&str>,
+        memory: &Path,
+    ) -> Result<(PathBuf, Option<PathBuf>)> {
+        let selected = repo_path
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| expand_tilde(Path::new(s)))
+            .unwrap_or_else(|| expand_tilde(&self.cfg.default_workspace));
+        let workdir = selected
+            .canonicalize()
+            .with_context(|| format!("invalid acp_coder workspace {}", selected.display()))?;
+        self.check_root(&workdir, memory)?;
+
+        if !workdir
+            .ancestors()
+            .any(|parent| parent.join(".git").exists())
+        {
+            return Ok((workdir, None));
+        }
+        // A linked worktree can store its metadata outside the requested workspace.
+        let mut git = Command::new("git");
+        clear_git_overrides(&mut git);
+        let info = git
+            .current_dir(&workdir)
+            .args([
+                "rev-parse",
+                "--path-format=absolute",
+                "--show-toplevel",
+                "--absolute-git-dir",
+                "--git-common-dir",
+            ])
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output()
+            .await?;
+        ensure!(
+            info.status.success(),
+            "could not verify Git workspace boundaries"
+        );
+        let output = String::from_utf8(info.stdout)?;
+        let [root, git_dir, common_dir] = output
+            .lines()
+            .collect::<Vec<_>>()
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("unexpected Git workspace paths"))?;
+        let root = Path::new(root).canonicalize()?;
+        ensure!(
+            workdir.starts_with(&root),
+            "Git worktree does not contain the requested workspace"
+        );
+        self.check_root(&root, memory)?;
+        for dir in [git_dir, common_dir] {
+            reject_overlap(&Path::new(dir).canonicalize()?, memory)?;
+        }
+        Ok((workdir, Some(root)))
+    }
+
+    fn check_root(&self, path: &Path, memory: &Path) -> Result<()> {
+        reject_overlap(path, memory)?;
+        let roots = if self.cfg.allowed_roots.is_empty() {
+            std::slice::from_ref(&self.cfg.default_workspace)
+        } else {
+            &self.cfg.allowed_roots
+        };
+        ensure!(
+            path.is_dir()
+                && roots
+                    .iter()
+                    .filter_map(|root| expand_tilde(root).canonicalize().ok())
+                    .any(|root| path.starts_with(root)),
+            "acp_coder workspace must be a directory inside an allowed root"
+        );
+        Ok(())
+    }
+
+    pub async fn execute(
+        &self,
+        task_id: &str,
+        enriched_spec: &str,
+        repo_path: Option<&str>,
+        isolated_codex_home: Option<&Path>,
+        cancel: CancellationToken,
+    ) -> Result<String> {
+        let memory = canonical_location(&self.memory_root)?;
+        let (selected, git_root) = self.checked_workspace(repo_path, &memory).await?;
+        let db = canonical_location(&self.db_path)?;
+        let worktree = match &git_root {
+            Some(root) if self.cfg.use_worktree => {
+                Some(self.create_worktree(task_id, root, &db, &memory).await?)
+            }
+            _ => None,
+        };
+        let workdir = match (&git_root, &worktree) {
+            (Some(root), Some(worktree)) => worktree.join(selected.strip_prefix(root)?),
+            _ => selected,
+        };
+        let cli_permissions = permission_profile(
+            &self.cfg.sandbox_mode,
+            &memory,
+            &self.service_auth,
+            &db,
+            git_root.as_deref().zip(worktree.as_deref()),
+        )?;
+        let output_dir = tempfile::tempdir()?;
+        self.check_auxiliary_directory(output_dir.path())?;
+        let out_file = output_dir.path().join("last-message.txt");
+
+        // IMPORTANT (`codex-cli >= 0.173`): `-a / --ask-for-approval` is a top-level option and
+        // MUST precede the `exec` subcommand (`codex -a never exec ...`).
+        let mut cmd = Command::new(&self.cfg.codex_bin);
+        clear_git_overrides(&mut cmd);
+        cmd.arg("-a")
+            .arg("never")
+            .arg("exec")
+            .arg("-C")
+            .arg(&workdir)
+            .args(["-c", r#"default_permissions="aumn_worker""#, "-c"])
+            .arg(&cli_permissions)
+            .arg("--color")
+            .arg("never")
+            .arg("-o")
+            .arg(&out_file);
+
+        cmd.arg("--ephemeral");
+        if git_root.is_none() {
+            cmd.arg("--skip-git-repo-check");
+        }
+
+        let empty_home;
+        let codex_home = match isolated_codex_home {
+            Some(path) => path,
+            None => {
+                empty_home = tempfile::tempdir()?;
+                empty_home.path()
+            }
+        };
+        self.check_auxiliary_directory(codex_home)?;
+        validate_auth_path_isolation(&codex_home.join("auth.json"))?;
+        cmd.env("CODEX_HOME", std::path::absolute(codex_home)?);
+
+        cmd.arg(enriched_spec)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        info!(
+            task_id,
+            workspace = %workdir.display(),
+            worktree = worktree.is_some(),
+            "launching acp_coder sandbox via `codex -a never exec`"
+        );
+
+        let child = cmd
+            .spawn()
+            .with_context(|| format!("failed to spawn `{}` CLI", self.cfg.codex_bin))?;
+
+        let timeout_dur = Duration::from_secs(self.cfg.timeout_secs.max(30));
+
+        let output = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                bail!("acp_coder task cancelled by user");
+            }
+            res = tokio::time::timeout(timeout_dur, child.wait_with_output()) => {
+                match res {
+                    Ok(waited) => waited.context("failed waiting for codex exec process")?,
+                    Err(_) => {
+                        bail!("acp_coder timed out after {}s", timeout_dur.as_secs());
+                    }
+                }
+            }
+        };
+
+        let last_msg = std::fs::read_to_string(&out_file).ok();
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            bail!(
+                "codex exec exited with {}: {} {}",
+                output.status,
+                stderr.trim(),
+                stdout.trim()
+            );
+        }
+
+        let mut summary = last_msg
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| String::from_utf8_lossy(&output.stdout).into_owned())
+            .trim()
+            .to_owned();
+        if summary.is_empty() {
+            summary = "编码任务已在沙箱内执行完毕（无额外文本输出）。".into();
+        }
+        if let Some(path) = worktree {
+            summary.push_str(&format!("\n\n工作树保存在 {}", path.display()));
+        }
+        Ok(summary)
+    }
+
+    async fn create_worktree(
+        &self,
+        task_id: &str,
+        root: &Path,
+        db: &Path,
+        memory: &Path,
+    ) -> Result<PathBuf> {
+        ensure!(
+            Path::new(task_id)
+                .file_name()
+                .is_some_and(|name| name == task_id),
+            "invalid task ID for worktree"
+        );
+        // Codex normally stores managed checkouts under CODEX_HOME. The service
+        // removes that directory and its access token when the process exits.
+        let parent = canonical_location(
+            &db.parent()
+                .context("invalid agent database path")?
+                .join("coder-worktrees"),
+        )?;
+        reject_overlap(&parent, memory)?;
+        std::fs::create_dir_all(&parent)?;
+        let worktree = parent.join(task_id);
+        ensure!(
+            !worktree.try_exists()?,
+            "worktree already exists: {}",
+            worktree.display()
+        );
+        let mut git = Command::new("git");
+        clear_git_overrides(&mut git);
+        let result = git
+            .current_dir(root)
+            .args([
+                "-c",
+                "core.hooksPath=/dev/null",
+                "worktree",
+                "add",
+                "--detach",
+                "--",
+            ])
+            .arg(&worktree)
+            .arg("HEAD")
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output()
+            .await?;
+        ensure!(
+            result.status.success(),
+            "could not create worktree {}: {}",
+            worktree.display(),
+            String::from_utf8_lossy(&result.stderr).trim()
+        );
+        Ok(worktree)
+    }
+
+    pub fn workspace_default(&self) -> &PathBuf {
+        &self.cfg.default_workspace
+    }
+}
+
+fn canonical_location(path: &Path) -> Result<PathBuf> {
+    let path = std::path::absolute(expand_tilde(path))?;
+    match path.canonicalize() {
+        Ok(path) => Ok(path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            ensure!(
+                std::fs::symlink_metadata(&path).is_err(),
+                "cannot resolve protected symlink"
+            );
+            let parent = path.parent().context("invalid protected path")?;
+            let name = path.file_name().context("invalid protected path")?;
+            Ok(canonical_location(parent)?.join(name))
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn reject_overlap(path: &Path, protected: &Path) -> Result<()> {
+    ensure!(
+        !path.starts_with(protected) && !protected.starts_with(path),
+        "acp_coder workspace overlaps the protected memory repository"
+    );
+    Ok(())
+}
+
+fn permission_profile(
+    mode: &str,
+    memory: &Path,
+    service_auth: &Path,
+    db: &Path,
+    worktree: Option<(&Path, &Path)>,
+) -> Result<String> {
+    let base = match mode {
+        "workspace-write" => ":workspace",
+        "read-only" => ":read-only",
+        _ => bail!("acp_coder sandbox_mode must be workspace-write or read-only"),
+    };
+    let mut paths = vec![
+        memory.to_path_buf(),
+        canonical_location(service_auth)?,
+        canonical_location(Path::new("~/.codex/auth.json"))?,
+    ];
+    if let Some(home) = std::env::var_os("CODEX_HOME").filter(|value| !value.is_empty()) {
+        paths.push(canonical_location(&PathBuf::from(home).join("auth.json"))?);
+    }
+    let db = canonical_location(db)?;
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let mut name = db.as_os_str().to_owned();
+        name.push(suffix);
+        paths.push(canonical_location(Path::new(&name))?);
+    }
+    if let Some((root, checkout)) = worktree {
+        let copies = paths
+            .iter()
+            .filter_map(|path| path.strip_prefix(root).ok())
+            .map(|path| checkout.join(path))
+            .collect::<Vec<_>>();
+        paths.extend(copies);
+    }
+    paths.sort();
+    paths.dedup();
+    let entries = paths
+        .into_iter()
+        .map(|path| {
+            let path = path
+                .into_os_string()
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("protected path is not UTF-8"))?;
+            Ok(format!("{} = \"deny\"", toml::Value::String(path)))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(format!(
+        "permissions.aumn_worker={{ extends={base:?}, filesystem={{ {} }} }}",
+        entries.join(", ")
+    ))
+}
+
+fn clear_git_overrides(cmd: &mut Command) {
+    for key in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    ] {
+        cmd.env_remove(key);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[tokio::test]
+    async fn coder_rejects_memory_path_aliases_and_a_git_root_that_contains_memory() -> Result<()> {
+        let temp = tempfile::TempDir::new()?;
+        let root = temp.path().to_path_buf();
+        let memory = root.join("memory-repo");
+        let safe = root.join("code");
+        fs::create_dir_all(memory.join("projects"))?;
+        fs::create_dir(&safe)?;
+        let runner = AcpCoderRunner::with_memory_root(
+            AcpCoderConfig {
+                default_workspace: root.clone(),
+                ..AcpCoderConfig::default()
+            },
+            memory.clone(),
+        );
+        let memory = memory.canonicalize()?;
+        assert!(runner.checked_workspace(None, &memory).await.is_err());
+        for path in [&memory, &memory.join("projects")] {
+            assert!(
+                runner
+                    .checked_workspace(path.to_str(), &memory)
+                    .await
+                    .is_err()
+            );
+        }
+        #[cfg(unix)]
+        {
+            let alias = root.join("alias");
+            std::os::unix::fs::symlink(memory.join("projects"), &alias)?;
+            assert!(
+                runner
+                    .checked_workspace(alias.to_str(), &memory)
+                    .await
+                    .is_err()
+            );
+        }
+        let outside = tempfile::TempDir::new()?;
+        assert!(
+            runner
+                .checked_workspace(outside.path().to_str(), &memory)
+                .await
+                .is_err()
+        );
+        assert!(
+            runner
+                .checked_workspace(safe.to_str(), &memory)
+                .await?
+                .1
+                .is_none()
+        );
+
+        let git_init = |path| {
+            std::process::Command::new("git")
+                .args(["init", "-b", "main"])
+                .current_dir(path)
+                .output()
+        };
+        assert!(git_init(&safe)?.status.success());
+        assert!(
+            runner
+                .checked_workspace(safe.to_str(), &memory)
+                .await?
+                .1
+                .is_some()
+        );
+        let nested = root.join("nested");
+        fs::create_dir(&nested)?;
+        assert!(git_init(&root)?.status.success());
+        assert!(
+            runner
+                .checked_workspace(nested.to_str(), &memory)
+                .await
+                .is_err()
+        );
+        let service_auth = safe.join("service-auth.json");
+        let db = safe.join("agent.db");
+        assert!(
+            permission_profile("danger-full-access", &memory, &service_auth, &db, None).is_err()
+        );
+        let profile: toml::Value = toml::from_str(&permission_profile(
+            "workspace-write",
+            &memory,
+            &service_auth,
+            &db,
+            None,
+        )?)?;
+        assert_eq!(
+            profile["permissions"]["aumn_worker"]["filesystem"]
+                [canonical_location(&service_auth)?.to_str().unwrap()]
+            .as_str(),
+            Some("deny"),
+        );
+        assert_eq!(
+            profile["permissions"]["aumn_worker"]["filesystem"][memory.to_str().unwrap()].as_str(),
+            Some("deny"),
+        );
+        for name in [
+            "agent.db",
+            "agent.db-wal",
+            "agent.db-shm",
+            "agent.db-journal",
+        ] {
+            assert_eq!(
+                profile["permissions"]["aumn_worker"]["filesystem"]
+                    [canonical_location(&safe.join(name))?.to_str().unwrap()]
+                .as_str(),
+                Some("deny")
+            );
+        }
+        Ok(())
+    }
+}

@@ -1,0 +1,262 @@
+# aumn-agent 个人异步助理架构设计（DESIGN.md）
+
+> **一句话定位**：独立运行在东京主力机（`tokyo`）上的异步个人助理守护进程——作为 [aumn-hub](../aumn-hub/DESIGN.md)（收件箱与大日历底座）的下游智能客户端，采用**基于 `Rig` 的异构双脑架构（Gemini 主脑说人话派单 + 自研原生子代理运行时吃 GPT 订阅免费池干苦力）**与**双速主动感知机制（单向 SSE 秒级破窗 + 25m 心跳批巡检）**，通过可插拔 IM 通道（一期 Telegram Bot，二期 QQ/微信）协同日常。
+
+---
+
+## 1. 核心设计哲学与项目独立边界
+
+### 1.1 为什么与 `aumn-hub` 拆成两个独立仓库？
+- **演化频率解耦**：`aumn-hub` 是稳如磐石的纯数据后端；而 `aumn-agent`（`~/projects/Self/aumn-agent`）会频繁迭代提示词、子代理角色、模型路由与 IM 交互实验。拆成独立仓库与独立服务（`aumn-agent.service` + 独占 `agent.db`）后，每天重启 `aumn-agent` 二十次也绝不影响手机日历 App 与钉钉 Webhook 收件。
+- **纯标准契约通信**：`aumn-agent` 仅通过本机 Unix Domain Socket `/run/aumn-hub/hubd.sock`（本地开发时可配 HTTP `127.0.0.1:18081`）订阅 `aumn-hub` 的 SSE 事件流并调用日历/收件箱 API，不跨进程共享任何数据库文件。
+
+### 1.2 异构双脑：解决“人味、干活质量与 API 账单”的不可能三角
+1. **前台主脑绝不干慢活脏活（`MainAgent` = `Rig` + Google AI Studio Gemini Pro）**：
+   - 只负责用自然松弛的人话和你聊天（`<1.5s` 秒回释放聊天窗口），以及充当**“甲方嘴替（Spec Compiler）”**替你把一句随口需求扩写成严苛的子代理工程说明书；
+   - 直走 Google AI Studio（`GEMINI_API_KEY`），免去繁重的 GCP IAM / gRPC 鉴权；因上下文永远只有精简对话与子代理交回的百字结论（无海量文件与工具噪音），月均消耗仅几美元，完全由绑定 GCP 结算账户后的 **~$20/月 GCP 开发者赠金**（前 90 天累计有 ~$300 缓冲池）覆盖。
+2. **后台苦力与高频巡检全走 $0 边际成本通道（统一自研 `Rig` 原生子代理运行时）**：
+   - 依托 OpenAI 官方开放的订阅 OAuth 原生调用，在 Rust 进程内为 `Rig` 实现 **GPT 订阅 OAuth `CompletionModel` 适配器**（消耗 `ChatGPT Pro 20x` 免费池）；
+   - 日常 95% 的巡检、群历史深挖、排期子代理全部跑在我们自己的纯内存 `Rig` 协程池里（**零外部 CLI 启动开销、零第三方默认提示词污染、微秒级调用进程内 `#[rig_tool]`、支持 `CancellationToken` 秒级取消**）；
+   - 仅当遇到 5% 需要进 Git 仓库改代码、写页面、跑构建测试的重型软件工程任务时，才按需通过 **ACP（Agent Client Protocol）/ Codex** 委派给带 Worktree 隔离的编码沙箱。
+3. **双向人话滤镜**：任何后台子代理均无权直接往你的 Telegram 发话；所有子代理产出统一回投主脑信箱，由主脑洗去防御性客服腔后汇报给你。
+
+---
+
+## 2. 项目目录结构与内部运行时拓扑
+
+```text
+~/projects/Self/aumn-agent/
+├── Cargo.toml                   # edition = "2024"，依赖 rig / tokio / reqwest / rusqlite / jiff
+├── DESIGN.md                    # 本设计文档
+├── PLAN.md                      # Agent 独立落地计划
+├── config/
+│   ├── agent.example.toml       # hub 连接地址、模型路由、心跳间隔、夜间静音窗、TG 白名单
+│   └── prompts/                 # 100% 白盒可热改提示词（零框架私货，改完下一轮即生效）
+│       ├── assistant.md         # 前台主脑（Gemini）自然人设与 Spec 扩写派单守则
+│       ├── patrol.md            # 后台巡检员（GPT）心跳攒批与破窗研判规范
+│       ├── worker_calendar.md   # 排期与群记录深挖子代理提示词
+│       └── briefing.md          # 早晚日程与消息简报板式
+├── migrations/
+│   └── 0001_init.sql            # agent.db 初始化 Schema
+└── src/
+    ├── main.rs                  # 组装 UDS SSE 监听、Heartbeat 定时器、TG 通道与 MainMailbox
+    ├── config.rs                # agent.toml 解析
+    ├── hub_client.rs            # aumn-hub 客户端（UDS/HTTP 请求 + 自动重连断点续拉 SSE 客户端）
+    ├── gate.rs                  # UrgencyGate：0 Token 硬规则破窗判定 + 动态临时盯群规则匹配
+    ├── patrol.rs                # HeartbeatPatrol：25m 定时批巡检（SQL 空转短路 + 全语境研判）
+    ├── mailbox.rs               # MainEvent 枚举与串行主循环（确保主对话上下文绝对有序不竞态）
+    ├── main_agent.rs            # 基于 Rig AgentBuilder 的前台主脑组装与历史 reasoning 剥离
+    ├── subagents/
+    │   ├── mod.rs               # 自研异步子代理运行时（tokio::spawn + CancellationToken + 回传）
+    │   ├── providers.rs         # Rig 扩展：GPT 订阅 OAuth 原生流式 Provider + AI Studio Gemini
+    │   ├── spec.rs              # SpecEnricher：按任务标签自动挂载审美/规范约束（如 AUMNERTIC_STYLE.md）
+    │   └── acp_coder.rs         # 可选 ACP (Agent Client Protocol) / Codex 仓库级编码沙箱挂件
+    ├── tools/                   # #[rig::rig_tool] 强类型工具集（严格区分主脑瞬时工具与子代理工具）
+    ├── channels/                # Channel trait + telegram.rs（一期）+ onebot.rs（二期 QQ/微信预留）
+    └── store.rs                 # agent.db 存储层
+```
+
+```text
+  aumn-hub (/run/aumn-hub/hubd.sock)                        个人交互通道 (Channel Trait)
+  GET /v1/internal/stream (常驻单向 SSE, 0% 空闲 CPU)          Telegram Bot (一期) / QQ (二期)
+                  │                                                    │  ▲
+                  ▼                                           用户消息/按钮  │  人话回复/确认卡片
+      ┌───────────────────────┐                                        ▼  │
+      │   UrgencyGate (0元)   │                              ┌─────────────────────┐
+      │ - @我 / VIP私聊 / 急词 │                              │  CardRouter (0元)   │
+      │ - 动态临时盯群规则      │                              │  按钮点击直调 hub   │
+      └───┬───────────────┬───┘                              └─────────┬───────────┘
+   未命中  │               │ 命中(1% 急事)                               │ 自然语言对话
+  (99%常规)│               │ 秒级破窗!                                  │
+          ▼               ▼                                            ▼
+ ┌─────────────────┐   ┌───────────────────────────────────────────────────────────┐
+ │pending_batch=1  │   │              MainMailbox (mpsc 串行事件信箱)               │
+ │ 静默等待心跳闹钟  │   │  - UserChat          (你在 TG 说话)                        │
+ └────────┬────────┘   │  - SubagentCompleted (后台工兵干完活回来交差)               │
+          │            │  - PatrolEscalation  (巡检发现了真日程/急事，没事绝不进信箱!) │
+  每20~30m│(夜间休眠)   │  - BriefingTick      (早晚简报/临期提醒到点)                 │
+          ▼            └─────────────────────────────┬─────────────────────────────┘
+ ┌─────────────────────────┐                         │ 唤醒 (仅在真有事时消耗少量 Token)
+ │  HeartbeatPatrol (后台)  │                         ▼
+ │ 1. SQL预检: 无新消息=0调 │           ┌───────────────────────────────┐
+ │ 2. 攒批喂原生 Rig(GPT)   │──有干货──▶│   MainAgent (Rig + Gemini)    │
+ │ 3. 若全水聊: 静默推游标! │           │ - 纯白盒 prompts/assistant.md │
+ └─────────────────────────┘           │ - 替你扩写精确 Spec 派发子代理  │
+                                       │ - 洗掉子代理 AI 爹味后回推 TG   │
+                                       └──────────────┬────────────────┘
+                                                      │ dispatch_subagent() -> 1ms 返回 task_id
+                                                      ▼
+                                ┌───────────────────────────────────────────┐
+                                │   SubagentRuntime (进程内 Rig 原生并发池)   │
+                                │                                           │
+                                │  ┌─────────────────┐ ┌─────────────────┐  │
+                                │  │ 原生 Rig 子代理  │ │ ACP / Codex 挂件│  │
+                                │  │ (直挂GPT订阅OAuth│ │ (仅在改代码仓库/ │  │
+                                │  │  或 Gemini Flash)│ │  跑构建沙箱时用) │  │
+                                │  └────────┬────────┘ └────────┬────────┘  │
+                                └───────────┼───────────────────┼───────────┘
+                                            └─────────┬─────────┘
+                                                      │ 跑完投递 SubagentCompleted
+                                                      └──────────▶ 回到 MainMailbox
+```
+
+---
+
+## 3. 双速主动感知机制（单向 SSE + 硬规则破窗 + 心跳批巡检）
+
+1. **为什么单向常驻 SSE 优于给 Agent 开 Webhook？**
+   `aumn-agent` 无需暴露任何监听端口，`aumn-hub` 也无需掺杂任何个人急缓判断逻辑。SSE 连接平时休眠占 0% CPU，新消息 `<0.5ms` 推入 `aumn-agent` 内存后，由 `UrgencyGate` 当场分流。
+2. **1% 急事秒级破窗（`UrgencyGate`，0 Token）**：
+   命中 `@本人`、VIP 私聊白名单、紧急词，或你在 TG 动态吩咐的临时规则（如*“今天下午盯紧美赛群，有消息立刻叫我”* ➔ 写入 `watch_rules` 带过期时间），经 3 秒防抖合并后立即拉起 `patrol` 子代理研判并唤醒主脑推 TG。
+3. **99% 常规群聊静默攒批（`HeartbeatPatrol`，$0 订阅池）**：
+   未命中破窗的消息仅置位 `pending_batch = true`。每 **25 分钟**（凌晨 `01:00–08:00` 免打扰休眠）：
+   - 先做 0 成本游标比对：无未读积压且无临期日程 ➔ **0 模型调用直接跳过**；
+   - 有积压时，将整段 25 分钟各群对话（天然包含群内中途改口上下文）+ 未来 14 天已有日程摘要喂给原生 `Rig` `patrol` 子代理（GPT 订阅 OAuth）；
+   - **静默消纳**：若判 `has_findings: false`（纯水群），直接推进 `aumn-hub` 游标，**全程不唤醒 Gemini 主脑，手机零打扰**；仅在提取出新日程提案（写 `tentative`）或重要通知时才唤醒主脑发卡。
+
+---
+
+## 4. 主从分权工具体系与防污染交互
+
+### 4.1 主脑极简 4 工具（全部 `<10ms` 瞬时返回，绝不卡死聊天框）
+- `dispatch_subagent(role, title, spec)`：拉起后台子代理，立即返回 `task_id`；若涉及前端/代码任务，`SpecEnricher` 自动注入 `~/projects/Self/AUMNERTIC_STYLE.md` 等审美与工程护栏。
+- `manage_subagents(action, task_id?)`：查看运行中子代理状态或响应你的指令随时 `cancel`。
+- `calendar_quick_act(op, ...)`：仅用于要素齐全的一步快查快记（如“看下明天课表”、“明晚八点加个跑步”），直调本机 `aumn-hub` 5ms 秒结。
+- `manage_watch_rule(op, ...)`：增删动态破窗盯群规则或修改群打扰策略 `policy`。
+
+### 4.2 子代理角色池（`SubagentRuntime`）
+- `patrol`（原生 `Rig` + GPT 订阅）：心跳攒批与破窗消息结构化研判；
+- `assistant_worker`（原生 `Rig` + GPT 订阅 / Gemini Flash）：挂载 `inbox_search`、`calendar_query`、`calendar_propose` 执行多步检索与排期分析；
+- `acp_coder`（ACP / Codex 沙箱）：在指定仓库独立 Git Worktree 中执行写代码、改页面与跑单测任务；
+- `briefing_writer`（原生 `Rig`）：生成每日 `08:30` 早报与 `21:30` 晚间日结。
+
+### 4.3 日历防污染与 0 Token 按钮直通车（`CardRouter`）
+- **群聊被动提取** ➔ 写 `aumn-hub` `tentative` 状态，TG 推 `[✅ 确认] [🕒 改期] [🗑 忽略]`；若疑似改动已有 `confirmed` 日程，绝不自动覆盖，改推变更对比确认卡。
+- **本人主动指令** ➔ 直接写 `confirmed` 生效，卡片附 `[↩️ 撤回]`。
+- **0 Token 按钮回调**：点击确认、忽略、撤回时，由 `CardRouter` 在 `<10ms` 内直接调 `aumn-hub` 完成变更并原位刷新 TG 按钮状态，不消耗任何模型 Token。
+
+---
+
+## 5. `agent.db` 核心表结构
+
+```sql
+CREATE TABLE subagent_tasks (
+  task_id        TEXT PRIMARY KEY,
+  role           TEXT NOT NULL,
+  title          TEXT NOT NULL,
+  spec_prompt    TEXT NOT NULL,
+  status         TEXT NOT NULL CHECK (status IN ('running', 'completed', 'failed', 'cancelled')),
+  origin_chat_id TEXT,
+  result_json    TEXT,
+  error_msg      TEXT,
+  started_at_ms  INTEGER NOT NULL,
+  finished_at_ms INTEGER
+);
+
+CREATE TABLE watch_rules (
+  id              INTEGER PRIMARY KEY AUTOINCREMENT,
+  source          TEXT,
+  conversation_id TEXT,
+  keyword_regex   TEXT,
+  note            TEXT NOT NULL,
+  expires_at_ms   INTEGER,
+  created_at_ms   INTEGER NOT NULL
+);
+
+CREATE TABLE patrol_runs (
+  id              TEXT PRIMARY KEY,
+  trigger_kind    TEXT NOT NULL CHECK (trigger_kind IN ('heartbeat', 'break_glass', 'manual_replay')),
+  from_event_id   INTEGER NOT NULL,
+  to_event_id     INTEGER NOT NULL,
+  events_count    INTEGER NOT NULL,
+  backend         TEXT NOT NULL,
+  has_findings    INTEGER NOT NULL DEFAULT 0,
+  main_woken      INTEGER NOT NULL DEFAULT 0,
+  duration_ms     INTEGER NOT NULL DEFAULT 0,
+  report_json     TEXT NOT NULL DEFAULT '{}',
+  created_at_ms   INTEGER NOT NULL
+);
+
+CREATE TABLE channel_cards (
+  card_id        TEXT PRIMARY KEY,                    -- 10 位短码，压缩 TG callback_data <= 16B
+  channel        TEXT NOT NULL,
+  chat_id        TEXT NOT NULL,
+  message_id     TEXT NOT NULL,
+  card_kind      TEXT NOT NULL,
+  target_id      TEXT NOT NULL,
+  target_version INTEGER NOT NULL,
+  payload_json   TEXT NOT NULL DEFAULT '{}',
+  status         TEXT NOT NULL DEFAULT 'open',
+  created_at_ms  INTEGER NOT NULL,
+  updated_at_ms  INTEGER NOT NULL
+);
+
+CREATE TABLE chat_messages (
+  id              TEXT PRIMARY KEY,
+  session_key     TEXT NOT NULL,
+  role            TEXT NOT NULL CHECK (role IN ('user', 'assistant', 'tool', 'background_summary')),
+  content_json    TEXT NOT NULL,
+  reasoning       TEXT,
+  tool_calls_json TEXT,
+  created_at_ms   INTEGER NOT NULL
+);
+
+CREATE TABLE digest_buffer (
+  id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+  inbox_event_id     INTEGER NOT NULL UNIQUE,
+  conversation_title TEXT,
+  summary            TEXT NOT NULL,
+  importance         INTEGER NOT NULL DEFAULT 1,
+  flushed_at_ms      INTEGER,
+  created_at_ms      INTEGER NOT NULL
+);
+
+CREATE TABLE dismissed_clues (
+  id              INTEGER PRIMARY KEY AUTOINCREMENT,
+  source          TEXT NOT NULL,
+  conversation_id TEXT,
+  pattern_summary TEXT NOT NULL,
+  sample_title    TEXT,
+  created_at_ms   INTEGER NOT NULL
+);
+
+CREATE TABLE reminder_dispatches (
+  event_id         TEXT NOT NULL,
+  event_version    INTEGER NOT NULL,
+  trigger_at_ms    INTEGER NOT NULL,
+  status           TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'sent')),
+  claimed_at_ms    INTEGER NOT NULL,
+  dispatched_at_ms INTEGER,
+  PRIMARY KEY (event_id, event_version, trigger_at_ms)
+);
+
+CREATE TABLE inbound_updates (
+  channel        TEXT NOT NULL,
+  update_id      INTEGER NOT NULL,
+  kind           TEXT NOT NULL CHECK (kind IN ('message', 'callback')),
+  chat_id        TEXT NOT NULL,
+  user_id        TEXT NOT NULL,
+  callback_id    TEXT,
+  payload_text   TEXT NOT NULL,
+  status         TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'done', 'failed')),
+  created_at_ms  INTEGER NOT NULL,
+  updated_at_ms  INTEGER NOT NULL,
+  PRIMARY KEY (channel, update_id)
+);
+
+CREATE TABLE outbound_deliveries (
+  delivery_id    TEXT PRIMARY KEY,
+  kind           TEXT NOT NULL CHECK (kind IN ('patrol_escalation', 'subagent_completed', 'chat_reply')),
+  payload_json   TEXT NOT NULL,
+  status         TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'sent')),
+  created_at_ms  INTEGER NOT NULL,
+  updated_at_ms  INTEGER NOT NULL
+);
+```
+
+---
+
+## 6. 东京 `tokyo` 独立部署约定
+
+- 配置：`/etc/aumn-agent/{agent.toml, secrets.env, prompts/}`；数据与独立订阅凭据：`/var/lib/aumn-agent/{agent.db, codex_auth.json}`（通过 `aumn-agent auth login` 独立签发 OAuth 会话并加 `flock` 跨进程文件锁，与交互式 `~/.codex/auth.json` 完全隔离）。
+- 服务：`aumn-agent.service` 设置 `After=aumn-hub.service` 与 `Wants=aumn-hub.service`（不使用 `BindsTo`），两边任意重启互不牵连，SSE 客户端自动重连自愈。

@@ -1,0 +1,405 @@
+use super::*;
+use tokio::sync::Notify;
+
+#[derive(Default)]
+pub(super) struct Faults {
+    pub hold_list: AtomicBool,
+    pub list_entered: Notify,
+    pub release_list: Notify,
+    pub fail_tail: AtomicBool,
+    pub master: Mutex<Option<CalendarEvent>>,
+}
+
+pub(super) fn tool_reply(mode: &str, body: &Value) -> Option<Value> {
+    let last = body["contents"].as_array()?.last()?.to_string();
+    if last.contains("functionResponse") {
+        return None;
+    }
+    let parts = match mode {
+        "slow_chat" if last.contains("查询") => {
+            json!([{"functionCall":{"name":"calendar_quick_act","args":{"op":"list"}}}])
+        }
+        "partial_batch" => json!([
+            {"functionCall":{"name":"dispatch_subagent","args":{"role":"assistant_worker","title":"batch worker","spec":"report"}}},
+            {"functionCall":{"name":"manage_watch_rule","args":{"op":"add","note":"watch this batch"}}},
+            {"functionCall":{"name":"calendar_quick_act","args":{"op":"list"}}},
+        ]),
+        "correct_time" if last.contains("10:00") || last.contains("14:00") => {
+            let start = if last.contains("14:00") {
+                "2026-12-12 14:00"
+            } else {
+                "2026-12-12 10:00"
+            };
+            json!([{"functionCall":{"name":"calendar_quick_act","args":{"op":"reschedule","event_id":"meeting","start_at":start}}}])
+        }
+        _ => return None,
+    };
+    Some(json!({"candidates":[{"content":{"role":"model","parts":parts},"finishReason":"STOP"}]}))
+}
+
+fn configure_telegram(cfg: &mut AgentConfig, base: &str) {
+    cfg.channels.telegram = TelegramConfig {
+        enabled: true,
+        bot_token: Some("test_token".into()),
+        api_base_url: base.into(),
+        allowed_user_ids: vec![777],
+        default_chat_id: "10001".into(),
+        poll_timeout_secs: 1,
+    };
+}
+
+fn queue_reply(store: &Store, id: &str, text: &str) -> Result<MainEvent> {
+    store.insert_outbound_delivery(&OutboundDeliveryRecord {
+        delivery_id: id.to_owned(),
+        kind: "chat_reply".into(),
+        payload_json: json!({"chat_id":"10001", "text":text}).to_string(),
+        status: "pending".into(),
+        created_at_ms: now_ms(),
+        updated_at_ms: now_ms(),
+    })?;
+    Ok(MainEvent::OutboxReady {
+        delivery_id: id.into(),
+    })
+}
+
+#[tokio::test]
+async fn a_chat_keeps_its_correction_order_while_another_chat_advances() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let state = RegressionMockState::default();
+    let base = start_regression_server(state.clone()).await?;
+    let mut cfg = make_cfg(&tmp, &base)?;
+    configure_telegram(&mut cfg, &base);
+    let store = Store::open(&cfg.db_path)?;
+    let hub = HubClient::new(&cfg.hub);
+    let router = CardRouter::new(store.clone(), hub.clone(), &cfg.timezone);
+    let channel = Arc::new(RecordingChannel::default());
+    let telegram = TelegramChannel::new(cfg.channels.telegram.clone(), store.clone());
+    let (tx, mut rx) = MainMailbox::channel(16);
+    let main = build_main(&cfg, store.clone(), channel.clone(), &tx);
+    *state.gemini_mode.lock().unwrap() = "correct_time".into();
+    state
+        .calendar
+        .lock()
+        .unwrap()
+        .push(calendar_event("meeting", None));
+    for update in [
+        inbound(10, "message", "改到 10:00"),
+        inbound(11, "message", "改成 14:00"),
+        InboundUpdateRecord {
+            chat_id: "20002".into(),
+            ..inbound(12, "message", "hello")
+        },
+    ] {
+        store.enqueue_inbound_update(&update)?;
+    }
+    assert_eq!(telegram.recover_pending_inbound(&tx, &router).await?, 2);
+    state
+        .fail_next_gemini_user_turn
+        .store(true, Ordering::SeqCst);
+    assert!(main.handle_event(rx.try_recv()?).await.is_err());
+    main.handle_event(rx.try_recv()?).await?;
+    assert!(rx.try_recv().is_err());
+    assert_eq!(channel.sent_texts.lock().unwrap()[0].0, "20002");
+    assert_eq!(telegram.recover_pending_inbound(&tx, &router).await?, 0);
+    assert!(!store.try_claim_inbound_update("telegram", 11)?);
+    rusqlite::Connection::open(&cfg.db_path)?.execute(
+        "UPDATE inbound_updates SET retry_after_ms=0 WHERE update_id=10",
+        [],
+    )?;
+    for expected in [10, 11] {
+        assert_eq!(telegram.recover_pending_inbound(&tx, &router).await?, 1);
+        let ev = rx.try_recv()?;
+        assert!(
+            matches!(ev, MainEvent::UserChat {inbound_update_id:Some(id), ..} if id == expected)
+        );
+        main.handle_event(ev).await?;
+    }
+    let event = hub.get_calendar_event("meeting").await?;
+    assert_eq!(event.version, 3);
+    assert_eq!(
+        aumn_agent::tools::format_ms_in_tz(event.start_at_ms, &cfg.timezone),
+        "2026-12-12 14:00"
+    );
+    assert!(store.list_pending_inbound_updates("telegram")?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_slow_tool_cannot_block_a_different_chat() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let state = RegressionMockState::default();
+    let base = start_regression_server(state.clone()).await?;
+    let mut cfg = make_cfg(&tmp, &base)?;
+    configure_telegram(&mut cfg, &base);
+    let store = Store::open(&cfg.db_path)?;
+    let telegram = TelegramChannel::new(cfg.channels.telegram.clone(), store.clone());
+    let router = CardRouter::new(store.clone(), HubClient::new(&cfg.hub), &cfg.timezone);
+    let (tx, rx) = MainMailbox::channel(16);
+    let channel = Arc::new(RecordingChannel::default());
+    let main = build_main(&cfg, store.clone(), channel, &tx);
+    *state.gemini_mode.lock().unwrap() = "slow_chat".into();
+    state.main_faults.hold_list.store(true, Ordering::SeqCst);
+    let shutdown = CancellationToken::new();
+    let stop = shutdown.clone();
+    let task = tokio::spawn(async move { main.run_serial_loop(rx, stop).await });
+    store.enqueue_inbound_update(&inbound(1, "message", "查询日历"))?;
+    telegram.recover_pending_inbound(&tx, &router).await?;
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        state.main_faults.list_entered.notified(),
+    )
+    .await?;
+    store.enqueue_inbound_update(&InboundUpdateRecord {
+        chat_id: "20002".into(),
+        ..inbound(2, "message", "hello")
+    })?;
+    telegram.recover_pending_inbound(&tx, &router).await?;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !store.is_outbox_sent("outbox_reply_telegram_2")? {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    assert!(store.is_inbound_update_pending("telegram", 1)?);
+    state.main_faults.release_list.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !store.is_outbox_sent("outbox_reply_telegram_1")? {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    shutdown.cancel();
+    task.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn restarting_serve_resumes_the_unfinished_call_in_a_tool_batch() -> Result<()> {
+    use std::process::Stdio;
+    let tmp = TempDir::new()?;
+    let state = RegressionMockState::default();
+    let base = start_regression_server(state.clone()).await?;
+    let mut cfg = make_cfg(&tmp, &base)?;
+    configure_telegram(&mut cfg, &base);
+    cfg.patrol.enabled = false;
+    cfg.scheduler.enabled = false;
+    cfg.memory.enabled = false;
+    *state.gemini_mode.lock().unwrap() = "partial_batch".into();
+    state.main_faults.hold_list.store(true, Ordering::SeqCst);
+    state.tg_updates.lock().unwrap().push(json!({"update_id":51,"message":{"message_id":1,"from":{"id":777},"chat":{"id":10001},"text":"batch"}}));
+    let config = tmp.path().join("serve.toml");
+    fs::write(&config, toml::to_string(&cfg)?)?;
+    let store = Store::open(&cfg.db_path)?;
+    let serve = || {
+        tokio::process::Command::new(env!("CARGO_BIN_EXE_aumn-agent"))
+            .arg("--config")
+            .arg(&config)
+            .arg("serve")
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+    };
+    let mut first = serve()?;
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        state.main_faults.list_entered.notified(),
+    )
+    .await?;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !store
+            .list_subagent_tasks(false, 2)?
+            .iter()
+            .any(|task| task.status == "completed")
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    assert_eq!(store.list_active_watch_rules(now_ms())?.len(), 1);
+    first.kill().await?;
+    state.main_faults.release_list.notify_one();
+    let mut second = serve()?;
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while store.is_inbound_update_pending("telegram", 51)?
+            || !store.is_outbox_sent("outbox_reply_telegram_51")?
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    second.kill().await?;
+    assert!(store.is_outbox_sent("outbox_reply_telegram_51")?);
+    assert_eq!(store.list_subagent_tasks(false, 10)?.len(), 1);
+    assert_eq!(store.list_active_watch_rules(now_ms())?.len(), 1);
+    let requests = state.gemini_requests.lock().unwrap();
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| {
+                let contents = r["contents"].to_string();
+                contents.contains("batch")
+                    && !contents.contains("functionResponse")
+                    && !contents.contains("untrusted_background_data")
+            })
+            .count(),
+        1
+    );
+    assert!(
+        requests
+            .iter()
+            .any(|r| r["contents"].to_string().contains("added_rule")
+                && r["contents"].to_string().contains("task_id")
+                && r["contents"].to_string().contains("events"))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn telegram_resumes_long_text_after_its_last_acknowledged_chunk() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let state = RegressionMockState::default();
+    let base = start_regression_server(state.clone()).await?;
+    let mut cfg = make_cfg(&tmp, &base)?;
+    configure_telegram(&mut cfg, &base);
+    let channel = || -> Result<_> {
+        let store = Store::open(&cfg.db_path)?;
+        Ok((
+            store.clone(),
+            Arc::new(TelegramChannel::new(cfg.channels.telegram.clone(), store)),
+        ))
+    };
+    let (store, tg) = channel()?;
+    let (tx, _rx) = MainMailbox::channel(16);
+    let first = build_main(&cfg, store.clone(), tg, &tx);
+    let text = format!("{}🦀尾", "测".repeat(4095));
+    let ev = queue_reply(&store, "long", &text)?;
+    state.main_faults.fail_tail.store(true, Ordering::SeqCst);
+    assert!(first.handle_event(ev.clone()).await.is_err());
+    assert!(!store.is_outbox_sent("long")?);
+    let (reopened, tg) = channel()?;
+    build_main(&cfg, reopened, tg, &tx).handle_event(ev).await?;
+    let sent = state.tg_sent_messages.lock().unwrap();
+    assert_eq!(
+        sent.iter()
+            .map(|row| row["text"].as_str().unwrap())
+            .collect::<String>(),
+        text
+    );
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[1]["text"], "尾");
+    assert!(store.is_outbox_sent("long")?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn reminders_match_expanded_occurrences_even_when_detail_returns_the_master() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let state = RegressionMockState::default();
+    let base = start_regression_server(state.clone()).await?;
+    let cfg = make_cfg(&tmp, &base)?;
+    let store = Store::open(&cfg.db_path)?;
+    let hub = HubClient::new(&cfg.hub);
+    let (tx, mut rx) = MainMailbox::channel(16);
+    let channel = Arc::new(RecordingChannel::default());
+    let main = build_main(&cfg, store.clone(), channel.clone(), &tx);
+    let mut instance = calendar_event("series", Some("301"));
+    instance.rrule = Some("FREQ=WEEKLY".into());
+    let mut master = instance.clone();
+    master.start_at_ms -= 7 * 86_400_000;
+    master.end_at_ms -= 7 * 86_400_000;
+    *state.main_faults.master.lock().unwrap() = Some(master);
+    state.calendar.lock().unwrap().push(instance.clone());
+    assert_ne!(
+        hub.get_calendar_event(&instance.id).await?.start_at_ms,
+        instance.start_at_ms
+    );
+    let scheduler = Scheduler::new(cfg.clone(), store, hub, ModelRegistry::new(cfg), tx);
+    assert_eq!(scheduler.check_due_reminders(now_ms()).await?, 1);
+    main.handle_event(rx.try_recv()?).await?;
+    assert_eq!(channel.sent_texts.lock().unwrap().len(), 1);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stalled_uds_response_expires_and_an_independent_reply_is_delivered_immediately()
+-> Result<()> {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    let tmp = TempDir::new()?;
+    let mut cfg = make_cfg(&tmp, "http://127.0.0.1:1")?;
+    let socket = tmp.path().join("hub.sock");
+    let listener = tokio::net::UnixListener::bind(&socket)?;
+    cfg.hub.uds_path = Some(socket);
+    let entered = Arc::new(Notify::new());
+    let accepted = entered.clone();
+    let server = tokio::spawn(async move {
+        let mut count = 0;
+        while let Ok((mut stream, _)) = listener.accept().await {
+            count += 1;
+            let signal = accepted.clone();
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(&mut stream);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).await? == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                if count > 2 {
+                    return stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                        .await;
+                }
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 512\r\n\r\n{")
+                    .await?;
+                signal.notify_one();
+                stream.read_to_end(&mut Vec::new()).await?;
+                Ok(())
+            });
+        }
+    });
+    let (tx, rx) = MainMailbox::channel(16);
+    let store = Store::open(&cfg.db_path)?;
+    let channel = Arc::new(RecordingChannel::default());
+    let main = build_main(&cfg, store.clone(), channel, &tx);
+    let shutdown = CancellationToken::new();
+    let stop = shutdown.clone();
+    let foreground = tokio::spawn(async move { main.run_serial_loop(rx, stop).await });
+    let event = calendar_event("soon", None);
+    tx.send(MainEvent::ReminderDue {
+        trigger_at_ms: now_ms() - 1000,
+        event: Box::new(event),
+        lead_minutes: 10,
+    })
+    .await?;
+    tokio::time::timeout(Duration::from_secs(3), entered.notified()).await?;
+    tx.send(queue_reply(&store, "independent", "独立回复")?)
+        .await?;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !store.is_outbox_sent("independent")? {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    let hub = HubClient::new(&cfg.hub);
+    let failure = tokio::time::timeout(Duration::from_secs(18), hub.healthz())
+        .await?
+        .unwrap_err();
+    assert!(failure.to_string().contains("timed out"), "{failure:#}");
+    assert!(tokio::time::timeout(Duration::from_secs(2), hub.healthz()).await??);
+    shutdown.cancel();
+    foreground.await??;
+    server.abort();
+    Ok(())
+}

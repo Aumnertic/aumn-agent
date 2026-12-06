@@ -1,0 +1,491 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand, ValueEnum};
+use tokio_util::sync::CancellationToken;
+use tracing::info;
+use tracing_subscriber::EnvFilter;
+
+use aumn_agent::channels::telegram::TelegramChannel;
+use aumn_agent::channels::{CardRouter, Channel};
+use aumn_agent::config::{AgentConfig, expand_tilde};
+use aumn_agent::eval::{load_dataset, run_evaluation};
+use aumn_agent::hub_client::HubClient;
+use aumn_agent::mailbox::{BriefingKind, MainMailbox};
+use aumn_agent::main_agent::MainAgent;
+use aumn_agent::mcp::McpManager;
+use aumn_agent::memory::{
+    MemoryRepo, MemorySystem, archivist::MemoryArchivist, indexer::SearchScope,
+};
+use aumn_agent::patrol::PatrolEngine;
+use aumn_agent::scheduler::Scheduler;
+use aumn_agent::store::{Store, now_ms};
+use aumn_agent::subagents::SubagentRuntime;
+use aumn_agent::subagents::providers::{ModelRegistry, ProbeTarget, run_llm_probe};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "aumn-agent",
+    version,
+    about = "Personal asynchronous assistant daemon powered by Rig (AI Studio Gemini + Codex Subscription OAuth)"
+)]
+struct Cli {
+    /// Path to agent.toml (defaults to ./config/agent.toml or /etc/aumn-agent/agent.toml)
+    #[arg(short, long, global = true)]
+    config: Option<PathBuf>,
+
+    #[command(subcommand)]
+    command: Option<Commands>,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliProbeProvider {
+    All,
+    Gemini,
+    Codex,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliBriefingKind {
+    Morning,
+    Evening,
+}
+
+#[derive(Debug, Subcommand)]
+enum AuthSubcommands {
+    /// Sign in via OpenAI Device Code OAuth to create an isolated `codex_auth.json` session
+    /// (never touches or competes with interactive `~/.codex/auth.json`)
+    Login,
+    /// Verify or refresh the dedicated `codex_auth.json` token under cross-process `flock`
+    Status,
+}
+
+#[derive(Debug, Subcommand)]
+enum McpSubcommands {
+    /// List tools exposed by enabled MCP servers
+    List,
+}
+
+#[derive(Debug, Subcommand)]
+enum MemorySubcommands {
+    /// Initialize the local Git-backed memory repository
+    Init {
+        #[arg(long)]
+        path: Option<PathBuf>,
+    },
+    /// Refresh the derived FTS5 index
+    Sync {
+        #[arg(long)]
+        rebuild: bool,
+    },
+    /// Search the local Markdown memory
+    Search { query: String },
+    /// Run the background archive planner manually
+    Archive {
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Run the persistent daemon (SSE stream + UrgencyGate + 25m HeartbeatPatrol + Scheduler + Telegram)
+    Serve,
+    /// Manage dedicated ChatGPT Pro 20x OAuth credentials (`./data/codex_auth.json`)
+    Auth {
+        #[command(subcommand)]
+        action: AuthSubcommands,
+    },
+    /// Inspect configured MCP integrations
+    Mcp {
+        #[command(subcommand)]
+        action: McpSubcommands,
+    },
+    /// Manage local Markdown memory and its derived index
+    Memory {
+        #[command(subcommand)]
+        action: MemorySubcommands,
+    },
+    /// Evaluate patrol decisions against a local JSONL corpus
+    Eval {
+        #[arg(long, default_value = "./tests/fixtures/eval_patrol_corpus.jsonl")]
+        dataset: PathBuf,
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
+    /// Phase 0 probe: verify Google AI Studio Gemini & ChatGPT Pro 20x OAuth tool-calling end-to-end
+    ProbeLlm {
+        #[arg(long, value_enum, default_value_t = CliProbeProvider::All)]
+        provider: CliProbeProvider,
+    },
+    /// Phase 2 debugger: replay historical aumn-hub inbox events `[from_id, to_id]` on an isolated cursor
+    Replay {
+        #[arg(long)]
+        from_id: i64,
+        #[arg(long)]
+        to_id: i64,
+        /// Do not write tentative proposals or advance the isolated `<consumer>-replay` cursor
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        dry_run: bool,
+        /// Rewind the isolated `<consumer>-replay` cursor (never touches production cursor)
+        #[arg(long, default_value_t = false)]
+        rewind: bool,
+        /// When `--dry-run false`, also deliver any escalation to Telegram via MainAgent
+        #[arg(long, default_value_t = false)]
+        deliver: bool,
+    },
+    /// Preview a briefing or queue it for delivery with --dry-run false
+    Briefing {
+        #[arg(long, value_enum, default_value_t = CliBriefingKind::Morning)]
+        kind: CliBriefingKind,
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        dry_run: bool,
+    },
+    /// Inspect patrol_runs wakeup/delivery ratios, active watch_rules, and subagent task history
+    Stats {
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| EnvFilter::new("info,aumn_agent=debug")),
+        )
+        .init();
+
+    let cli = Cli::parse();
+    let cfg = AgentConfig::load(cli.config.as_deref())?;
+
+    match cli.command.unwrap_or(Commands::Serve) {
+        Commands::Memory { action } => run_memory_command(cfg, action).await?,
+        Commands::Eval { dataset, output } => {
+            let cases = load_dataset(&dataset)?;
+            let report = run_evaluation(&cfg, &cases).await?;
+            println!("total_cases\t{}", report.total_cases);
+            println!("passed_cases\t{}", report.passed_cases);
+            println!("pass_rate\t{:.2}%", report.pass_rate * 100.0);
+            println!("FPR\t{:.2}%", report.false_positive_rate * 100.0);
+            println!("FNR\t{:.2}%", report.false_negative_rate * 100.0);
+            println!(
+                "proposal_exact_match_rate\t{:.2}%",
+                report.proposal_exact_match_rate * 100.0
+            );
+            println!("avg_latency_ms\t{:.2}", report.avg_latency_ms);
+            for case in report.cases.iter().filter(|case| !case.passed) {
+                println!("\n{} · {}", case.case_id, case.description);
+                for difference in &case.differences {
+                    println!("  - {difference}");
+                }
+            }
+            if let Some(path) = output {
+                let json = serde_json::to_string_pretty(&report)?;
+                std::fs::write(path, format!("{json}\n"))?;
+            }
+        }
+        Commands::Mcp {
+            action: McpSubcommands::List,
+        } => {
+            let manager = McpManager::new(&cfg.mcp, ModelRegistry::new(cfg.clone()));
+            let tools = manager.list().await;
+            println!("MCP tools available: {}", tools.len());
+            for tool in tools {
+                println!(
+                    "{} / {} → {}  readOnlyHint={:?} destructiveHint={:?}",
+                    tool.server_name,
+                    tool.raw_tool_name,
+                    tool.alias,
+                    tool.annotations.read_only_hint,
+                    tool.annotations.destructive_hint,
+                );
+            }
+        }
+        Commands::Auth { action } => {
+            let models = ModelRegistry::new(cfg);
+            match action {
+                AuthSubcommands::Login => {
+                    models.codex_auth().login_device_flow().await?;
+                }
+                AuthSubcommands::Status => {
+                    let creds = models.codex_auth().valid_credentials().await?;
+                    println!(
+                        "Dedicated store: {}\nAccount ID: {:?}\nExpires epoch: {:?}",
+                        models.codex_auth().auth_path().display(),
+                        creds.account_id,
+                        creds.expires_at_epoch
+                    );
+                }
+            }
+        }
+        Commands::ProbeLlm { provider } => {
+            let target = match provider {
+                CliProbeProvider::All => ProbeTarget::All,
+                CliProbeProvider::Gemini => ProbeTarget::Gemini,
+                CliProbeProvider::Codex => ProbeTarget::Codex,
+            };
+            run_llm_probe(&cfg, target).await?;
+        }
+        Commands::Replay {
+            from_id,
+            to_id,
+            dry_run,
+            rewind,
+            deliver,
+        } => {
+            let store = Store::open(&cfg.db_path)?;
+            let hub = HubClient::new(&cfg.hub);
+            let models = ModelRegistry::new(cfg.clone());
+            let (mailbox_tx, mut mailbox_rx) = MainMailbox::channel(16);
+            let patrol = PatrolEngine::new(
+                cfg.clone(),
+                store.clone(),
+                hub.clone(),
+                models.clone(),
+                mailbox_tx.clone(),
+            );
+
+            let mut outcome = patrol
+                .replay_range(from_id, to_id, dry_run, rewind, deliver)
+                .await?;
+
+            if deliver && !dry_run && outcome.notification_queued {
+                let subagents = SubagentRuntime::new(
+                    cfg.clone(),
+                    store.clone(),
+                    hub.clone(),
+                    models.clone(),
+                    mailbox_tx,
+                );
+                let card_router = Arc::new(CardRouter::new(
+                    store.clone(),
+                    hub.clone(),
+                    cfg.timezone.clone(),
+                ));
+                let tg = Arc::new(TelegramChannel::new(
+                    cfg.channels.telegram.clone(),
+                    store.clone(),
+                ));
+                let main_agent =
+                    MainAgent::new(cfg, store.clone(), hub, models, subagents, tg, card_router);
+                if let Ok(ev) = mailbox_rx.try_recv() {
+                    main_agent.handle_event(ev).await?;
+                }
+                outcome.notification_delivered =
+                    store.is_outbox_sent(&format!("outbox_patrol_{}", outcome.run_id))?;
+            }
+
+            println!("{}", serde_json::to_string_pretty(&outcome)?);
+        }
+        Commands::Briefing { kind, dry_run } => {
+            let store = Store::open(&cfg.db_path)?;
+            let hub = HubClient::new(&cfg.hub);
+            let models = ModelRegistry::new(cfg.clone());
+            let (mailbox_tx, _mailbox_rx) = MainMailbox::channel(8);
+            let sched = Scheduler::new(cfg, store, hub, models, mailbox_tx);
+            let bkind = match kind {
+                CliBriefingKind::Morning => BriefingKind::Morning,
+                CliBriefingKind::Evening => BriefingKind::Evening,
+            };
+            let rendered = sched.generate_briefing(bkind, dry_run).await?;
+            println!("{rendered}");
+        }
+        Commands::Stats { limit } => {
+            let store = Store::open(&cfg.db_path)?;
+            let runs = store.list_patrol_runs(limit)?;
+            let findings_count = runs.iter().filter(|r| r.has_findings).count();
+            let delivered_count = runs.iter().filter(|r| r.notification_delivered).count();
+            let rules = store.list_active_watch_rules(now_ms())?;
+            let subagents = store.list_subagent_tasks(false, limit)?;
+            println!(
+                "=== Patrol Runs (showing {} recent, findings={}, delivered={}) ===",
+                runs.len(),
+                findings_count,
+                delivered_count
+            );
+            for r in &runs {
+                println!(
+                    "  [{}] {} events={} ({}..={}) findings={} delivered={} {}ms ({})",
+                    r.trigger_kind,
+                    r.id,
+                    r.events_count,
+                    r.from_event_id,
+                    r.to_event_id,
+                    r.has_findings,
+                    r.notification_delivered,
+                    r.duration_ms,
+                    r.backend
+                );
+            }
+            println!("\n=== Active Watch Rules ({}) ===", rules.len());
+            for rule in &rules {
+                println!(
+                    "  #{} source={:?} cid={:?} regex={:?} note={}",
+                    rule.id, rule.source, rule.conversation_id, rule.keyword_regex, rule.note
+                );
+            }
+            println!("\n=== Recent Subagent Tasks ({}) ===", subagents.len());
+            for t in &subagents {
+                println!("  [{}] {} ({}) — {}", t.status, t.task_id, t.role, t.title);
+            }
+        }
+        Commands::Serve => {
+            run_daemon(cfg).await?;
+        }
+    }
+
+    Ok(())
+}
+
+async fn run_memory_command(mut cfg: AgentConfig, action: MemorySubcommands) -> Result<()> {
+    if let MemorySubcommands::Init { path } = action {
+        if let Some(path) = path {
+            cfg.memory.repo_path = expand_tilde(&path);
+        }
+        let repo = MemoryRepo::new(cfg.memory);
+        repo.ensure_initialized()?;
+        println!("Memory repository ready at {}", repo.path().display());
+        return Ok(());
+    }
+    let store = Store::open(&cfg.db_path)?;
+    let memory = Arc::new(MemorySystem::new(cfg.memory.clone(), store.clone()));
+    match action {
+        MemorySubcommands::Init { .. } => unreachable!(),
+        MemorySubcommands::Sync { rebuild } => {
+            let stats = if rebuild {
+                memory.indexer.rebuild_all()?
+            } else {
+                memory.indexer.sync_incremental()?
+            };
+            println!("{}", serde_json::to_string_pretty(&stats)?);
+        }
+        MemorySubcommands::Search { query } => {
+            let hits = memory.indexer.search(&query, SearchScope::All, None)?;
+            for hit in hits {
+                println!(
+                    "{}:{}-{} ({:.6})\n{}\n",
+                    hit.rel_path, hit.start_line, hit.end_line, hit.score, hit.snippet
+                );
+            }
+        }
+        MemorySubcommands::Archive { dry_run } => {
+            let models = ModelRegistry::new(cfg.clone());
+            let archivist = MemoryArchivist::new(cfg, memory, store, models);
+            let outcome = archivist.run_manual(dry_run).await?;
+            println!("{}", serde_json::to_string_pretty(&outcome)?);
+        }
+    }
+    Ok(())
+}
+
+async fn run_daemon(cfg: AgentConfig) -> Result<()> {
+    let store = Store::open(&cfg.db_path)?;
+    let daemon_lock = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(cfg.db_path.with_added_extension("serve.lock"))?;
+    daemon_lock
+        .try_lock()
+        .context("another serve process owns this database")?;
+    let interrupted = store.fail_interrupted_subagents()?;
+    if interrupted > 0 {
+        tracing::warn!(interrupted, "marked interrupted subagents as failed");
+    }
+    let hub = HubClient::new(&cfg.hub);
+    let models = ModelRegistry::new(cfg.clone());
+    let (mailbox_tx, mailbox_rx) = MainMailbox::channel(256);
+
+    let subagents = SubagentRuntime::new(
+        cfg.clone(),
+        store.clone(),
+        hub.clone(),
+        models.clone(),
+        mailbox_tx.clone(),
+    );
+
+    let card_router = Arc::new(CardRouter::new(
+        store.clone(),
+        hub.clone(),
+        cfg.timezone.clone(),
+    ));
+
+    let tg_channel = Arc::new(TelegramChannel::new(
+        cfg.channels.telegram.clone(),
+        store.clone(),
+    ));
+    let channel_dyn: Arc<dyn Channel> = tg_channel.clone();
+
+    let patrol = PatrolEngine::new(
+        cfg.clone(),
+        store.clone(),
+        hub.clone(),
+        models.clone(),
+        mailbox_tx.clone(),
+    );
+    let memory = Arc::clone(subagents.memory());
+    let scheduler = Scheduler::with_memory(
+        cfg.clone(),
+        store.clone(),
+        hub.clone(),
+        models.clone(),
+        mailbox_tx.clone(),
+        Arc::clone(&memory),
+    );
+
+    if cfg.memory.enabled {
+        tokio::task::spawn_blocking(move || {
+            if let Err(err) = memory.repo.ensure_initialized() {
+                tracing::warn!(%err, "memory repository initialization failed");
+            }
+            memory.refresh_context();
+        });
+    }
+
+    let main_agent = Arc::new(MainAgent::new(
+        cfg.clone(),
+        store,
+        hub,
+        models,
+        subagents,
+        channel_dyn,
+        card_router.clone(),
+    ));
+
+    let shutdown = CancellationToken::new();
+    main_agent.spawn_outbox_recovery(mailbox_tx.clone(), shutdown.clone());
+
+    // 1. Start unidirectional SSE + UrgencyGate + 25m HeartbeatPatrol
+    patrol.spawn_background_loops(shutdown.clone());
+
+    // 2. Start 08:30 / 21:30 Briefing & two-phase crash-safe Reminder Scheduler
+    scheduler.spawn_background_loop(shutdown.clone());
+
+    // 3. Start Telegram inbound Long-Poller + durable update recovery + 0-token CardRouter
+    {
+        let tg_clone = tg_channel;
+        let tx = mailbox_tx.clone();
+        let router = card_router;
+        let sd = shutdown.clone();
+        tokio::spawn(async move {
+            if let Err(err) = tg_clone.run_inbound_loop(tx, router, sd).await {
+                tracing::error!(error = %err, "Telegram inbound loop exited with error");
+            }
+        });
+    }
+
+    // 4. Signal handler for clean systemd / Ctrl-C shutdown
+    let sd_sig = shutdown.clone();
+    tokio::spawn(async move {
+        let _ = tokio::signal::ctrl_c().await;
+        info!("received shutdown signal; stopping aumn-agent loops...");
+        sd_sig.cancel();
+    });
+
+    info!("aumn-agent daemon initialized and serving");
+    main_agent.run_serial_loop(mailbox_rx, shutdown).await
+}

@@ -1,0 +1,557 @@
+use std::sync::Arc;
+
+mod calendar;
+pub use calendar::{CalendarQuickActArgs, CalendarQuickActTool};
+
+pub mod inspect;
+mod memory;
+pub use memory::{MemoryReadArgs, MemoryReadTool, MemorySearchArgs, MemorySearchTool};
+
+use anyhow::{Context, Result, bail};
+use rig_core::tool::{Tool, ToolContext, args_schema};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::hub_client::{HubClient, ProposalCalendarRequest};
+use crate::store::{Store, now_ms};
+use crate::subagents::SubagentRuntime;
+
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct AgentToolError(pub String);
+
+impl From<anyhow::Error> for AgentToolError {
+    fn from(err: anyhow::Error) -> Self {
+        Self(format!("{err:#}"))
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct InboundToolCall(pub String);
+
+impl rig_core::tool::ContextValue for InboundToolCall {
+    const KEY: &'static str = "aumn.inbound_tool_call";
+}
+
+impl InboundToolCall {
+    fn from_context(context: &ToolContext) -> Result<Option<String>, AgentToolError> {
+        context
+            .get::<Self>()
+            .map(|key| key.map(|key| key.0))
+            .map_err(|err| AgentToolError(err.to_string()))
+    }
+}
+
+/// Forgiving timestamp parser supporting RFC 3339 (`2026-12-06T20:00:00+08:00`),
+/// local civil datetime (`2026-12-06 20:00` or `2026-12-06T20:00`), or date (`2026-12-06`).
+pub fn parse_flexible_time_ms(raw: &str, default_tz_name: &str) -> Result<i64> {
+    let s = raw.trim();
+    if let Ok(ts) = s.parse::<jiff::Timestamp>() {
+        return Ok(ts.as_millisecond());
+    }
+    if let Ok(zoned) = s.parse::<jiff::Zoned>() {
+        return Ok(zoned.timestamp().as_millisecond());
+    }
+    let tz = jiff::tz::TimeZone::get(default_tz_name).unwrap_or(jiff::tz::TimeZone::UTC);
+
+    let normalized = s.replace(' ', "T");
+    if let Ok(dt) = normalized.parse::<jiff::civil::DateTime>() {
+        let zoned = dt
+            .to_zoned(tz)
+            .with_context(|| format!("ambiguous/invalid local datetime: {s}"))?;
+        return Ok(zoned.timestamp().as_millisecond());
+    }
+    if let Ok(date) = s.parse::<jiff::civil::Date>() {
+        let zoned = date
+            .at(0, 0, 0, 0)
+            .to_zoned(tz)
+            .with_context(|| format!("invalid date: {s}"))?;
+        return Ok(zoned.timestamp().as_millisecond());
+    }
+    bail!(
+        "unrecognized datetime `{s}`: expected ISO-8601 / RFC3339 like `2026-12-06T20:00:00+08:00` or `YYYY-MM-DD HH:MM`"
+    )
+}
+
+pub fn format_ms_in_tz(epoch_ms: i64, tz_name: &str) -> String {
+    let Ok(ts) = jiff::Timestamp::from_millisecond(epoch_ms) else {
+        return epoch_ms.to_string();
+    };
+    let tz = jiff::tz::TimeZone::get(tz_name).unwrap_or(jiff::tz::TimeZone::UTC);
+    let z = ts.to_zoned(tz);
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}",
+        z.year(),
+        z.month() as u8,
+        z.day(),
+        z.hour(),
+        z.minute()
+    )
+}
+
+// ============================================================================
+// PART 1: MAIN AGENT INSTANT TOOLS (<10ms, ONLY BOUND ON AUTHENTICATED USER TURNS)
+// ============================================================================
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DispatchSubagentArgs {
+    /// Subagent role: "assistant_worker" (multi-step inbox search and calendar scheduling)
+    /// or "acp_coder" (sandbox repository coding/UI changes via Codex worktree).
+    pub role: String,
+    /// Short human-readable title of the background job.
+    pub title: String,
+    /// Detailed specification compiled by MainAgent (explicit constraints, time window, acceptance criteria).
+    pub spec: String,
+    /// Optional tags such as ["ui", "frontend", "calendar", "dingtalk"] for SpecEnricher.
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// Optional target git repository path when role == "acp_coder".
+    #[serde(default)]
+    pub repo_path: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct DispatchSubagentTool {
+    pub runtime: Arc<SubagentRuntime>,
+    pub origin_chat_id: Option<String>,
+}
+
+impl Tool for DispatchSubagentTool {
+    const NAME: &'static str = "dispatch_subagent";
+    type Args = DispatchSubagentArgs;
+    type Output = serde_json::Value;
+    type Error = AgentToolError;
+
+    fn description(&self) -> String {
+        "Asynchronously dispatch a background subagent (`assistant_worker` for inbox search and calendar scheduling, \
+         or `acp_coder` for git repository coding) and return `task_id` in <2ms without blocking chat."
+            .to_string()
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        args_schema::<Self::Args>()
+    }
+
+    async fn call(
+        &self,
+        context: &mut ToolContext,
+        args: Self::Args,
+    ) -> std::result::Result<Self::Output, Self::Error> {
+        let task_id = match InboundToolCall::from_context(context)? {
+            Some(key) => format!(
+                "sub_{:.32}",
+                format!("{:x}", Sha256::digest(key.as_bytes()))
+            ),
+            None => format!("sub_{}", uuid::Uuid::now_v7().simple()),
+        };
+        let task_id = self
+            .runtime
+            .dispatch_once(
+                &task_id,
+                &args.role,
+                &args.title,
+                &args.spec,
+                &args.tags,
+                args.repo_path.as_deref(),
+                self.origin_chat_id.clone(),
+            )
+            .map_err(AgentToolError::from)?;
+
+        Ok(serde_json::json!({
+            "task_id": task_id,
+            "role": args.role,
+            "title": args.title,
+            "status": "running",
+            "note": "Subagent is running asynchronously in background; its result will arrive in MainMailbox when done."
+        }))
+    }
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ManageSubagentsArgs {
+    /// Action: "list_running", "list_recent", or "cancel".
+    pub action: String,
+    /// Required when action == "cancel".
+    #[serde(default)]
+    pub task_id: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct ManageSubagentsTool {
+    pub runtime: Arc<SubagentRuntime>,
+}
+
+impl Tool for ManageSubagentsTool {
+    const NAME: &'static str = "manage_subagents";
+    type Args = ManageSubagentsArgs;
+    type Output = serde_json::Value;
+    type Error = AgentToolError;
+
+    fn description(&self) -> String {
+        "Inspect running/recent background subagent tasks or cancel a running subagent immediately by `task_id`."
+            .to_string()
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        args_schema::<Self::Args>()
+    }
+
+    async fn call(
+        &self,
+        context: &mut ToolContext,
+        args: Self::Args,
+    ) -> std::result::Result<Self::Output, Self::Error> {
+        match args.action.as_str() {
+            "cancel" => {
+                let tid = args
+                    .task_id
+                    .as_deref()
+                    .ok_or_else(|| AgentToolError("task_id is required for cancel".into()))?;
+                let key = InboundToolCall::from_context(context)?;
+                let cancelled = self.runtime.cancel_once(tid, key.as_deref())?;
+                Ok(serde_json::json!({
+                    "task_id": tid,
+                    "cancelled": cancelled
+                }))
+            }
+            "list_recent" => {
+                let tasks = self.runtime.list_tasks(false, 10)?;
+                Ok(serde_json::json!({ "tasks": tasks }))
+            }
+            _ => {
+                let tasks = self.runtime.list_tasks(true, 20)?;
+                Ok(serde_json::json!({ "running_tasks": tasks }))
+            }
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ManageWatchRuleArgs {
+    /// Operation: "add", "remove", "list", or "set_policy".
+    pub op: String,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub conversation_id: Option<String>,
+    #[serde(default)]
+    pub keyword_regex: Option<String>,
+    #[serde(default)]
+    pub note: Option<String>,
+    #[serde(default)]
+    pub ttl_minutes: Option<i64>,
+    #[serde(default)]
+    pub rule_id: Option<i64>,
+    #[serde(default)]
+    pub policy: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct ManageWatchRuleTool {
+    pub store: Store,
+    pub hub: HubClient,
+}
+
+impl Tool for ManageWatchRuleTool {
+    const NAME: &'static str = "manage_watch_rule";
+    type Args = ManageWatchRuleArgs;
+    type Output = serde_json::Value;
+    type Error = AgentToolError;
+
+    fn description(&self) -> String {
+        "Add/remove/list dynamic break-glass `watch_rules` (instant alert when a watched group/keyword fires) \
+         or update a conversation's notification `policy` in aumn-hub."
+            .to_string()
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        args_schema::<Self::Args>()
+    }
+
+    async fn call(
+        &self,
+        context: &mut ToolContext,
+        args: Self::Args,
+    ) -> std::result::Result<Self::Output, Self::Error> {
+        let operation = InboundToolCall::from_context(context)?;
+        match args.op.as_str() {
+            "add" => {
+                if let Some(re) = &args.keyword_regex {
+                    regex::Regex::new(re).map_err(|e| {
+                        AgentToolError(format!("invalid keyword_regex `{re}`: {e}"))
+                    })?;
+                }
+                let expires_at_ms = args
+                    .ttl_minutes
+                    .map(|m| now_ms().saturating_add(m.max(1).saturating_mul(60_000)));
+                let rule = self.store.add_watch_rule_once(
+                    operation.as_deref(),
+                    args.source.as_deref(),
+                    args.conversation_id.as_deref(),
+                    args.keyword_regex.as_deref(),
+                    args.note.as_deref().unwrap_or("用户临时盯群规则"),
+                    expires_at_ms,
+                )?;
+                Ok(serde_json::json!({ "added_rule": rule }))
+            }
+            "remove" => {
+                let id = args
+                    .rule_id
+                    .ok_or_else(|| AgentToolError("rule_id is required for remove".into()))?;
+                let removed = self
+                    .store
+                    .remove_watch_rule_once(operation.as_deref(), id)?;
+                Ok(serde_json::json!({ "rule_id": id, "removed": removed }))
+            }
+            "list" => {
+                let rules = self.store.list_active_watch_rules(now_ms())?;
+                Ok(serde_json::json!({ "active_rules": rules }))
+            }
+            "set_policy" => {
+                let src = args
+                    .source
+                    .as_deref()
+                    .ok_or_else(|| AgentToolError("source is required for set_policy".into()))?;
+                let cid = args.conversation_id.as_deref().ok_or_else(|| {
+                    AgentToolError("conversation_id is required for set_policy".into())
+                })?;
+                let hub = operation
+                    .as_deref()
+                    .map_or_else(|| self.hub.clone(), |key| self.hub.with_write_key(key));
+                let updated = hub
+                    .patch_conversation_policy(src, cid, args.policy.as_deref(), None)
+                    .await?;
+                Ok(serde_json::json!({ "updated_conversation": updated }))
+            }
+            other => Err(AgentToolError(format!(
+                "unsupported manage_watch_rule op `{other}`"
+            ))),
+        }
+    }
+}
+
+// ============================================================================
+// PART 2: SUBAGENT DEEP TOOLS (assistant_worker & patrol)
+// ============================================================================
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct InboxSearchArgs {
+    #[serde(default)]
+    pub query: Option<String>,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub conversation_id: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+#[derive(Clone)]
+pub struct InboxSearchTool {
+    pub hub: HubClient,
+}
+
+impl Tool for InboxSearchTool {
+    const NAME: &'static str = "inbox_search";
+    type Args = InboxSearchArgs;
+    type Output = serde_json::Value;
+    type Error = AgentToolError;
+
+    fn description(&self) -> String {
+        "Search multi-source inbox messages in aumn-hub via FTS5 keywords, source, or conversation_id."
+            .to_string()
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        args_schema::<Self::Args>()
+    }
+
+    async fn call(
+        &self,
+        _context: &mut ToolContext,
+        args: Self::Args,
+    ) -> std::result::Result<Self::Output, Self::Error> {
+        let limit = args.limit.unwrap_or(30).clamp(1, 100);
+        let events = self
+            .hub
+            .search_inbox(
+                args.query.as_deref(),
+                args.source.as_deref(),
+                args.conversation_id.as_deref(),
+                None,
+                None,
+                limit,
+            )
+            .await?;
+        Ok(serde_json::json!({ "count": events.len(), "events": events }))
+    }
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct InboxContextArgs {
+    pub source: String,
+    pub conversation_id: String,
+    #[serde(default)]
+    pub around_id: Option<i64>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+#[derive(Clone)]
+pub struct InboxContextTool {
+    pub hub: HubClient,
+}
+
+impl Tool for InboxContextTool {
+    const NAME: &'static str = "inbox_context";
+    type Args = InboxContextArgs;
+    type Output = serde_json::Value;
+    type Error = AgentToolError;
+
+    fn description(&self) -> String {
+        "Fetch surrounding messages in the same conversation to verify whether group members changed their minds later."
+            .to_string()
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        args_schema::<Self::Args>()
+    }
+
+    async fn call(
+        &self,
+        _context: &mut ToolContext,
+        args: Self::Args,
+    ) -> std::result::Result<Self::Output, Self::Error> {
+        let limit = args.limit.unwrap_or(25).clamp(1, 80);
+        let events = self
+            .hub
+            .inbox_context(&args.source, &args.conversation_id, args.around_id, limit)
+            .await?;
+        Ok(serde_json::json!({ "count": events.len(), "events": events }))
+    }
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct CalendarQueryArgs {
+    pub from_time: String,
+    pub to_time: String,
+}
+
+#[derive(Clone)]
+pub struct CalendarQueryTool {
+    pub hub: HubClient,
+    pub timezone: String,
+}
+
+impl Tool for CalendarQueryTool {
+    const NAME: &'static str = "calendar_query";
+    type Args = CalendarQueryArgs;
+    type Output = serde_json::Value;
+    type Error = AgentToolError;
+
+    fn description(&self) -> String {
+        "Query confirmed and tentative calendar events within `[from_time, to_time]` to check free slots and conflicts."
+            .to_string()
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        args_schema::<Self::Args>()
+    }
+
+    async fn call(
+        &self,
+        _context: &mut ToolContext,
+        args: Self::Args,
+    ) -> std::result::Result<Self::Output, Self::Error> {
+        let from_ms = parse_flexible_time_ms(&args.from_time, &self.timezone)?;
+        let to_ms = parse_flexible_time_ms(&args.to_time, &self.timezone)?;
+        let events = self
+            .hub
+            .list_calendar_events(from_ms, to_ms, Some(&["confirmed", "tentative"]))
+            .await?;
+        Ok(serde_json::json!({ "count": events.len(), "events": events }))
+    }
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct CalendarProposeArgs {
+    pub title: String,
+    pub start_at: String,
+    pub end_at: String,
+    #[serde(default)]
+    pub location: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub category: Option<String>,
+    #[serde(default)]
+    pub event_kind: Option<String>,
+    #[serde(default)]
+    pub confidence: Option<f64>,
+    #[serde(default)]
+    pub source_inbox_id: Option<i64>,
+    #[serde(default)]
+    pub external_id: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct CalendarProposeTool {
+    pub hub: HubClient,
+    pub timezone: String,
+    pub store: Store,
+    pub task_id: String,
+}
+
+impl Tool for CalendarProposeTool {
+    const NAME: &'static str = "calendar_propose";
+    type Args = CalendarProposeArgs;
+    type Output = serde_json::Value;
+    type Error = AgentToolError;
+
+    fn description(&self) -> String {
+        "Create a `tentative` calendar proposal in aumn-hub (never overwrites `confirmed` events; \
+         the system automatically attaches an interactive TG approval card when your worker finishes)."
+            .to_string()
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        args_schema::<Self::Args>()
+    }
+
+    async fn call(
+        &self,
+        _context: &mut ToolContext,
+        args: Self::Args,
+    ) -> std::result::Result<Self::Output, Self::Error> {
+        let start_at_ms = parse_flexible_time_ms(&args.start_at, &self.timezone)?;
+        let end_at_ms = parse_flexible_time_ms(&args.end_at, &self.timezone)?;
+        if end_at_ms < start_at_ms {
+            return Err(AgentToolError(
+                "end_at must be greater than or equal to start_at".into(),
+            ));
+        }
+        let mut request = ProposalCalendarRequest {
+            title: args.title,
+            description: args.description,
+            location: args.location,
+            category: args.category.unwrap_or_else(|| "general".to_string()),
+            event_kind: args.event_kind.unwrap_or_else(|| "span".to_string()),
+            all_day: false,
+            start_at_ms,
+            end_at_ms,
+            timezone: self.timezone.clone(),
+            confidence: args.confidence,
+            source_inbox_id: args.source_inbox_id,
+            external_id: args.external_id,
+        };
+        let json = serde_json::to_vec(&request).map_err(anyhow::Error::from)?;
+        let key = format!("worker:{}:{:x}", self.task_id, Sha256::digest(json));
+        request.external_id.get_or_insert_with(|| key.clone());
+        let prepared = self
+            .store
+            .prepare_worker_proposal(&self.task_id, &key, &request)?;
+        let ev = prepared.resolve(&self.store, &self.hub).await?;
+        Ok(serde_json::json!({ "proposed_event": ev }))
+    }
+}

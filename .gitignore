@@ -1,0 +1,13 @@
+/target
+/config/agent.toml
+/config/secrets.env
+*.db
+*.db-shm
+*.db-wal
+.DS_Store
+.env
+/data/codex_auth.json
+/data/codex_auth.json.*
+/data/acp_codex_home/
+/data/acp-*/
+/data/coder-worktrees/

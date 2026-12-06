@@ -1,0 +1,1074 @@
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use base64::Engine;
+use base64::prelude::BASE64_URL_SAFE_NO_PAD;
+use rig_agent::AgentBuilder;
+use rig_core::completion::{Effort, OnUnsupported, Reasoning};
+use rig_core::http_client::{
+    DynHttpClient, Error as HttpError, Exchange, HeaderMap, HeaderValue, HttpMiddleware,
+    Result as HttpResult, StatusCode,
+};
+use rig_core::operation::Completion;
+use rig_core::providers::chatgpt;
+use rig_core::providers::gemini::GeminiConfig;
+use rig_core::providers::openai::OpenAIConfig;
+use rig_core::tool::{Tool, ToolContext, args_schema};
+use rig_core::wasm_compat::WasmBoxedFuture;
+use rig_core::{DynModel, Model};
+use rig_reqwest::ReqwestClient;
+use schemars::JsonSchema;
+use serde::Deserialize;
+use tokio::sync::{Mutex, RwLock};
+use tracing::{debug, info, warn};
+
+use crate::config::{AgentConfig, ModelRouteConfig, WorkerModelConfig, expand_tilde};
+
+use super::gemini_live::{GeminiLiveWs, LiveSessions};
+
+const TOKEN_EXPIRY_SKEW_SECS: i64 = 120;
+const DEVICE_CODE_URL: &str = "https://auth.openai.com/api/accounts/deviceauth/usercode";
+const DEVICE_TOKEN_URL: &str = "https://auth.openai.com/api/accounts/deviceauth/token";
+const DEVICE_VERIFY_URL: &str = "https://auth.openai.com/codex/device";
+const DEVICE_CALLBACK_URI: &str = "https://auth.openai.com/deviceauth/callback";
+
+#[derive(Debug, Clone)]
+pub struct ResolvedCodexAuth {
+    pub access_token: String,
+    pub id_token: Option<String>,
+    pub account_id: Option<String>,
+    pub expires_at_epoch: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OAuthRefreshResponse {
+    access_token: String,
+    refresh_token: Option<String>,
+    id_token: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DeviceCodeInitResponse {
+    device_auth_id: String,
+    #[serde(alias = "usercode")]
+    user_code: String,
+    interval: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DeviceTokenPollResponse {
+    authorization_code: String,
+    code_verifier: String,
+}
+
+/// Cross-process RAII advisory file lock (`flock(LOCK_EX)`) so even concurrent processes
+/// (`aumn-agent serve` + `probe-llm` / `replay`) serialize single-use refresh token rotation.
+struct CrossProcessLockGuard {
+    file: File,
+}
+
+impl CrossProcessLockGuard {
+    async fn acquire(lock_path: PathBuf) -> Result<Self> {
+        tokio::task::spawn_blocking(move || {
+            if let Some(parent) = lock_path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)?;
+            }
+            #[cfg(unix)]
+            let file = {
+                use std::os::unix::fs::OpenOptionsExt;
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .read(true)
+                    .write(true)
+                    .truncate(false)
+                    .mode(0o600)
+                    .custom_flags(libc::O_NOFOLLOW)
+                    .open(&lock_path)
+                    .with_context(|| format!("failed to open lockfile {}", lock_path.display()))?
+            };
+            #[cfg(not(unix))]
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(false)
+                .open(&lock_path)?;
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::io::AsRawFd;
+                let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+                if rc != 0 {
+                    return Err(std::io::Error::last_os_error())
+                        .context("flock(LOCK_EX) failed on codex_auth lockfile");
+                }
+            }
+            Ok(Self { file })
+        })
+        .await
+        .context("join error acquiring codex_auth flock")?
+    }
+}
+
+impl Drop for CrossProcessLockGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            unsafe {
+                let _ = libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
+            }
+        }
+    }
+}
+
+/// Dedicated OAuth credential manager for `aumn-agent` (`./data/codex_auth.json` or
+/// `/var/lib/aumn-agent/codex_auth.json` — strictly separated from interactive `~/.codex/auth.json`).
+///
+/// Coordinates refreshes across BOTH async tasks (`tokio::sync::Mutex`) AND OS processes
+/// (`flock(LOCK_EX)` on `<auth_path>.lock`), ensuring a single refresher at all times.
+#[derive(Clone)]
+pub struct CodexAuthManager {
+    auth_path: PathBuf,
+    oauth_token_url: String,
+    oauth_client_id: String,
+    allow_refresh: bool,
+    http: reqwest::Client,
+    cache: Arc<RwLock<Option<ResolvedCodexAuth>>>,
+    refresh_lock: Arc<Mutex<()>>,
+    force_refresh: Arc<AtomicBool>,
+}
+
+impl CodexAuthManager {
+    pub fn new(
+        auth_path: impl Into<PathBuf>,
+        oauth_token_url: impl Into<String>,
+        oauth_client_id: impl Into<String>,
+        allow_refresh: bool,
+    ) -> Self {
+        let auth_path = expand_tilde(&auth_path.into());
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(20))
+            .build()
+            .unwrap_or_default();
+        Self {
+            auth_path,
+            oauth_token_url: oauth_token_url.into(),
+            oauth_client_id: oauth_client_id.into(),
+            allow_refresh,
+            http,
+            cache: Arc::new(RwLock::new(None)),
+            refresh_lock: Arc::new(Mutex::new(())),
+            force_refresh: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn auth_path(&self) -> &Path {
+        &self.auth_path
+    }
+
+    pub fn invalidate(&self) {
+        self.force_refresh.store(true, Ordering::SeqCst);
+    }
+
+    /// Exports an ephemeral access-token-only `CODEX_HOME` directory (with an empty `refresh_token`
+    /// so no real refresh secret is ever exposed) compatible with `codex-cli >= 0.174` `auth.json`
+    /// deserialization (`auth_mode = "chatgpt"`, valid JWT `id_token`, `access_token`,
+    /// `refresh_token = ""`, `account_id`, `last_refresh`), so child `codex exec` runs never rotate
+    /// tokens or touch `~/.codex/auth.json`!
+    pub async fn prepare_ephemeral_codex_home(&self, base_dir: &Path) -> Result<PathBuf> {
+        let creds = self.valid_credentials().await?;
+        let home_dir = base_dir.join("acp_codex_home");
+        let eph_auth = home_dir.join("auth.json");
+        validate_auth_path_isolation(&eph_auth)?;
+        let id_token = creds
+            .id_token
+            .as_deref()
+            .filter(|tok| decode_jwt_payload(tok).is_some())
+            .map(ToString::to_string)
+            .or_else(|| decode_jwt_payload(&creds.access_token).map(|_| creds.access_token.clone()))
+            .unwrap_or_else(|| {
+                synthesize_minimal_id_jwt(creds.account_id.as_deref(), creds.expires_at_epoch)
+            });
+        let doc = serde_json::json!({
+            "auth_mode": "chatgpt",
+            "OPENAI_API_KEY": serde_json::Value::Null,
+            "tokens": {
+                "id_token": id_token,
+                "access_token": creds.access_token,
+                "refresh_token": "",
+                "account_id": creds.account_id,
+            },
+            "last_refresh": jiff::Timestamp::now().to_string(),
+        });
+        atomic_write_json_0600(&eph_auth, &doc)?;
+        Ok(home_dir)
+    }
+
+    /// Runs OpenAI's official Device Code OAuth flow to create an independent session in `self.auth_path`,
+    /// completely decoupled from interactive `~/.codex/auth.json`.
+    pub async fn login_device_flow(&self) -> Result<ResolvedCodexAuth> {
+        validate_auth_path_isolation(&self.auth_path)?;
+        let init_resp = self
+            .http
+            .post(DEVICE_CODE_URL)
+            .json(&serde_json::json!({ "client_id": self.oauth_client_id }))
+            .send()
+            .await
+            .context("failed to request ChatGPT device code")?;
+
+        if !init_resp.status().is_success() {
+            let status = init_resp.status();
+            let text = init_resp.text().await.unwrap_or_default();
+            bail!("device code init failed ({status}): {text}");
+        }
+        let device: DeviceCodeInitResponse = init_resp.json().await?;
+        let poll_secs = device
+            .interval
+            .as_ref()
+            .and_then(|v| {
+                v.as_u64()
+                    .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+            })
+            .unwrap_or(5)
+            .max(2);
+
+        println!("============================================================");
+        println!("  aumn-agent Dedicated ChatGPT Subscription Login");
+        println!("  1) Open:  {DEVICE_VERIFY_URL}");
+        println!("  2) Enter: {}", device.user_code);
+        println!(
+            "  Credentials will be saved to isolated store: {}",
+            self.auth_path.display()
+        );
+        println!("============================================================");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(15 * 60);
+        let code_pair = loop {
+            if std::time::Instant::now() >= deadline {
+                bail!("timed out waiting for device code authorization");
+            }
+            tokio::time::sleep(Duration::from_secs(poll_secs)).await;
+
+            let poll_resp = self
+                .http
+                .post(DEVICE_TOKEN_URL)
+                .json(&serde_json::json!({
+                    "device_auth_id": device.device_auth_id,
+                    "user_code": device.user_code,
+                }))
+                .send()
+                .await?;
+
+            let status = poll_resp.status();
+            if status.as_u16() == 403 || status.as_u16() == 404 {
+                continue;
+            }
+            if !status.is_success() {
+                let body = poll_resp.text().await.unwrap_or_default();
+                bail!("device authorization failed ({status}): {body}");
+            }
+            break poll_resp.json::<DeviceTokenPollResponse>().await?;
+        };
+
+        let token_resp = self
+            .http
+            .post(&self.oauth_token_url)
+            .form(&[
+                ("grant_type", "authorization_code"),
+                ("client_id", self.oauth_client_id.as_str()),
+                ("code", code_pair.authorization_code.as_str()),
+                ("code_verifier", code_pair.code_verifier.as_str()),
+                ("redirect_uri", DEVICE_CALLBACK_URI),
+            ])
+            .send()
+            .await
+            .context("failed exchanging device authorization code")?;
+
+        if !token_resp.status().is_success() {
+            let status = token_resp.status();
+            let body = token_resp.text().await.unwrap_or_default();
+            bail!("OAuth code exchange failed ({status}): {body}");
+        }
+        let tokens: OAuthRefreshResponse = token_resp.json().await?;
+
+        let lock_path = self.lockfile_path();
+        let _flock = CrossProcessLockGuard::acquire(lock_path).await?;
+        let base_doc = serde_json::json!({ "auth_mode": "chatgpt" });
+        let resolved = self.persist_refreshed(base_doc, tokens, None)?;
+        *self.cache.write().await = Some(resolved.clone());
+        println!(
+            "Successfully saved isolated ChatGPT subscription session to {}",
+            self.auth_path.display()
+        );
+        Ok(resolved)
+    }
+
+    fn lockfile_path(&self) -> PathBuf {
+        let mut os = self.auth_path.as_os_str().to_os_string();
+        os.push(".lock");
+        PathBuf::from(os)
+    }
+
+    pub async fn valid_credentials(&self) -> Result<ResolvedCodexAuth> {
+        if let Ok(env_token) =
+            std::env::var("CHATGPT_ACCESS_TOKEN").or_else(|_| std::env::var("CODEX_ACCESS_TOKEN"))
+            && !env_token.trim().is_empty()
+        {
+            let id_token = std::env::var("CHATGPT_ID_TOKEN")
+                .or_else(|_| std::env::var("CODEX_ID_TOKEN"))
+                .ok()
+                .filter(|s| !s.trim().is_empty());
+            let account_id = std::env::var("CHATGPT_ACCOUNT_ID")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| id_token.as_deref().and_then(extract_jwt_account_id))
+                .or_else(|| extract_jwt_account_id(&env_token));
+            return Ok(ResolvedCodexAuth {
+                expires_at_epoch: extract_jwt_exp(&env_token),
+                access_token: env_token,
+                id_token,
+                account_id,
+            });
+        }
+
+        if !self.force_refresh.load(Ordering::SeqCst)
+            && let Some(cached) = self.cache.read().await.clone()
+            && !is_expired(cached.expires_at_epoch)
+        {
+            return Ok(cached);
+        }
+
+        let _in_proc_guard = self.refresh_lock.lock().await;
+        validate_auth_path_isolation(&self.auth_path)?;
+        let _cross_proc_guard = CrossProcessLockGuard::acquire(self.lockfile_path()).await?;
+        let forced = self.force_refresh.swap(false, Ordering::SeqCst);
+
+        // Re-read disk AFTER acquiring both in-process and cross-process locks!
+        let raw_doc = self.read_auth_json()?;
+        let disk_access = json_str(&raw_doc, &["tokens", "access_token"])
+            .or_else(|| json_str(&raw_doc, &["access_token"]));
+        let disk_refresh = json_str(&raw_doc, &["tokens", "refresh_token"])
+            .or_else(|| json_str(&raw_doc, &["refresh_token"]));
+        let disk_id_token = json_str(&raw_doc, &["tokens", "id_token"])
+            .or_else(|| json_str(&raw_doc, &["id_token"]));
+        let disk_account_id = json_str(&raw_doc, &["tokens", "account_id"])
+            .or_else(|| json_str(&raw_doc, &["account_id"]))
+            .or_else(|| disk_id_token.as_deref().and_then(extract_jwt_account_id))
+            .or_else(|| disk_access.as_deref().and_then(extract_jwt_account_id));
+
+        if !forced && let Some(access) = disk_access.clone() {
+            let exp = extract_jwt_exp(&access);
+            if !is_expired(exp) {
+                let resolved = ResolvedCodexAuth {
+                    access_token: access,
+                    id_token: disk_id_token,
+                    account_id: disk_account_id,
+                    expires_at_epoch: exp,
+                };
+                *self.cache.write().await = Some(resolved.clone());
+                return Ok(resolved);
+            }
+        }
+
+        if !self.allow_refresh {
+            if let Some(access) = disk_access {
+                let exp = extract_jwt_exp(&access);
+                if exp.is_none_or(|e| jiff::Timestamp::now().as_second() < e) {
+                    return Ok(ResolvedCodexAuth {
+                        access_token: access,
+                        id_token: disk_id_token,
+                        account_id: disk_account_id,
+                        expires_at_epoch: exp,
+                    });
+                }
+            }
+            bail!(
+                "access_token in {} is expired and `allow_token_refresh = false` for this process; \
+                 let `aumn-agent serve` refresh it or run `aumn-agent auth refresh`",
+                self.auth_path.display()
+            );
+        }
+
+        let Some(refresh_token) = disk_refresh.clone() else {
+            if let Some(access) = disk_access {
+                let resolved = ResolvedCodexAuth {
+                    expires_at_epoch: extract_jwt_exp(&access),
+                    access_token: access,
+                    id_token: disk_id_token,
+                    account_id: disk_account_id,
+                };
+                *self.cache.write().await = Some(resolved.clone());
+                return Ok(resolved);
+            }
+            bail!(
+                "no valid access_token or refresh_token in {}; run `aumn-agent auth login` first",
+                self.auth_path.display()
+            );
+        };
+
+        debug!(
+            path = %self.auth_path.display(),
+            "refreshing dedicated ChatGPT OAuth access token under exclusive flock"
+        );
+        let refreshed = self.exchange_refresh_token(&refresh_token).await?;
+        let resolved = self.persist_refreshed(raw_doc, refreshed, disk_account_id)?;
+        *self.cache.write().await = Some(resolved.clone());
+        info!(path = %self.auth_path.display(), "rotated dedicated ChatGPT OAuth token");
+        Ok(resolved)
+    }
+
+    fn read_auth_json(&self) -> Result<serde_json::Value> {
+        validate_auth_path_isolation(&self.auth_path)?;
+        let raw = std::fs::read_to_string(&self.auth_path).with_context(|| {
+            format!(
+                "failed to read dedicated Codex credentials at {} (run `aumn-agent auth login`)",
+                self.auth_path.display()
+            )
+        })?;
+        serde_json::from_str(&raw)
+            .with_context(|| format!("invalid JSON in {}", self.auth_path.display()))
+    }
+
+    async fn exchange_refresh_token(&self, refresh_token: &str) -> Result<OAuthRefreshResponse> {
+        let resp = self
+            .http
+            .post(&self.oauth_token_url)
+            .json(&serde_json::json!({
+                "client_id": self.oauth_client_id,
+                "grant_type": "refresh_token",
+                "refresh_token": refresh_token,
+            }))
+            .send()
+            .await
+            .context("failed to reach OpenAI OAuth token endpoint")?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            bail!("OpenAI OAuth token refresh failed ({status}): {body}");
+        }
+        resp.json::<OAuthRefreshResponse>()
+            .await
+            .context("failed to decode OpenAI OAuth token response")
+    }
+
+    fn persist_refreshed(
+        &self,
+        mut doc: serde_json::Value,
+        refreshed: OAuthRefreshResponse,
+        fallback_account_id: Option<String>,
+    ) -> Result<ResolvedCodexAuth> {
+        let exp = extract_jwt_exp(&refreshed.access_token);
+        let account_id = refreshed
+            .id_token
+            .as_deref()
+            .and_then(extract_jwt_account_id)
+            .or_else(|| extract_jwt_account_id(&refreshed.access_token))
+            .or(fallback_account_id);
+
+        if let Some(root) = doc.as_object_mut() {
+            root.insert(
+                "last_refresh".to_string(),
+                serde_json::Value::String(jiff::Timestamp::now().to_string()),
+            );
+            let tokens_entry = root
+                .entry("tokens")
+                .or_insert_with(|| serde_json::json!({}));
+            if let Some(tokens) = tokens_entry.as_object_mut() {
+                tokens.insert(
+                    "access_token".to_string(),
+                    serde_json::Value::String(refreshed.access_token.clone()),
+                );
+                if let Some(rt) = &refreshed.refresh_token {
+                    tokens.insert(
+                        "refresh_token".to_string(),
+                        serde_json::Value::String(rt.clone()),
+                    );
+                }
+                if let Some(id_tok) = &refreshed.id_token {
+                    tokens.insert(
+                        "id_token".to_string(),
+                        serde_json::Value::String(id_tok.clone()),
+                    );
+                }
+                if let Some(acc) = &account_id {
+                    tokens.insert(
+                        "account_id".to_string(),
+                        serde_json::Value::String(acc.clone()),
+                    );
+                }
+            }
+        }
+
+        let persisted_id_token = refreshed
+            .id_token
+            .clone()
+            .or_else(|| json_str(&doc, &["tokens", "id_token"]))
+            .or_else(|| json_str(&doc, &["id_token"]));
+
+        validate_auth_path_isolation(&self.auth_path)?;
+        atomic_write_json_0600(&self.auth_path, &doc)?;
+
+        Ok(ResolvedCodexAuth {
+            access_token: refreshed.access_token,
+            id_token: persisted_id_token,
+            account_id,
+            expires_at_epoch: exp,
+        })
+    }
+}
+
+pub(crate) fn validate_auth_path_isolation(candidate: &Path) -> Result<()> {
+    ensure_distinct_auth_paths(candidate, &expand_tilde(Path::new("~/.codex/auth.json")))?;
+    if let Some(home) = std::env::var_os("CODEX_HOME").filter(|home| !home.is_empty()) {
+        ensure_distinct_auth_paths(candidate, &PathBuf::from(home).join("auth.json"))?;
+    }
+    Ok(())
+}
+
+fn ensure_distinct_auth_paths(candidate: &Path, interactive: &Path) -> Result<()> {
+    fn resolve(path: &Path) -> Result<PathBuf> {
+        match path.canonicalize() {
+            Ok(abs) => Ok(abs),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let path = std::path::absolute(path)?;
+                let Some(name) = path.file_name() else {
+                    return Ok(path);
+                };
+                Ok(resolve(path.parent().context("missing auth path parent")?)?.join(name))
+            }
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    let resolved = resolve(candidate)?;
+    let protected = resolve(interactive)?;
+    ensure!(
+        resolved != protected,
+        "Codex auth must use a dedicated store separate from ~/.codex/auth.json"
+    );
+    if let Ok(meta) = std::fs::symlink_metadata(candidate) {
+        ensure!(meta.is_file(), "Codex auth path must be a regular file");
+        #[cfg(unix)]
+        if let Ok(interactive_meta) = std::fs::metadata(interactive) {
+            use std::os::unix::fs::MetadataExt;
+            ensure!(
+                meta.dev() != interactive_meta.dev() || meta.ino() != interactive_meta.ino(),
+                "Codex auth must use a dedicated store separate from ~/.codex/auth.json"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod auth_path_tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn rejects_interactive_path_and_aliases() -> Result<()> {
+        let tmp = tempfile::TempDir::new()?;
+        let interactive = tmp.path().join(".codex");
+        fs::create_dir(&interactive)?;
+        let protected = interactive.join("auth.json");
+        let dir_alias = tmp.path().join("alias");
+        symlink(&interactive, &dir_alias)?;
+        for candidate in [&protected, &dir_alias.join("auth.json")] {
+            assert!(ensure_distinct_auth_paths(candidate, &protected).is_err());
+        }
+        fs::write(&protected, "interactive")?;
+        let file_alias = tmp.path().join("file_alias");
+        fs::hard_link(&protected, &file_alias)?;
+        assert!(ensure_distinct_auth_paths(&file_alias, &protected).is_err());
+        let isolated = tmp.path().join("data/codex_auth.json");
+        ensure_distinct_auth_paths(&isolated, &protected)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ephemeral_codex_home_is_accepted_by_real_codex_cli_without_exposing_refresh_token()
+    -> Result<()> {
+        let tmp = tempfile::TempDir::new()?;
+        let auth_path = tmp.path().join("dedicated_codex_auth.json");
+        let exp = jiff::Timestamp::now().as_second() + 3600;
+        let header = BASE64_URL_SAFE_NO_PAD.encode(r#"{"alg":"none","typ":"JWT"}"#);
+        let payload = BASE64_URL_SAFE_NO_PAD.encode(serde_json::to_vec(&serde_json::json!({
+            "exp": exp,
+            "https://api.openai.com/auth": {
+                "chatgpt_account_id": "acct_real_cli_check"
+            }
+        }))?);
+        let jwt = format!("{header}.{payload}.sig");
+        fs::write(
+            &auth_path,
+            serde_json::to_string_pretty(&serde_json::json!({
+                "auth_mode": "chatgpt",
+                "tokens": {
+                    "access_token": jwt,
+                    "refresh_token": "rt_secret_parent_only",
+                    "account_id": "acct_real_cli_check"
+                }
+            }))?,
+        )?;
+
+        let mgr = CodexAuthManager::new(
+            auth_path,
+            "http://127.0.0.1:1/oauth/token",
+            "app_EMoamEEZ73f0CkXaXp7hrann",
+            false,
+        );
+        let eph_home = mgr.prepare_ephemeral_codex_home(tmp.path()).await?;
+        let raw_eph = fs::read_to_string(eph_home.join("auth.json"))?;
+        assert!(
+            !raw_eph.contains("rt_secret_parent_only"),
+            "ephemeral auth.json must never leak parent refresh_token"
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&raw_eph)?;
+        assert_eq!(parsed["tokens"]["refresh_token"].as_str(), Some(""));
+        assert!(parsed["tokens"]["id_token"].as_str().is_some());
+
+        match std::process::Command::new("codex")
+            .args(["login", "status"])
+            .env("CODEX_HOME", &eph_home)
+            .env_remove("OPENAI_API_KEY")
+            .output()
+        {
+            Ok(output) => {
+                let combined = format!(
+                    "{}\n{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                assert!(
+                    output.status.success(),
+                    "real `codex login status` rejected exported auth.json ({}): {combined}",
+                    output.status
+                );
+                assert!(
+                    combined.contains("ChatGPT"),
+                    "unexpected `codex login status` output: {combined}"
+                );
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+        Ok(())
+    }
+}
+
+pub fn atomic_write_json_0600(path: &Path, value: &serde_json::Value) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    // NamedTempFile creates private (0600 on Unix) files with unique names.
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    serde_json::to_writer_pretty(&mut tmp, value)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path)?;
+    Ok(())
+}
+
+fn json_str(doc: &serde_json::Value, path: &[&str]) -> Option<String> {
+    let mut cur = doc;
+    for key in path {
+        cur = cur.get(*key)?;
+    }
+    cur.as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+fn is_expired(expires_at_epoch: Option<i64>) -> bool {
+    let Some(exp) = expires_at_epoch else {
+        return false;
+    };
+    let now = jiff::Timestamp::now().as_second();
+    now + TOKEN_EXPIRY_SKEW_SECS >= exp
+}
+
+fn synthesize_minimal_id_jwt(account_id: Option<&str>, expires_at_epoch: Option<i64>) -> String {
+    let header = BASE64_URL_SAFE_NO_PAD.encode(r#"{"alg":"none","typ":"JWT"}"#);
+    let exp = expires_at_epoch.unwrap_or_else(|| jiff::Timestamp::now().as_second() + 3600);
+    let payload_val = serde_json::json!({
+        "exp": exp,
+        "https://api.openai.com/auth": {
+            "chatgpt_account_id": account_id.unwrap_or("chatgpt_ephemeral")
+        }
+    });
+    let payload = BASE64_URL_SAFE_NO_PAD
+        .encode(serde_json::to_vec(&payload_val).unwrap_or_else(|_| b"{}".to_vec()));
+    format!("{header}.{payload}.sig")
+}
+
+pub fn decode_jwt_payload(jwt: &str) -> Option<serde_json::Value> {
+    let mut parts = jwt.split('.');
+    let _header = parts.next()?;
+    let payload_b64 = parts.next()?;
+    let bytes = BASE64_URL_SAFE_NO_PAD
+        .decode(payload_b64.trim_end_matches('='))
+        .ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+pub fn extract_jwt_exp(jwt: &str) -> Option<i64> {
+    decode_jwt_payload(jwt)?.get("exp")?.as_i64()
+}
+
+pub fn extract_jwt_account_id(jwt: &str) -> Option<String> {
+    let payload = decode_jwt_payload(jwt)?;
+    payload
+        .get("https://api.openai.com/auth")
+        .and_then(|v| v.get("chatgpt_account_id"))
+        .and_then(|v| v.as_str())
+        .or_else(|| payload.get("chatgpt_account_id").and_then(|v| v.as_str()))
+        .map(ToString::to_string)
+}
+
+pub struct CodexOAuthMiddleware {
+    auth: CodexAuthManager,
+}
+
+impl CodexOAuthMiddleware {
+    pub fn new(auth: CodexAuthManager) -> Self {
+        Self { auth }
+    }
+}
+
+impl HttpMiddleware for CodexOAuthMiddleware {
+    fn before_request_headers<'a>(
+        &'a self,
+        _exchange: Exchange<'a>,
+        headers: &'a mut HeaderMap,
+    ) -> WasmBoxedFuture<'a, HttpResult<()>> {
+        Box::pin(async move {
+            let creds = self
+                .auth
+                .valid_credentials()
+                .await
+                .map_err(|e| HttpError::permanent(anyhow!("{e:#}")))?;
+
+            let bearer = HeaderValue::from_str(&format!("Bearer {}", creds.access_token))
+                .map_err(|e| HttpError::permanent(anyhow!("invalid bearer header: {e}")))?;
+            headers.insert("authorization", bearer);
+
+            if let Some(account_id) = creds.account_id
+                && let Ok(val) = HeaderValue::from_str(&account_id)
+            {
+                headers.insert("ChatGPT-Account-Id", val);
+            }
+            Ok(())
+        })
+    }
+
+    fn after_response<'a>(
+        &'a self,
+        _exchange: Exchange<'a>,
+        status: StatusCode,
+        _headers: &'a HeaderMap,
+    ) -> WasmBoxedFuture<'a, HttpResult<()>> {
+        Box::pin(async move {
+            if status == StatusCode::UNAUTHORIZED {
+                warn!("received 401 from Codex backend; invalidating cached OAuth token");
+                self.auth.invalidate();
+            }
+            Ok(())
+        })
+    }
+}
+
+pub fn normalize_codex_base_url(endpoint: &str) -> String {
+    let trimmed = endpoint.trim_end_matches('/');
+    trimmed
+        .strip_suffix("/responses")
+        .unwrap_or(trimmed)
+        .to_string()
+}
+
+#[derive(Clone)]
+pub struct ModelRegistry {
+    cfg: AgentConfig,
+    codex_auth: CodexAuthManager,
+    http: ReqwestClient,
+    main_reasoning: Option<Reasoning>,
+    live_sessions: LiveSessions,
+}
+
+impl ModelRegistry {
+    pub fn new(cfg: AgentConfig) -> Self {
+        let codex_auth = CodexAuthManager::new(
+            cfg.models.worker.codex_auth_path.clone(),
+            cfg.models.worker.oauth_token_url.clone(),
+            cfg.models.worker.oauth_client_id.clone(),
+            cfg.models.worker.allow_token_refresh,
+        );
+        let http = reqwest::Client::builder()
+            .pool_idle_timeout(Duration::from_secs(90))
+            .tcp_keepalive(Duration::from_secs(30))
+            .connect_timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map(ReqwestClient::from)
+            .unwrap_or_default();
+        let main_reasoning = cfg
+            .models
+            .main
+            .reasoning_effort
+            .as_deref()
+            .and_then(|effort| {
+                let reasoning = parse_reasoning_effort(effort);
+                if reasoning.is_none() {
+                    warn!("unrecognized models.main.reasoning_effort, using provider default");
+                }
+                reasoning
+            });
+        Self {
+            cfg,
+            codex_auth,
+            http,
+            main_reasoning,
+            live_sessions: LiveSessions::default(),
+        }
+    }
+
+    pub fn codex_auth(&self) -> &CodexAuthManager {
+        &self.codex_auth
+    }
+
+    pub fn build_ai_studio_gemini(
+        &self,
+        api_key: Option<&str>,
+        base_url: &str,
+        model_name: &str,
+    ) -> Result<DynModel<Completion>> {
+        let config = Self::gemini_config(api_key, base_url)?;
+        Ok(config
+            .connect(self.model_http())
+            .completion(model_name)
+            .erase())
+    }
+
+    fn model_http(&self) -> DynHttpClient {
+        DynHttpClient::new(self.http.clone())
+    }
+
+    fn gemini_config(api_key: Option<&str>, base_url: &str) -> Result<GeminiConfig> {
+        let resolved_key = api_key
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| {
+                std::env::var("GEMINI_API_KEY")
+                    .or_else(|_| std::env::var("GOOGLE_API_KEY"))
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .ok_or_else(|| {
+                anyhow!("missing Google AI Studio API key: set GEMINI_API_KEY in environment")
+            })?;
+
+        let mut gemini_cfg = GeminiConfig::new(resolved_key);
+        if !base_url.trim().is_empty() {
+            gemini_cfg = gemini_cfg.with_base_url(base_url.trim());
+        }
+        Ok(gemini_cfg)
+    }
+
+    pub fn build_codex_oauth(&self, model_name: &str) -> Result<DynModel<Completion>> {
+        self.build_codex_oauth_with(&self.cfg.models.worker, model_name)
+    }
+
+    pub fn build_codex_oauth_with(
+        &self,
+        worker_cfg: &WorkerModelConfig,
+        model_name: &str,
+    ) -> Result<DynModel<Completion>> {
+        let mut openai_cfg =
+            OpenAIConfig::with_key(&chatgpt::DIALECT, "codex-oauth-managed-by-middleware");
+        openai_cfg.instructions = None;
+        openai_cfg.base_url = normalize_codex_base_url(&worker_cfg.codex_endpoint);
+
+        let http = self
+            .model_http()
+            .with_middleware(CodexOAuthMiddleware::new(self.codex_auth.clone()));
+        Ok(openai_cfg.connect(http).responses(model_name).erase())
+    }
+
+    pub fn main_model(&self) -> Result<DynModel<Completion>> {
+        self.route_model(&self.cfg.models.main)
+    }
+
+    pub fn main_reasoning(&self) -> Option<Reasoning> {
+        self.main_reasoning
+    }
+
+    pub fn worker_model(&self) -> Result<DynModel<Completion>> {
+        match self.cfg.models.worker.provider.as_str() {
+            "gemini" | "ai_studio" | "ai_studio_gemini" => self.build_ai_studio_gemini(
+                self.cfg.models.main.api_key.as_deref(),
+                &self.cfg.models.main.api_base_url,
+                &self.cfg.models.worker.model,
+            ),
+            _ => self.build_codex_oauth(&self.cfg.models.worker.model),
+        }
+    }
+
+    pub fn patrol_model(&self) -> Result<DynModel<Completion>> {
+        match self.cfg.models.patrol.provider.as_str() {
+            "gemini" | "ai_studio" | "ai_studio_gemini" => self.build_ai_studio_gemini(
+                self.cfg.models.main.api_key.as_deref(),
+                &self.cfg.models.main.api_base_url,
+                &self.cfg.models.patrol.model,
+            ),
+            _ => self.build_codex_oauth(&self.cfg.models.patrol.model),
+        }
+    }
+
+    fn route_model(&self, route: &ModelRouteConfig) -> Result<DynModel<Completion>> {
+        match route.provider.as_str() {
+            "codex_oauth" | "chatgpt" | "codex" => self.build_codex_oauth(&route.model),
+            _ if route.transport == "gemini_live_ws" => {
+                let config = Self::gemini_config(route.api_key.as_deref(), &route.api_base_url)?;
+                let base = config.base_url.clone();
+                let rest = config.connect(self.model_http()).completion(&route.model);
+                let transport = GeminiLiveWs::new(
+                    rest.transport,
+                    &base,
+                    route.gemini_live_ws_url.as_deref(),
+                    self.live_sessions.clone(),
+                );
+                Ok(Model::new(rest.wire, transport).erase())
+            }
+            _ => self.build_ai_studio_gemini(
+                route.api_key.as_deref(),
+                &route.api_base_url,
+                &route.model,
+            ),
+        }
+    }
+}
+
+pub fn parse_reasoning_effort(value: &str) -> Option<Reasoning> {
+    Some(match value.trim().to_ascii_lowercase().as_str() {
+        "off" => Reasoning::Off,
+        "minimal" => Reasoning::Effort(Effort::Minimal),
+        "low" => Reasoning::Effort(Effort::Low),
+        "medium" => Reasoning::Effort(Effort::Medium),
+        "high" => Reasoning::Effort(Effort::High),
+        _ => return None,
+    })
+}
+
+// ---- Phase 0 Probe Tool (`cargo run -- probe-llm`) ----
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ProbeClockArgs {
+    timezone: String,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct ProbeToolError(String);
+
+struct ProbeClockTool;
+
+impl Tool for ProbeClockTool {
+    const NAME: &'static str = "probe_host_clock";
+    type Args = ProbeClockArgs;
+    type Output = serde_json::Value;
+    type Error = ProbeToolError;
+
+    fn description(&self) -> String {
+        "Returns current host timestamp and probe verification nonce for the requested timezone."
+            .to_string()
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        args_schema::<Self::Args>()
+    }
+
+    async fn call(
+        &self,
+        _context: &mut ToolContext,
+        args: Self::Args,
+    ) -> std::result::Result<Self::Output, Self::Error> {
+        let tz = jiff::tz::TimeZone::get(&args.timezone).unwrap_or(jiff::tz::TimeZone::UTC);
+        let zoned = jiff::Timestamp::now().to_zoned(tz);
+        Ok(serde_json::json!({
+            "timezone": args.timezone,
+            "local_time": zoned.to_string(),
+            "probe_nonce": "AUMN-PROBE-OK-42"
+        }))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeTarget {
+    All,
+    Gemini,
+    Codex,
+}
+
+pub async fn run_llm_probe(cfg: &AgentConfig, target: ProbeTarget) -> Result<()> {
+    let registry = ModelRegistry::new(cfg.clone());
+
+    if matches!(target, ProbeTarget::All | ProbeTarget::Gemini) {
+        println!(
+            "==> [Phase 0.2] Probing Google AI Studio Gemini ({} @ {})...",
+            cfg.models.main.model, cfg.models.main.api_base_url
+        );
+        let model = registry.build_ai_studio_gemini(
+            cfg.models.main.api_key.as_deref(),
+            &cfg.models.main.api_base_url,
+            &cfg.models.main.model,
+        )?;
+        let reply = execute_single_probe(model, "ai_studio_gemini").await?;
+        println!("    AI Studio Gemini OK -> {reply}");
+    }
+
+    if matches!(target, ProbeTarget::All | ProbeTarget::Codex) {
+        println!(
+            "==> [Phase 0.3] Probing ChatGPT Pro 20x Subscription OAuth ({}, store={})...",
+            cfg.models.worker.model,
+            cfg.models.worker.codex_auth_path.display()
+        );
+        let model = registry.build_codex_oauth(&cfg.models.worker.model)?;
+        let reply = execute_single_probe(model, "codex_oauth").await?;
+        println!("    Codex Subscription OAuth OK -> {reply}");
+    }
+
+    Ok(())
+}
+
+pub async fn execute_single_probe(model: DynModel<Completion>, label: &str) -> Result<String> {
+    let agent = AgentBuilder::new(model)
+        .name(format!("probe-{label}"))
+        .preamble(
+            "你是 aumn-agent 通道探针。必须先调用一次 `probe_host_clock` 工具（timezone 传 Asia/Shanghai），\
+             然后用一句话原样包含工具返回的 `probe_nonce` 和当前时间回答，不要说多余套话。",
+        )
+        .on_unsupported(OnUnsupported::Ignore)
+        .default_max_turns(3)
+        .tool(ProbeClockTool)
+        .build();
+
+    let resp = agent
+        .prompt("请执行通道连通性与工具回调自检。")
+        .max_turns(3)
+        .run()
+        .await
+        .with_context(|| format!("probe failed on {label}"))?;
+
+    Ok(resp.output().trim().to_string())
+}

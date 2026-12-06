@@ -1,0 +1,319 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use rig_agent::AgentBuilder;
+use rig_core::completion::OnUnsupported;
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, info, warn};
+
+use crate::config::AgentConfig;
+use crate::hub_client::HubClient;
+use crate::mailbox::{BriefingKind, MailboxSender, MainEvent};
+use crate::main_agent::StoredChatReply;
+use crate::memory::MemorySystem;
+use crate::memory::archivist::MemoryArchivist;
+use crate::patrol::parse_hhmm_minutes;
+use crate::store::{BriefingReceipt, DigestItem, Store, now_ms};
+use crate::subagents::providers::ModelRegistry;
+use crate::tools::format_ms_in_tz;
+
+const DEFAULT_BRIEFING_PROMPT: &str = include_str!("../config/prompts/briefing.md");
+const REMINDER_RETRY_STALE_MS: i64 = 45_000;
+
+/// Handles daily `08:30` morning briefings, `21:30` evening digests, and two-phase crash-safe
+/// reminders (`pending` claimed here -> marked `sent` by `MainAgent` only after Telegram send succeeds).
+pub struct Scheduler {
+    cfg: AgentConfig,
+    store: Store,
+    hub: HubClient,
+    models: ModelRegistry,
+    mailbox_tx: MailboxSender,
+    archivist: MemoryArchivist,
+    archive_slot: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl Scheduler {
+    pub fn new(
+        cfg: AgentConfig,
+        store: Store,
+        hub: HubClient,
+        models: ModelRegistry,
+        mailbox_tx: MailboxSender,
+    ) -> Arc<Self> {
+        let memory = Arc::new(MemorySystem::new(cfg.memory.clone(), store.clone()));
+        Self::with_memory(cfg, store, hub, models, mailbox_tx, memory)
+    }
+
+    pub fn with_memory(
+        cfg: AgentConfig,
+        store: Store,
+        hub: HubClient,
+        models: ModelRegistry,
+        mailbox_tx: MailboxSender,
+        memory: Arc<MemorySystem>,
+    ) -> Arc<Self> {
+        let archivist = MemoryArchivist::new(cfg.clone(), memory, store.clone(), models.clone());
+        Arc::new(Self {
+            cfg,
+            store,
+            hub,
+            models,
+            mailbox_tx,
+            archivist,
+            archive_slot: Arc::default(),
+        })
+    }
+
+    pub fn spawn_background_loop(self: &Arc<Self>, shutdown: CancellationToken) {
+        if !self.cfg.scheduler.enabled {
+            info!("Scheduler disabled in config");
+            return;
+        }
+        let sched = Arc::clone(self);
+        tokio::spawn(async move {
+            // Immediate startup pass with `stale_after_ms = 0` so any `pending` reminder interrupted
+            // by a restart is immediately re-dispatched!
+            if let Err(err) = sched.check_due_reminders_with_stale(now_ms(), 0).await {
+                warn!(?err, "initial startup reminder recovery error");
+            }
+
+            let mut ticker =
+                tokio::time::interval(Duration::from_secs(sched.cfg.scheduler.tick_secs.max(10)));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => return,
+                    _ = ticker.tick() => {}
+                }
+
+                if let Err(err) = sched.tick_once().await {
+                    warn!(?err, "Scheduler tick error");
+                }
+            }
+        });
+    }
+
+    pub async fn tick_once(&self) -> Result<()> {
+        if self.cfg.memory.enabled
+            && let Ok(slot) = Arc::clone(&self.archive_slot).try_lock_owned()
+        {
+            let archivist = self.archivist.clone();
+            tokio::spawn(async move {
+                let _slot = slot;
+                if let Err(err) = archivist.run_if_due().await {
+                    warn!(%err, "memory archivist failed");
+                }
+            });
+        }
+        self.check_due_reminders(now_ms()).await?;
+        self.check_daily_briefings().await?;
+        Ok(())
+    }
+
+    pub async fn check_due_reminders(&self, current_ms: i64) -> Result<usize> {
+        self.check_due_reminders_with_stale(current_ms, REMINDER_RETRY_STALE_MS)
+            .await
+    }
+
+    pub async fn check_due_reminders_with_stale(
+        &self,
+        current_ms: i64,
+        stale_after_ms: i64,
+    ) -> Result<usize> {
+        let horizon_ms = current_ms + 24 * 3_600_000;
+        let events = match self
+            .hub
+            .list_calendar_events(current_ms - 5 * 60_000, horizon_ms, Some(&["confirmed"]))
+            .await
+        {
+            Ok(list) => list,
+            Err(err) => {
+                debug!(?err, "skipping reminder check (aumn-hub unreachable)");
+                return Ok(0);
+            }
+        };
+
+        let mut fired = 0usize;
+        for ev in events {
+            let leads = if ev.reminders_minutes.is_empty() {
+                self.cfg.scheduler.default_reminder_lead_mins.clone()
+            } else {
+                ev.reminders_minutes.clone()
+            };
+
+            for lead_min in leads {
+                let trigger_at_ms = ev.start_at_ms - lead_min * 60_000;
+                if current_ms >= trigger_at_ms && current_ms <= ev.start_at_ms + 5 * 60_000 {
+                    let claimed = self.store.try_claim_reminder(
+                        &ev.id,
+                        ev.version,
+                        trigger_at_ms,
+                        current_ms,
+                        stale_after_ms,
+                    )?;
+                    if claimed {
+                        let remaining_mins = ((ev.start_at_ms - current_ms) / 60_000).max(0);
+                        self.mailbox_tx
+                            .send(MainEvent::ReminderDue {
+                                event: Box::new(ev.clone()),
+                                trigger_at_ms,
+                                lead_minutes: remaining_mins,
+                            })
+                            .await?;
+                        fired += 1;
+                    }
+                }
+            }
+        }
+        Ok(fired)
+    }
+
+    async fn check_daily_briefings(&self) -> Result<()> {
+        let Ok(tz) = jiff::tz::TimeZone::get(&self.cfg.timezone) else {
+            return Ok(());
+        };
+        let zoned = jiff::Timestamp::now().to_zoned(tz);
+        let date = zoned.date();
+        let today_str = date.to_string();
+        let now_mins = i32::from(zoned.hour()) * 60 + i32::from(zoned.minute());
+
+        for (kind, scheduled) in [
+            (
+                BriefingKind::Morning,
+                &self.cfg.scheduler.morning_briefing_time,
+            ),
+            (
+                BriefingKind::Evening,
+                &self.cfg.scheduler.evening_briefing_time,
+            ),
+        ] {
+            if let Some(target) = parse_hhmm_minutes(scheduled)
+                && (target..target + 60).contains(&now_mins)
+                && self.store.get_kv(kind.last_delivered_key())?.as_deref() != Some(&today_str)
+            {
+                self.queue_briefing(kind, date).await?;
+            }
+        }
+
+        Ok(())
+    }
+
+    pub async fn generate_briefing(&self, kind: BriefingKind, dry_run: bool) -> Result<String> {
+        if dry_run {
+            let digest = self.store.fetch_unflushed_digest(30)?;
+            return self.render_briefing(kind, &digest).await;
+        }
+        let tz = jiff::tz::TimeZone::get(&self.cfg.timezone).unwrap_or(jiff::tz::TimeZone::UTC);
+        self.queue_briefing(kind, jiff::Timestamp::now().to_zoned(tz).date())
+            .await
+    }
+
+    async fn queue_briefing(&self, kind: BriefingKind, date: jiff::civil::Date) -> Result<String> {
+        let id = format!("outbox_briefing_{kind:?}_{date}");
+        if let Some(existing) = self.store.get_outbound_delivery(&id)? {
+            return Ok(serde_json::from_str::<StoredChatReply>(&existing.payload_json)?.text);
+        }
+        let digest = self.store.fetch_available_digest(30)?;
+        let text = self.render_briefing(kind, &digest).await?;
+        let reply = StoredChatReply {
+            chat_id: None,
+            text: format!("{}\n\n{}", kind.title(), text),
+            briefing: Some(BriefingReceipt { kind, date }),
+            reschedule_prompt: false,
+        };
+        let message = reply.text.clone();
+        let delivery = reply.into_outbox(id.clone())?;
+        let reserved = if kind == BriefingKind::Evening {
+            digest.as_slice()
+        } else {
+            &[]
+        };
+        if self.store.queue_briefing(&delivery, reserved)? {
+            let _ = self
+                .mailbox_tx
+                .try_send(MainEvent::OutboxReady { delivery_id: id });
+            return Ok(message);
+        }
+        let queued = self
+            .store
+            .get_outbound_delivery(&id)?
+            .context("queued briefing missing")?;
+        Ok(serde_json::from_str::<StoredChatReply>(&queued.payload_json)?.text)
+    }
+
+    async fn render_briefing(
+        &self,
+        kind: BriefingKind,
+        digest_items: &[DigestItem],
+    ) -> Result<String> {
+        let now = now_ms();
+        let cal_end = now + 48 * 3_600_000;
+        let events = self
+            .hub
+            .list_calendar_events(
+                now - 2 * 3_600_000,
+                cal_end,
+                Some(&["confirmed", "tentative"]),
+            )
+            .await
+            .context("could not read calendar for briefing")?;
+
+        let mut context_doc = format!(
+            "简报类型: `{:?}`\n当前时间: `{}` (`{}`)\n\n## 未来 48 小时日程\n",
+            kind,
+            format_ms_in_tz(now, &self.cfg.timezone),
+            self.cfg.timezone
+        );
+        if events.is_empty() {
+            context_doc.push_str("- （空）\n");
+        } else {
+            for ev in &events {
+                context_doc.push_str(&format!(
+                    "- [{} / {}] {} | {} ~ {} | 地点: {}\n",
+                    ev.status,
+                    ev.event_kind,
+                    ev.title,
+                    format_ms_in_tz(ev.start_at_ms, &self.cfg.timezone),
+                    format_ms_in_tz(ev.end_at_ms, &self.cfg.timezone),
+                    ev.location.as_deref().unwrap_or("-")
+                ));
+            }
+        }
+
+        context_doc.push_str("\n## 今日群聊低打扰缓冲摘要 (digest_buffer)\n");
+        if digest_items.is_empty() {
+            context_doc.push_str("- （无）\n");
+        } else {
+            for d in digest_items {
+                context_doc.push_str(&format!(
+                    "- [重要度={} 群={}] {}\n",
+                    d.importance,
+                    d.conversation_title.as_deref().unwrap_or("未知会话"),
+                    d.summary
+                ));
+            }
+        }
+
+        let model = self.models.worker_model()?;
+        let preamble = self.cfg.read_prompt("briefing.md", DEFAULT_BRIEFING_PROMPT);
+
+        let agent = AgentBuilder::new(model)
+            .name("aumn-briefing-writer")
+            .preamble(preamble)
+            .on_unsupported(OnUnsupported::Ignore)
+            .default_max_turns(2)
+            .build();
+
+        let resp = agent
+            .prompt(context_doc)
+            .max_turns(2)
+            .run()
+            .await
+            .context("briefing_writer generation failed")?;
+
+        Ok(resp.output().trim().to_string())
+    }
+}

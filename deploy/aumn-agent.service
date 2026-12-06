@@ -1,0 +1,22 @@
+[Unit]
+Description=aumn-agent Personal Asynchronous Assistant Daemon
+After=network-online.target aumn-hub.service
+Wants=network-online.target aumn-hub.service
+
+[Service]
+Type=simple
+User=hznuzc
+Group=hznuzc
+WorkingDirectory=/var/lib/aumn-agent
+Environment=AUMN_MEMORY_PATH=/var/lib/aumn-agent/memory
+EnvironmentFile=/etc/aumn-agent/secrets.env
+ExecStart=/usr/local/bin/aumn-agent --config /etc/aumn-agent/agent.toml serve
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/aumn-agent /tmp
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
