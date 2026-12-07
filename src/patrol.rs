@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use anyhow::{Context, Result, bail, ensure};
 use rig_agent::AgentBuilder;
@@ -10,16 +9,13 @@ use rig_core::completion::OnUnsupported;
 use rig_core::operation::Completion;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::sync::Notify;
-use tokio_util::sync::CancellationToken;
-use tracing::{debug, error, info, warn};
+use tracing::{info, warn};
 use uuid::Uuid;
 
+use crate::cal_client::{CalClient, CalendarEvent, ProposalCalendarRequest};
 use crate::config::AgentConfig;
 use crate::gate::{GateDecision, UrgencyGate};
-use crate::hub_client::{
-    CalendarEvent, HubClient, HubStreamFrame, InboxEvent, ProposalCalendarRequest, hub_status,
-};
+use crate::inbox_client::{InboxClient, InboxEvent, http_status};
 use crate::mailbox::{
     ConflictUpdateItem, MailboxSender, MainEvent, PatrolEscalationPayload, UrgentAlertItem,
     wrap_untrusted_background_data,
@@ -127,24 +123,19 @@ enum ProposalReceipt {
     Rejected { review: UrgentAlertItem },
 }
 
-/// Coordinates:
-/// 1. Persistent unidirectional SSE listener + `UrgencyGate` 3s break-glass debouncer;
-/// 2. Multi-page race-free `HeartbeatPatrol` batch analyzer with durable outbox-before-ACK.
+/// Multi-page race-free `PatrolEngine` batch analyzer with durable outbox-before-ACK.
+/// Driven by Muse Bash Hooks (`hub-urgent` / `hub-digest`) and `aumn-agent replay`.
 pub struct PatrolEngine {
     cfg: AgentConfig,
     store: Store,
-    hub: HubClient,
+    inbox: InboxClient,
+    cal: CalClient,
     models: ModelRegistry,
     gate: UrgencyGate,
     mailbox_tx: MailboxSender,
-    /// Monotonically incremented whenever SSE observes a new event (`1` initially to check startup backlog).
-    dirty_seq: AtomicU64,
-    /// Last `dirty_seq` confirmed fully drained to `events.is_empty()`.
-    handled_seq: AtomicU64,
     /// Event IDs that triggered `BreakGlass`, ensuring urgent alerts behind multi-page backlogs
     /// are fast-tracked immediately and never evaluated twice.
     pending_break_glass_ids: Mutex<BTreeSet<i64>>,
-    break_glass_notify: Arc<Notify>,
     run_lock: tokio::sync::Mutex<()>,
 }
 
@@ -152,7 +143,8 @@ impl PatrolEngine {
     pub fn new(
         cfg: AgentConfig,
         store: Store,
-        hub: HubClient,
+        inbox: InboxClient,
+        cal: CalClient,
         models: ModelRegistry,
         mailbox_tx: MailboxSender,
     ) -> Arc<Self> {
@@ -160,190 +152,45 @@ impl PatrolEngine {
         Arc::new(Self {
             cfg,
             store,
-            hub,
+            inbox,
+            cal,
             models,
             gate,
             mailbox_tx,
-            dirty_seq: AtomicU64::new(1),
-            handled_seq: AtomicU64::new(0),
             pending_break_glass_ids: Mutex::new(BTreeSet::new()),
-            break_glass_notify: Arc::new(Notify::new()),
             run_lock: tokio::sync::Mutex::new(()),
         })
     }
 
     pub fn notify_external_event_for_test(&self, ev: InboxEvent) {
-        self.on_incoming_event(ev);
+        if let GateDecision::BreakGlass { .. } = self.gate.evaluate(&ev) {
+            self.pending_break_glass_ids
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(ev.id);
+        }
+    }
+
+    pub fn enqueue_break_glass_ids(&self, ids: &[i64]) {
+        if ids.is_empty() {
+            return;
+        }
+        let mut pending = self
+            .pending_break_glass_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for &id in ids {
+            if id > 0 {
+                pending.insert(id);
+            }
+        }
     }
 
     pub fn is_idle(&self) -> bool {
-        self.handled_seq.load(Ordering::SeqCst) == self.dirty_seq.load(Ordering::SeqCst)
-    }
-
-    pub fn spawn_background_loops(self: &Arc<Self>, shutdown: CancellationToken) {
-        if !self.cfg.patrol.enabled {
-            info!("PatrolEngine disabled in config");
-            return;
-        }
-
-        let sse_self = Arc::clone(self);
-        let sse_shutdown = shutdown.clone();
-        tokio::spawn(async move {
-            sse_self.run_sse_supervisor(sse_shutdown).await;
-        });
-
-        let bg_self = Arc::clone(self);
-        let bg_shutdown = shutdown.clone();
-        tokio::spawn(async move {
-            bg_self.run_break_glass_loop(bg_shutdown).await;
-        });
-
-        let hb_self = Arc::clone(self);
-        tokio::spawn(async move {
-            hb_self.run_heartbeat_loop(shutdown).await;
-        });
-    }
-
-    async fn run_sse_supervisor(&self, shutdown: CancellationToken) {
-        let mut backoff_secs = 1u64;
-        loop {
-            if shutdown.is_cancelled() {
-                return;
-            }
-            match self
-                .hub
-                .open_sse_stream(
-                    &self.cfg.hub.consumer_id,
-                    self.cfg.hub.stream_batch_size,
-                    None,
-                    false,
-                )
-                .await
-            {
-                Ok(mut rx) => {
-                    info!(
-                        consumer = %self.cfg.hub.consumer_id,
-                        "connected to aumn-hub unidirectional SSE stream"
-                    );
-                    backoff_secs = 1;
-                    // Mark dirty once on reconnect so any gap during disconnect is drained!
-                    self.dirty_seq.fetch_add(1, Ordering::SeqCst);
-
-                    loop {
-                        let next_item = tokio::select! {
-                            biased;
-                            _ = shutdown.cancelled() => return,
-                            item = rx.recv() => item,
-                        };
-                        match next_item {
-                            Some(Ok(HubStreamFrame::Inbox(ev))) => {
-                                self.on_incoming_event(*ev);
-                            }
-                            Some(Ok(HubStreamFrame::CaughtUp { last_event_id })) => {
-                                debug!(last_event_id, "SSE stream caught up");
-                            }
-                            Some(Ok(HubStreamFrame::Ping)) => {}
-                            Some(Err(err)) => {
-                                warn!(?err, "SSE stream disconnected with error; reconnecting");
-                                break;
-                            }
-                            None => {
-                                warn!("SSE stream closed by upstream; reconnecting");
-                                break;
-                            }
-                        }
-                    }
-                }
-                Err(err) => {
-                    warn!(
-                        ?err,
-                        backoff_secs, "failed connecting to aumn-hub SSE; retrying"
-                    );
-                }
-            }
-
-            tokio::select! {
-                biased;
-                _ = shutdown.cancelled() => return,
-                _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
-            }
-            backoff_secs = (backoff_secs * 2).min(15);
-        }
-    }
-
-    fn on_incoming_event(&self, ev: InboxEvent) {
-        match self.gate.evaluate(&ev) {
-            GateDecision::Muted => {
-                // Still bump dirty_seq so muted trailing events can have their cursor advanced cleanly.
-                self.dirty_seq.fetch_add(1, Ordering::SeqCst);
-            }
-            GateDecision::DeferToBatch => {
-                self.dirty_seq.fetch_add(1, Ordering::SeqCst);
-            }
-            GateDecision::BreakGlass { reason } => {
-                info!(
-                    id = ev.id,
-                    conv = ?ev.conversation_title,
-                    %reason,
-                    "UrgencyGate BREAK-GLASS triggered!"
-                );
-                self.pending_break_glass_ids
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(ev.id);
-                self.dirty_seq.fetch_add(1, Ordering::SeqCst);
-                self.break_glass_notify.notify_one();
-            }
-        }
-    }
-
-    async fn run_break_glass_loop(&self, shutdown: CancellationToken) {
-        let debounce = Duration::from_millis(self.cfg.identity.break_glass_debounce_ms.max(200));
-        loop {
-            tokio::select! {
-                biased;
-                _ = shutdown.cancelled() => return,
-                _ = self.break_glass_notify.notified() => {}
-            }
-
-            tokio::select! {
-                biased;
-                _ = shutdown.cancelled() => return,
-                _ = tokio::time::sleep(debounce) => {}
-            }
-
-            if let Err(err) = self.run_incremental_patrol("break_glass").await {
-                error!(?err, "break_glass patrol failed");
-            }
-        }
-    }
-
-    async fn run_heartbeat_loop(&self, shutdown: CancellationToken) {
-        let interval = Duration::from_secs(self.cfg.patrol.interval_secs.max(60));
-        let mut ticker = tokio::time::interval(interval);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-
-        loop {
-            tokio::select! {
-                biased;
-                _ = shutdown.cancelled() => return,
-                _ = ticker.tick() => {}
-            }
-
-            if self.is_in_quiet_hours() {
-                debug!("HeartbeatPatrol skipped during quiet hours");
-                continue;
-            }
-
-            if self.is_idle() {
-                debug!("HeartbeatPatrol 0-call short-circuit: dirty_seq == handled_seq");
-                continue;
-            }
-
-            if let Err(err) = self.run_incremental_patrol("heartbeat").await {
-                warn!(?err, "heartbeat patrol run encountered error");
-            }
-        }
+        self.pending_break_glass_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
     }
 
     pub fn is_in_quiet_hours(&self) -> bool {
@@ -359,8 +206,8 @@ impl PatrolEngine {
         )
     }
 
-    /// Serialize one journal or page at a time. Check the SSE urgency queue
-    /// between pages, including when a heartbeat started the backlog drain.
+    /// Serialize one journal or page at a time. Check the break-glass urgency queue
+    /// between pages, including when a routine digest started the backlog drain.
     pub async fn run_incremental_patrol(
         &self,
         trigger_kind: &str,
@@ -379,28 +226,32 @@ impl PatrolEngine {
             {
                 self.execute_persisted_batch(pending).await?
             } else {
-                let seq_snapshot = self.dirty_seq.load(Ordering::SeqCst);
-                let cursor = self.hub.get_cursor(consumer).await?;
+                let cursor = self.inbox.get_cursor(consumer).await?;
                 self.forget_acknowledged(consumer, cursor.last_event_id)?;
                 let mut page = self
-                    .hub
+                    .inbox
                     .search_inbox(
                         None,
                         None,
                         None,
                         Some(cursor.last_event_id),
                         None,
+                        None,
                         page_limit,
                     )
                     .await?;
                 page.sort_by_key(|ev| ev.id);
                 let Some(page_max) = page.last().map(|ev| ev.id) else {
-                    if self.dirty_seq.load(Ordering::SeqCst) == seq_snapshot {
-                        self.handled_seq.store(seq_snapshot, Ordering::SeqCst);
-                        break;
-                    }
-                    continue;
+                    break;
                 };
+                for ev in &page {
+                    if let GateDecision::BreakGlass { .. } = self.gate.evaluate(ev) {
+                        self.pending_break_glass_ids
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(ev.id);
+                    }
+                }
                 let fast_tracked = self.store.fast_tracked_ids(consumer)?;
                 let urgent = self
                     .urgent_events_after(page_max, &fast_tracked, page_limit)
@@ -471,8 +322,8 @@ impl PatrolEngine {
         let mut urgent = Vec::with_capacity(targets.len());
         for id in targets {
             let events = self
-                .hub
-                .search_inbox(None, None, None, Some(id.saturating_sub(1)), Some(id), 1)
+                .inbox
+                .search_inbox(None, None, None, Some(id.saturating_sub(1)), Some(id), None, 1)
                 .await?;
             urgent.extend(events.into_iter().filter(|ev| ev.id == id));
         }
@@ -494,7 +345,7 @@ impl PatrolEngine {
 
         if rewind_replay_cursor && !dry_run {
             self.store.clear_pending_patrol_batches(&replay_consumer)?;
-            self.hub
+            self.inbox
                 .rewind_cursor(&replay_consumer, from_id.saturating_sub(1))
                 .await?;
         }
@@ -505,8 +356,8 @@ impl PatrolEngine {
 
         loop {
             let mut chunk = self
-                .hub
-                .search_inbox(None, None, None, Some(after), Some(to_id), page_limit)
+                .inbox
+                .search_inbox(None, None, None, Some(after), Some(to_id), None, page_limit)
                 .await?;
             if chunk.is_empty() {
                 break;
@@ -667,8 +518,8 @@ impl PatrolEngine {
         let now = now_ms();
         let lookahead_ms = now + self.cfg.patrol.lookahead_days.max(1) * 86_400_000;
         let upcoming_cal = self
-            .hub
-            .list_calendar_events(
+            .cal
+            .list_events(
                 now - 12 * 3_600_000,
                 lookahead_ms,
                 Some(&["confirmed", "tentative"]),
@@ -697,7 +548,7 @@ impl PatrolEngine {
         let agent = patrol_agent_builder(&self.cfg, model)
             .default_max_turns(max_turns)
             .tool(InboxContextTool {
-                hub: self.hub.clone(),
+                inbox: self.inbox.clone(),
             })
             .build();
 
@@ -731,7 +582,7 @@ impl PatrolEngine {
     }
 
     async fn acknowledge(&self, consumer: &str, through: i64) -> Result<()> {
-        self.hub.ack_cursor(consumer, through).await?;
+        self.inbox.ack_cursor(consumer, through).await?;
         self.forget_acknowledged(consumer, through)
     }
 
@@ -748,13 +599,14 @@ impl PatrolEngine {
         let mut after = pending.from_event_id.saturating_sub(1);
         while after < pending.to_event_id {
             let page = self
-                .hub
+                .inbox
                 .search_inbox(
                     None,
                     None,
                     None,
                     Some(after),
                     Some(pending.to_event_id),
+                    None,
                     self.cfg.patrol.max_batch_events.max(1),
                 )
                 .await?;
@@ -864,9 +716,9 @@ impl PatrolEngine {
                     .await;
                 let receipt = match result {
                     Ok(event) => ProposalReceipt::Created(Box::new(event)),
-                    Err(error) => match hub_status(&error).map(|s| s.as_u16()) {
+                    Err(error) => match http_status(&error).map(|s| s.as_u16()) {
                         Some(code @ (400 | 413 | 422)) => {
-                            warn!(%error, title = %draft.title, "Hub rejected patrol proposal");
+                            warn!(%error, title = %draft.title, "aumn-cal rejected patrol proposal");
                             ProposalReceipt::Rejected {
                                 review: review_notice(
                                     draft.source_inbox_id.unwrap_or(pending.from_event_id),
@@ -1045,8 +897,8 @@ impl PatrolEngine {
                 }),
         );
 
-        self.hub
-            .propose_calendar_event(&ProposalCalendarRequest {
+        self.cal
+            .propose_event(&ProposalCalendarRequest {
                 title: draft.title.clone(),
                 description: draft.description.clone(),
                 location: draft.location.clone(),

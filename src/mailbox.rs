@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
-use crate::hub_client::CalendarEvent;
+use crate::cal_client::CalendarEvent;
 
 pub(crate) fn wrap_untrusted_background_data(data: &str) -> String {
     let escaped = data
@@ -116,6 +116,9 @@ pub enum MainEvent {
     },
     OutboxReady {
         delivery_id: String,
+    },
+    CalReminderDue {
+        reminder: crate::cal_client::CalReminder,
     },
     ReminderDue {
         event: Box<CalendarEvent>,

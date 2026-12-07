@@ -1,7 +1,7 @@
 use regex::Regex;
 
 use crate::config::IdentityConfig;
-use crate::hub_client::InboxEvent;
+use crate::inbox_client::InboxEvent;
 use crate::store::{Store, WatchRule, now_ms};
 
 #[derive(Debug, Clone, PartialEq, Eq)]

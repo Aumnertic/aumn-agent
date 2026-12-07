@@ -959,14 +959,20 @@ impl ModelRegistry {
     }
 }
 
+pub(crate) const REASONING_OPTIONS: &[(&str, Reasoning)] = &[
+    ("off", Reasoning::Off),
+    ("minimal", Reasoning::Effort(Effort::Minimal)),
+    ("low", Reasoning::Effort(Effort::Low)),
+    ("medium", Reasoning::Effort(Effort::Medium)),
+    ("high", Reasoning::Effort(Effort::High)),
+    ("xhigh", Reasoning::Effort(Effort::XHigh)),
+    ("max", Reasoning::Effort(Effort::Max)),
+];
+
 pub fn parse_reasoning_effort(value: &str) -> Option<Reasoning> {
-    Some(match value.trim().to_ascii_lowercase().as_str() {
-        "off" => Reasoning::Off,
-        "minimal" => Reasoning::Effort(Effort::Minimal),
-        "low" => Reasoning::Effort(Effort::Low),
-        "medium" => Reasoning::Effort(Effort::Medium),
-        "high" => Reasoning::Effort(Effort::High),
-        _ => return None,
+    REASONING_OPTIONS.iter().find_map(|(name, reasoning)| {
+        name.eq_ignore_ascii_case(value.trim())
+            .then_some(*reasoning)
     })
 }
 

@@ -153,6 +153,13 @@ impl McpManager {
             self.servers
                 .values()
                 .filter(|server| {
+                    if role == Some("main") && is_disallowed_main_mcp(&server.cfg) {
+                        warn!(
+                            server = %server.cfg.name,
+                            "blocking aumn-hub/aumn-cal MCP attachment on MainAgent; using native compile-time tools to protect prefix cache"
+                        );
+                        return false;
+                    }
                     role.is_none_or(|r| server.cfg.allowed_roles.iter().any(|allowed| allowed == r))
                 })
                 .map(|server| self.discover_server(server)),
@@ -370,6 +377,26 @@ impl DiscoveredTool {
         .with_annotations(definition.annotations)
         .with_liveness(move || live.is_live())
     }
+}
+
+fn is_disallowed_main_mcp(cfg: &McpServerConfig) -> bool {
+    let name = cfg.name.to_ascii_lowercase();
+    if matches!(
+        name.as_str(),
+        "aumn-hub" | "aumn_hub" | "aumn-cal" | "aumn_cal"
+    ) {
+        return true;
+    }
+    let url = cfg.url.to_ascii_lowercase();
+    if url.contains("hub.aumnertic.top") || url.contains("cal.aumnertic.top") {
+        return true;
+    }
+    let bin = std::path::Path::new(&cfg.command)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    matches!(bin.as_str(), "aumn-hub" | "aumn-cal")
 }
 
 fn expand_env(input: &str) -> Result<String> {

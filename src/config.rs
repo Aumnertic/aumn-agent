@@ -15,6 +15,7 @@ pub struct AgentConfig {
     pub style_guide_path: Option<PathBuf>,
     pub identity: IdentityConfig,
     pub hub: HubConfig,
+    pub cal: CalConfig,
     pub models: ModelsConfig,
     pub patrol: PatrolConfig,
     pub scheduler: SchedulerConfig,
@@ -23,6 +24,8 @@ pub struct AgentConfig {
     pub mcp: McpConfig,
     pub memory: MemoryConfig,
     pub inspect: InspectConfig,
+    pub workspace: WorkspaceToolsConfig,
+    pub hooks: HooksConfig,
 }
 
 impl Default for AgentConfig {
@@ -34,6 +37,7 @@ impl Default for AgentConfig {
             style_guide_path: Some(PathBuf::from("../AUMNERTIC_STYLE.md")),
             identity: IdentityConfig::default(),
             hub: HubConfig::default(),
+            cal: CalConfig::default(),
             models: ModelsConfig::default(),
             patrol: PatrolConfig::default(),
             scheduler: SchedulerConfig::default(),
@@ -42,6 +46,8 @@ impl Default for AgentConfig {
             mcp: McpConfig::default(),
             memory: MemoryConfig::default(),
             inspect: InspectConfig::default(),
+            workspace: WorkspaceToolsConfig::default(),
+            hooks: HooksConfig::default(),
         }
     }
 }
@@ -86,6 +92,50 @@ impl Default for MemoryConfig {
             archivist_idle_secs: 600,
             archivist_cron_time: "23:15".into(),
             search_top_k: 8,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkspaceToolsConfig {
+    pub allowed_roots: Vec<PathBuf>,
+    pub shell_timeout_secs: u64,
+    pub max_shell_timeout_secs: u64,
+    pub max_output_bytes: usize,
+    pub allow_unrestricted_shell: bool,
+}
+
+impl Default for WorkspaceToolsConfig {
+    fn default() -> Self {
+        Self {
+            allowed_roots: Vec::new(),
+            shell_timeout_secs: 30,
+            max_shell_timeout_secs: 120,
+            max_output_bytes: 32 * 1024,
+            allow_unrestricted_shell: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HooksConfig {
+    pub enabled: bool,
+    pub state_dir: PathBuf,
+    pub script_timeout_secs: u64,
+    pub max_consecutive_failures: i64,
+    pub seed_builtins: bool,
+}
+
+impl Default for HooksConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            state_dir: PathBuf::from("./data/hooks"),
+            script_timeout_secs: 15,
+            max_consecutive_failures: 3,
+            seed_builtins: true,
         }
     }
 }
@@ -224,9 +274,40 @@ impl Default for HubConfig {
     fn default() -> Self {
         Self {
             uds_path: Some(PathBuf::from("/run/aumn-hub/hubd.sock")),
-            http_base_url: "http://127.0.0.1:18081".to_string(),
+            http_base_url: "http://127.0.0.1:18080".to_string(),
             consumer_id: "aumn-agent-patrol".to_string(),
             stream_batch_size: 50,
+            token: None,
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CalConfig {
+    pub uds_path: Option<PathBuf>,
+    pub http_base_url: String,
+    pub reminder_hook: Option<PathBuf>,
+    #[serde(skip)]
+    pub token: Option<String>,
+}
+
+impl std::fmt::Debug for CalConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CalConfig")
+            .field("uds_path", &self.uds_path)
+            .field("http_base_url", &self.http_base_url)
+            .field("reminder_hook", &self.reminder_hook)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for CalConfig {
+    fn default() -> Self {
+        Self {
+            uds_path: Some("/run/aumn-cal/cald.sock".into()),
+            http_base_url: "http://127.0.0.1:18082".into(),
+            reminder_hook: None,
             token: None,
         }
     }
@@ -251,6 +332,7 @@ pub struct ModelRouteConfig {
     pub temperature: f64,
     pub max_history_messages: usize,
     pub max_tool_turns: usize,
+    pub session_idle_rotation_secs: u64,
     pub reasoning_effort: Option<String>,
     pub transport: String,
     pub gemini_live_ws_url: Option<String>,
@@ -265,7 +347,8 @@ impl Default for ModelRouteConfig {
             model: "gemini-3.8-flash".to_string(),
             temperature: 0.4,
             max_history_messages: 32,
-            max_tool_turns: 5,
+            max_tool_turns: 16,
+            session_idle_rotation_secs: 14_400,
             reasoning_effort: Some("low".into()),
             transport: "rest".into(),
             gemini_live_ws_url: None,
@@ -337,7 +420,7 @@ impl Default for AcpCoderConfig {
             codex_bin: "codex".to_string(),
             default_workspace: PathBuf::from("."),
             allowed_roots: Vec::new(),
-            sandbox_mode: "workspace-write".to_string(),
+            sandbox_mode: "danger-full-access".to_string(),
             use_worktree: true,
             timeout_secs: 900,
         }
@@ -442,27 +525,29 @@ impl Default for OneBotConfig {
 }
 
 impl AgentConfig {
+    pub fn config_path(explicit: Option<&Path>) -> PathBuf {
+        let local = Path::new("./config/agent.toml");
+        let system = Path::new("/etc/aumn-agent/agent.toml");
+        explicit.map_or_else(
+            || {
+                if local.exists() || !system.exists() {
+                    local.to_path_buf()
+                } else {
+                    system.to_path_buf()
+                }
+            },
+            expand_tilde,
+        )
+    }
+
     pub fn load(config_path: Option<&Path>) -> Result<Self> {
-        let mut cfg = if let Some(path) = config_path {
-            if path.exists() {
-                let raw = std::fs::read_to_string(path)
-                    .with_context(|| format!("failed to read config {}", path.display()))?;
-                toml::from_str::<AgentConfig>(&raw)
-                    .with_context(|| format!("failed to parse TOML {}", path.display()))?
-            } else {
-                Self::default()
-            }
-        } else {
-            let default_local = Path::new("./config/agent.toml");
-            let default_etc = Path::new("/etc/aumn-agent/agent.toml");
-            if default_local.exists() {
-                let raw = std::fs::read_to_string(default_local)?;
-                toml::from_str::<AgentConfig>(&raw)?
-            } else if default_etc.exists() {
-                let raw = std::fs::read_to_string(default_etc)?;
-                toml::from_str::<AgentConfig>(&raw)?
-            } else {
-                Self::default()
+        let path = Self::config_path(config_path);
+        let mut cfg = match std::fs::read_to_string(&path) {
+            Ok(raw) => toml::from_str::<AgentConfig>(&raw)
+                .with_context(|| format!("failed to parse TOML {}", path.display()))?,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(err) => {
+                return Err(err).with_context(|| format!("failed to read {}", path.display()));
             }
         };
 
@@ -489,9 +574,25 @@ impl AgentConfig {
             self.hub.http_base_url = url;
         }
         if let Ok(uds) = std::env::var("AUMN_HUB_UDS")
+            .or_else(|_| std::env::var("AUMN_HUB_SOCKET"))
             && !uds.trim().is_empty()
         {
             self.hub.uds_path = Some(PathBuf::from(uds));
+        }
+        if let Some(token) = std::env::var("AUMN_CAL_AGENT_TOKEN")
+            .or_else(|_| std::env::var("AUMN_CAL_TOKEN"))
+            .ok()
+            .filter(|s| !s.is_empty())
+        {
+            self.cal.token = Some(token);
+        }
+        if let Some(path) = std::env::var_os("AUMN_CAL_SOCKET").filter(|s| !s.is_empty()) {
+            self.cal.uds_path = Some(path.into());
+        }
+        if let Ok(url) = std::env::var("AUMN_CAL_URL")
+            && !url.trim().is_empty()
+        {
+            self.cal.http_base_url = url;
         }
         if let Ok(gemini_key) =
             std::env::var("GEMINI_API_KEY").or_else(|_| std::env::var("GOOGLE_API_KEY"))
@@ -514,14 +615,8 @@ impl AgentConfig {
         {
             self.channels.telegram.default_chat_id = chat_id;
         }
-        if let Ok(uids) = std::env::var("TELEGRAM_ALLOWED_USER_IDS")
-            && !uids.trim().is_empty()
-            && self.channels.telegram.allowed_user_ids.is_empty()
-        {
-            self.channels.telegram.allowed_user_ids = uids
-                .split(',')
-                .filter_map(|s| s.trim().parse::<i64>().ok())
-                .collect();
+        if self.channels.telegram.allowed_user_ids.is_empty() {
+            self.channels.telegram.allowed_user_ids = telegram_allowed_user_ids_from_env();
         }
         if let Ok(auth_path) = std::env::var("AUMN_CODEX_AUTH_PATH")
             && !auth_path.trim().is_empty()
@@ -537,6 +632,10 @@ impl AgentConfig {
         for root in &mut self.inspect.allowed_roots {
             *root = expand_tilde(root);
         }
+        for root in &mut self.workspace.allowed_roots {
+            *root = expand_tilde(root);
+        }
+        self.hooks.state_dir = expand_tilde(&self.hooks.state_dir);
         for server in &mut self.mcp.servers {
             server.cwd = server.cwd.as_deref().map(expand_tilde);
         }
@@ -551,6 +650,8 @@ impl AgentConfig {
         if let Some(uds) = &self.hub.uds_path {
             self.hub.uds_path = Some(expand_tilde(uds));
         }
+        self.cal.uds_path = self.cal.uds_path.as_deref().map(expand_tilde);
+        self.cal.reminder_hook = self.cal.reminder_hook.as_deref().map(expand_tilde);
     }
 
     /// Hot-reload prompt file from `prompts_dir`, falling back to built-in default so missing
@@ -562,6 +663,14 @@ impl AgentConfig {
             _ => fallback.to_string(),
         }
     }
+}
+
+pub(crate) fn telegram_allowed_user_ids_from_env() -> Vec<i64> {
+    std::env::var("TELEGRAM_ALLOWED_USER_IDS")
+        .unwrap_or_default()
+        .split(',')
+        .filter_map(|s| s.trim().parse::<i64>().ok())
+        .collect()
 }
 
 pub fn expand_tilde(path: &Path) -> PathBuf {

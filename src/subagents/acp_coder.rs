@@ -10,8 +10,8 @@ use tracing::info;
 use super::providers::validate_auth_path_isolation;
 use crate::config::{AcpCoderConfig, AgentConfig, MemoryConfig, WorkerModelConfig, expand_tilde};
 
-/// Sandbox coding adapter delegating heavy repository edits to `codex -a never exec ...`
-/// with Git worktree isolation, isolated `CODEX_HOME`, and `CancellationToken` kill-on-cancel.
+/// Delegates repository edits to `codex exec` with an isolated `CODEX_HOME`,
+/// optional Git worktree, and kill-on-cancel.
 #[derive(Clone, Debug)]
 pub struct AcpCoderRunner {
     cfg: AcpCoderConfig,
@@ -150,28 +150,64 @@ impl AcpCoderRunner {
             (Some(root), Some(worktree)) => worktree.join(selected.strip_prefix(root)?),
             _ => selected,
         };
-        let cli_permissions = permission_profile(
-            &self.cfg.sandbox_mode,
-            &memory,
-            &self.service_auth,
-            &db,
-            git_root.as_deref().zip(worktree.as_deref()),
-        )?;
         let output_dir = tempfile::tempdir()?;
         self.check_auxiliary_directory(output_dir.path())?;
         let out_file = output_dir.path().join("last-message.txt");
 
-        // IMPORTANT (`codex-cli >= 0.173`): `-a / --ask-for-approval` is a top-level option and
-        // MUST precede the `exec` subcommand (`codex -a never exec ...`).
+        // `-a` is a top-level option. The full-access mode routes eligible
+        // approval requests to Codex's automatic reviewer.
         let mut cmd = Command::new(&self.cfg.codex_bin);
         clear_git_overrides(&mut cmd);
-        cmd.arg("-a")
-            .arg("never")
-            .arg("exec")
-            .arg("-C")
+        if self.cfg.sandbox_mode == "danger-full-access" {
+            cmd.args([
+                "-a",
+                "on-request",
+                "exec",
+                "-s",
+                "danger-full-access",
+                "-c",
+                r#"approvals_reviewer="auto_review""#,
+            ]);
+            // Worker auth is supplied through its own CODEX_HOME.
+            for key in [
+                "TELEGRAM_BOT_TOKEN",
+                "AUMN_HUB_TOKEN",
+                "AUMN_CAL_AGENT_TOKEN",
+                "AUMN_CAL_HUMAN_TOKEN",
+                "AUMN_CAL_ICS_TOKEN",
+                "AUMN_CAL_TOKEN",
+                "GEMINI_API_KEY",
+                "GOOGLE_API_KEY",
+                "CF_ACCESS_CLIENT_SECRET",
+                "OPENAI_API_KEY",
+                "CODEX_API_KEY",
+                "CHATGPT_ACCESS_TOKEN",
+                "CODEX_ACCESS_TOKEN",
+                "CHATGPT_ID_TOKEN",
+                "CODEX_ID_TOKEN",
+            ] {
+                cmd.env_remove(key);
+            }
+        } else {
+            let cli_permissions = permission_profile(
+                &self.cfg.sandbox_mode,
+                &memory,
+                &self.service_auth,
+                &db,
+                git_root.as_deref().zip(worktree.as_deref()),
+            )?;
+            cmd.args([
+                "-a",
+                "never",
+                "exec",
+                "-c",
+                r#"default_permissions="aumn_worker""#,
+                "-c",
+            ])
+            .arg(cli_permissions);
+        }
+        cmd.arg("-C")
             .arg(&workdir)
-            .args(["-c", r#"default_permissions="aumn_worker""#, "-c"])
-            .arg(&cli_permissions)
             .arg("--color")
             .arg("never")
             .arg("-o")
@@ -204,7 +240,8 @@ impl AcpCoderRunner {
             task_id,
             workspace = %workdir.display(),
             worktree = worktree.is_some(),
-            "launching acp_coder sandbox via `codex -a never exec`"
+            sandbox_mode = %self.cfg.sandbox_mode,
+            "launching acp_coder via codex exec"
         );
 
         let child = cmd
@@ -247,7 +284,7 @@ impl AcpCoderRunner {
             .trim()
             .to_owned();
         if summary.is_empty() {
-            summary = "编码任务已在沙箱内执行完毕（无额外文本输出）。".into();
+            summary = "编码任务已执行完毕（无额外文本输出）。".into();
         }
         if let Some(path) = worktree {
             summary.push_str(&format!("\n\n工作树保存在 {}", path.display()));

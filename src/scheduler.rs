@@ -7,8 +7,9 @@ use rig_core::completion::OnUnsupported;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
+use crate::cal_client::CalClient;
 use crate::config::AgentConfig;
-use crate::hub_client::HubClient;
+use crate::inbox_client::http_status;
 use crate::mailbox::{BriefingKind, MailboxSender, MainEvent};
 use crate::main_agent::StoredChatReply;
 use crate::memory::MemorySystem;
@@ -26,7 +27,7 @@ const REMINDER_RETRY_STALE_MS: i64 = 45_000;
 pub struct Scheduler {
     cfg: AgentConfig,
     store: Store,
-    hub: HubClient,
+    cal: CalClient,
     models: ModelRegistry,
     mailbox_tx: MailboxSender,
     archivist: MemoryArchivist,
@@ -37,18 +38,18 @@ impl Scheduler {
     pub fn new(
         cfg: AgentConfig,
         store: Store,
-        hub: HubClient,
+        cal: CalClient,
         models: ModelRegistry,
         mailbox_tx: MailboxSender,
     ) -> Arc<Self> {
         let memory = Arc::new(MemorySystem::new(cfg.memory.clone(), store.clone()));
-        Self::with_memory(cfg, store, hub, models, mailbox_tx, memory)
+        Self::with_memory(cfg, store, cal, models, mailbox_tx, memory)
     }
 
     pub fn with_memory(
         cfg: AgentConfig,
         store: Store,
-        hub: HubClient,
+        cal: CalClient,
         models: ModelRegistry,
         mailbox_tx: MailboxSender,
         memory: Arc<MemorySystem>,
@@ -57,7 +58,7 @@ impl Scheduler {
         Arc::new(Self {
             cfg,
             store,
-            hub,
+            cal,
             models,
             mailbox_tx,
             archivist,
@@ -123,32 +124,72 @@ impl Scheduler {
         current_ms: i64,
         stale_after_ms: i64,
     ) -> Result<usize> {
+        let mut fired = 0usize;
+        let mut only_default_leads = false;
+        match self.cal.due_reminders(0, true).await {
+            Ok(reminders) => {
+                only_default_leads = true;
+                for reminder in reminders {
+                    let claim_key = if reminder.key.is_empty() {
+                        reminder.id.as_str()
+                    } else {
+                        reminder.key.as_str()
+                    };
+                    if reminder.trigger_at_ms <= current_ms
+                        && self.store.try_claim_reminder(
+                            claim_key,
+                            reminder.version,
+                            reminder.trigger_at_ms,
+                            current_ms,
+                            stale_after_ms,
+                        )?
+                    {
+                        self.mailbox_tx
+                            .send(MainEvent::CalReminderDue { reminder })
+                            .await?;
+                        fired += 1;
+                    }
+                }
+            }
+            Err(error) if http_status(&error) == Some(reqwest::StatusCode::NOT_FOUND) => {}
+            Err(error) => {
+                warn!(%error, "aumn-cal reminder probe failed");
+                return Ok(0);
+            }
+        }
         let horizon_ms = current_ms + 24 * 3_600_000;
         let events = match self
-            .hub
-            .list_calendar_events(current_ms - 5 * 60_000, horizon_ms, Some(&["confirmed"]))
+            .cal
+            .list_events(current_ms - 5 * 60_000, horizon_ms, Some(&["confirmed"]))
             .await
         {
             Ok(list) => list,
             Err(err) => {
-                debug!(?err, "skipping reminder check (aumn-hub unreachable)");
-                return Ok(0);
+                debug!(?err, "skipping reminder check (aumn-cal unreachable)");
+                return Ok(fired);
             }
         };
 
-        let mut fired = 0usize;
         for ev in events {
+            if only_default_leads && !ev.reminders_minutes.is_empty() {
+                continue;
+            }
             let leads = if ev.reminders_minutes.is_empty() {
                 self.cfg.scheduler.default_reminder_lead_mins.clone()
             } else {
                 ev.reminders_minutes.clone()
+            };
+            let claim_key = if ev.rrule.is_some() {
+                format!("{}:{}", ev.id, ev.start_at_ms)
+            } else {
+                ev.id.clone()
             };
 
             for lead_min in leads {
                 let trigger_at_ms = ev.start_at_ms - lead_min * 60_000;
                 if current_ms >= trigger_at_ms && current_ms <= ev.start_at_ms + 5 * 60_000 {
                     let claimed = self.store.try_claim_reminder(
-                        &ev.id,
+                        &claim_key,
                         ev.version,
                         trigger_at_ms,
                         current_ms,
@@ -219,10 +260,12 @@ impl Scheduler {
         let digest = self.store.fetch_available_digest(30)?;
         let text = self.render_briefing(kind, &digest).await?;
         let reply = StoredChatReply {
+            channel: None,
             chat_id: None,
             text: format!("{}\n\n{}", kind.title(), text),
             briefing: Some(BriefingReceipt { kind, date }),
             reschedule_prompt: false,
+            stopped_calendar_update: None,
         };
         let message = reply.text.clone();
         let delivery = reply.into_outbox(id.clone())?;
@@ -252,8 +295,8 @@ impl Scheduler {
         let now = now_ms();
         let cal_end = now + 48 * 3_600_000;
         let events = self
-            .hub
-            .list_calendar_events(
+            .cal
+            .list_events(
                 now - 2 * 3_600_000,
                 cal_end,
                 Some(&["confirmed", "tentative"]),

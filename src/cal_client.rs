@@ -1,0 +1,751 @@
+use std::path::PathBuf;
+use std::time::Duration;
+
+use anyhow::{Context, Result, ensure};
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full};
+use hyper::Request;
+use hyper_util::rt::TokioIo;
+use reqwest::{Method, Url};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+
+use crate::config::CalConfig;
+use crate::inbox_client::{ServiceHttpError, url_encode};
+
+const CAL_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Clone)]
+pub struct CalClient {
+    http: reqwest::Client,
+    http_base_url: String,
+    uds_path: Option<PathBuf>,
+    token: Option<String>,
+    idempotency_key: Option<String>,
+    reminder_hook: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct CalReminder {
+    pub key: String,
+    pub kind: String,
+    pub id: String,
+    pub title: String,
+    pub location: Option<String>,
+    pub version: i64,
+    pub start_at_ms: i64,
+    pub trigger_at_ms: i64,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct Reminders {
+    pub reminders: Vec<CalReminder>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct CalTodo {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub notes: String,
+    #[serde(default)]
+    pub due_date: Option<String>,
+    #[serde(default)]
+    pub due_at_ms: Option<i64>,
+    #[serde(default = "default_inbox_slug")]
+    pub list_slug: String,
+    #[serde(default)]
+    pub parent_id: Option<String>,
+    #[serde(default)]
+    pub scheduled_event_id: Option<String>,
+    #[serde(default = "default_priority")]
+    pub priority: i64,
+    pub status: String,
+    #[serde(default = "default_version")]
+    pub version: i64,
+}
+
+fn default_inbox_slug() -> String {
+    "inbox".into()
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CalendarEvent {
+    pub id: String,
+    #[serde(default)]
+    pub ics_uid: String,
+    pub source: String,
+    #[serde(default)]
+    pub external_id: Option<String>,
+    #[serde(default)]
+    pub source_ref: Option<String>,
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub location: Option<String>,
+    #[serde(default = "default_general")]
+    pub category: String,
+    #[serde(default = "default_span")]
+    pub event_kind: String,
+    #[serde(default)]
+    pub all_day: bool,
+    pub start_at_ms: i64,
+    pub end_at_ms: i64,
+    #[serde(default)]
+    pub start_date: Option<String>,
+    #[serde(default)]
+    pub end_date: Option<String>,
+    #[serde(default = "default_tz")]
+    pub timezone: String,
+    #[serde(default)]
+    pub rrule: Option<String>,
+    pub status: String,
+    #[serde(default = "default_priority")]
+    pub priority: i64,
+    #[serde(default)]
+    pub confidence: Option<f64>,
+    #[serde(default)]
+    pub source_inbox_id: Option<i64>,
+    #[serde(default, alias = "reminders")]
+    pub reminders_minutes: Vec<i64>,
+    #[serde(default = "default_agent")]
+    pub created_by: String,
+    #[serde(default = "default_version")]
+    pub version: i64,
+    #[serde(default)]
+    pub created_at_ms: i64,
+    #[serde(default)]
+    pub updated_at_ms: i64,
+}
+
+fn default_general() -> String {
+    "general".to_string()
+}
+fn default_span() -> String {
+    "span".to_string()
+}
+fn default_tz() -> String {
+    "Asia/Shanghai".to_string()
+}
+fn default_priority() -> i64 {
+    2
+}
+fn default_agent() -> String {
+    "agent".to_string()
+}
+fn default_version() -> i64 {
+    1
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProposalCalendarRequest {
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
+    #[serde(default = "default_general")]
+    pub category: String,
+    #[serde(default = "default_span")]
+    pub event_kind: String,
+    #[serde(default)]
+    pub all_day: bool,
+    pub start_at_ms: i64,
+    pub end_at_ms: i64,
+    #[serde(default = "default_tz")]
+    pub timezone: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_inbox_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub external_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DirectCalendarRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_id: Option<String>,
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
+    #[serde(default = "default_general")]
+    pub category: String,
+    #[serde(default = "default_span")]
+    pub event_kind: String,
+    #[serde(default)]
+    pub all_day: bool,
+    pub start_at_ms: i64,
+    pub end_at_ms: i64,
+    #[serde(default = "default_tz")]
+    pub timezone: String,
+    #[serde(default)]
+    pub reminders_minutes: Vec<i64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PatchCalendarRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_location",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub location: Option<Option<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_at_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end_at_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+}
+
+impl PatchCalendarRequest {
+    pub(crate) fn produced(&self, before: &CalendarEvent, current: &CalendarEvent) -> bool {
+        if before.version.checked_add(1) != Some(current.version) {
+            return false;
+        }
+        let mut expected = before.clone();
+        if let Some(value) = &self.title {
+            expected.title.clone_from(value);
+        }
+        if let Some(value) = &self.description {
+            expected.description.clone_from(value);
+        }
+        if let Some(value) = &self.location {
+            expected.location.clone_from(value);
+        }
+        if let Some(value) = self.start_at_ms {
+            expected.start_at_ms = value;
+        }
+        if let Some(value) = self.end_at_ms {
+            expected.end_at_ms = value;
+        }
+        if let Some(value) = &self.status {
+            expected.status.clone_from(value);
+        }
+        expected.version = current.version;
+        expected.updated_at_ms = current.updated_at_ms;
+        &expected == current
+    }
+}
+
+fn deserialize_location<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> std::result::Result<Option<Option<String>>, D::Error> {
+    Option::<String>::deserialize(de).map(Some)
+}
+
+#[derive(Debug, Deserialize)]
+struct EventsListEnvelope {
+    #[serde(default)]
+    events: Vec<CalendarEvent>,
+    #[serde(default)]
+    items: Vec<CalendarEvent>,
+}
+
+impl CalClient {
+    pub fn new(config: &CalConfig) -> Result<Self> {
+        let base_url = config.http_base_url.trim_end_matches('/').to_string();
+        let url = Url::parse(&format!("{base_url}/"))?;
+        ensure!(
+            url.scheme() == "https"
+                || (url.scheme() == "http"
+                    && matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))),
+            "aumn-cal HTTP URL must use loopback or HTTPS"
+        );
+        ensure!(
+            url.query().is_none()
+                && url.fragment().is_none()
+                && url.username().is_empty()
+                && url.password().is_none(),
+            "invalid aumn-cal base URL"
+        );
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(CAL_REQUEST_TIMEOUT)
+            .build()?;
+        Ok(Self {
+            http,
+            http_base_url: base_url,
+            uds_path: config.uds_path.clone(),
+            token: config.token.clone().filter(|t| !t.trim().is_empty()),
+            idempotency_key: None,
+            reminder_hook: config.reminder_hook.clone(),
+        })
+    }
+
+    pub fn with_write_key(&self, key: &str) -> Self {
+        Self {
+            idempotency_key: Some(key.into()),
+            ..self.clone()
+        }
+    }
+
+    fn active_uds(&self) -> Option<&PathBuf> {
+        self.uds_path.as_ref().filter(|p| p.exists())
+    }
+
+    pub async fn call<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+        key: Option<&str>,
+    ) -> Result<T> {
+        let effective_key = key.or(self.idempotency_key.as_deref());
+        let bytes = self
+            .request_bytes(method, path, body, effective_key)
+            .await?;
+        serde_json::from_slice(&bytes).context("decode aumn-cal response")
+    }
+
+    pub async fn call_json(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Value> {
+        self.call(method, path, body, None).await
+    }
+
+    async fn request_bytes(
+        &self,
+        method: Method,
+        path_and_query: &str,
+        body: Option<&Value>,
+        idempotency_key: Option<&str>,
+    ) -> Result<Bytes> {
+        let payload = match body {
+            Some(v) => Bytes::from(serde_json::to_vec(v)?),
+            None => Bytes::new(),
+        };
+
+        #[cfg(unix)]
+        if let Some(sock_path) = self.active_uds() {
+            return tokio::time::timeout(
+                CAL_REQUEST_TIMEOUT,
+                self.request_uds_bytes(sock_path, method, path_and_query, payload, idempotency_key),
+            )
+            .await
+            .with_context(|| format!("aumn-cal Unix socket request timed out at {path_and_query}"))?;
+        }
+
+        let url = format!("{}{}", self.http_base_url, path_and_query);
+        let mut request = self.http.request(method.clone(), &url);
+        if let Some(token) = &self.token {
+            request = request.bearer_auth(token);
+        }
+        if method != Method::GET
+            && let Some(key) = idempotency_key
+        {
+            request = request.header("Idempotency-Key", key);
+        }
+        if !payload.is_empty() {
+            request = request
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(payload);
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|err| err.without_url())
+            .with_context(|| format!("call aumn-cal {path_and_query}"))?;
+        let status = response.status();
+        let bytes = response.bytes().await?;
+        if !status.is_success() {
+            return Err(ServiceHttpError::new("aumn-cal", status, path_and_query, &bytes).into());
+        }
+        Ok(bytes)
+    }
+
+    #[cfg(unix)]
+    async fn request_uds_bytes(
+        &self,
+        sock_path: &PathBuf,
+        method: Method,
+        path_and_query: &str,
+        payload: Bytes,
+        idempotency_key: Option<&str>,
+    ) -> Result<Bytes> {
+        let stream = tokio::net::UnixStream::connect(sock_path)
+            .await
+            .with_context(|| format!("connect {}", sock_path.display()))?;
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
+        let hyper_method = hyper::Method::from_bytes(method.as_str().as_bytes())?;
+        let mut req = Request::builder()
+            .uri(path_and_query)
+            .method(hyper_method)
+            .header(hyper::header::HOST, "localhost");
+        if let Some(token) = &self.token {
+            req = req.header(hyper::header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        if method != Method::GET
+            && let Some(key) = idempotency_key
+        {
+            req = req.header("Idempotency-Key", key);
+        }
+        if !payload.is_empty() {
+            req = req.header(hyper::header::CONTENT_TYPE, "application/json");
+        }
+        let request = req.body(Full::new(payload))?;
+        let read = async {
+            let response = sender.send_request(request).await?;
+            let status = response.status();
+            let bytes = response.into_body().collect().await?.to_bytes();
+            if !status.is_success() {
+                return Err(
+                    ServiceHttpError::new("aumn-cal", status, path_and_query, &bytes).into(),
+                );
+            }
+            Ok(bytes)
+        };
+        tokio::pin!(read);
+        tokio::select! {
+            biased;
+            response = &mut read => response,
+            closed = conn => { closed?; read.await }
+        }
+    }
+
+    pub async fn healthz(&self) -> Result<bool> {
+        let _ = self.request_bytes(Method::GET, "/healthz", None, None).await?;
+        Ok(true)
+    }
+
+    pub async fn agenda(
+        &self,
+        from_ms: Option<i64>,
+        to_ms: Option<i64>,
+        include_todos: bool,
+    ) -> Result<Value> {
+        let mut params = vec![format!("include_todos={}", u8::from(include_todos))];
+        if let (Some(from), Some(to)) = (from_ms, to_ms) {
+            params.push(format!("from_ms={from}"));
+            params.push(format!("to_ms={to}"));
+        }
+        let path = format!("/v1/agenda?{}", params.join("&"));
+        self.call_json(Method::GET, &path, None).await
+    }
+
+    pub async fn due_reminders(&self, within_mins: u32, use_hook: bool) -> Result<Vec<CalReminder>> {
+        if use_hook && let Some(result) = self.reminder_probe().await? {
+            return Ok(result);
+        }
+        let path = format!("/v1/reminders/due?within_mins={within_mins}");
+        let response: Reminders = self.call(Method::GET, &path, None, None).await?;
+        Ok(response.reminders)
+    }
+
+    pub async fn reminder_probe(&self) -> Result<Option<Vec<CalReminder>>> {
+        let Some(script) = &self.reminder_hook else {
+            return Ok(None);
+        };
+        let mut command = tokio::process::Command::new(script);
+        command
+            .kill_on_drop(true)
+            .env_remove("AUMN_CAL_TOKEN")
+            .env_remove("AUMN_CAL_URL")
+            .env_remove("AUMN_CAL_SOCKET");
+        if let Some(tok) = &self.token {
+            command.env("AUMN_CAL_TOKEN", tok);
+        }
+        if let Some(socket) = &self.uds_path {
+            command.env("AUMN_CAL_SOCKET", socket);
+        } else {
+            command.env("AUMN_CAL_URL", &self.http_base_url);
+        }
+        let output = tokio::time::timeout(Duration::from_secs(12), command.output())
+            .await
+            .context("aumn-cal reminder hook timed out")?
+            .context("run aumn-cal reminder hook")?;
+        ensure!(
+            output.status.success(),
+            "aumn-cal reminder hook exited {}",
+            output.status
+        );
+        let result: Reminders = serde_json::from_slice(&output.stdout)
+            .context("decode aumn-cal reminder hook output")?;
+        Ok(Some(result.reminders))
+    }
+
+    pub async fn list_events(
+        &self,
+        from_ms: i64,
+        to_ms: i64,
+        statuses: Option<&[&str]>,
+    ) -> Result<Vec<CalendarEvent>> {
+        let mut params = vec![format!("from_ms={from_ms}"), format!("to_ms={to_ms}")];
+        if let Some(st) = statuses
+            && !st.is_empty()
+        {
+            params.push(format!("status={}", url_encode(&st.join(","))));
+        }
+        let path = format!("/v1/events?{}", params.join("&"));
+        let mut val: Value = self.call_json(Method::GET, &path, None).await?;
+        if let Some(rows) = val.get_mut("events").and_then(Value::as_array_mut) {
+            for event in rows {
+                cal_provenance(event);
+            }
+        }
+        parse_calendar_list(val)
+    }
+
+    pub async fn get_event(&self, event_id: &str) -> Result<CalendarEvent> {
+        self.cal_event(
+            Method::GET,
+            &format!("/v1/events/{}", url_encode(event_id)),
+            None,
+        )
+        .await
+    }
+
+    pub async fn propose_event(&self, proposal: &ProposalCalendarRequest) -> Result<CalendarEvent> {
+        let mut body = serde_json::to_value(proposal)?;
+        let data = body.as_object_mut().expect("event request object");
+        data.remove("source_inbox_id");
+        if let Some(id) = proposal.source_inbox_id {
+            data.insert("source_ref".into(), json!(format!("aumn-hub:{id}")));
+        }
+        cal_all_day(
+            &mut body,
+            proposal.all_day,
+            proposal.start_at_ms,
+            proposal.end_at_ms,
+            &proposal.timezone,
+        )?;
+        self.cal_event(Method::POST, "/v1/events/proposals", Some(&body))
+            .await
+    }
+
+    pub async fn create_direct_event(&self, req: &DirectCalendarRequest) -> Result<CalendarEvent> {
+        let mut body = serde_json::to_value(req)?;
+        let data = body.as_object_mut().expect("event request object");
+        if let Some(reminders) = data.remove("reminders_minutes") {
+            data.insert("reminders".into(), reminders);
+        }
+        cal_all_day(
+            &mut body,
+            req.all_day,
+            req.start_at_ms,
+            req.end_at_ms,
+            &req.timezone,
+        )?;
+        self.cal_event(Method::POST, "/v1/events", Some(&body))
+            .await
+    }
+
+    pub async fn patch_event(
+        &self,
+        event_id: &str,
+        patch: &PatchCalendarRequest,
+    ) -> Result<CalendarEvent> {
+        let path = format!("/v1/events/{}", url_encode(event_id));
+        let current = self.get_event(event_id).await?;
+        let version = patch.version.unwrap_or(current.version);
+        if self.idempotency_key.is_none() && current.version != version {
+            let body = json!({"error":{"code":"conflict","current_version":current.version}});
+            return Err(ServiceHttpError::new(
+                "aumn-cal",
+                reqwest::StatusCode::CONFLICT,
+                &path,
+                body.to_string().as_bytes(),
+            )
+            .into());
+        }
+        let mut body = serde_json::to_value(patch)?;
+        let fields = body.as_object_mut().expect("event patch object");
+        fields.remove("status");
+        fields.remove("version");
+        if current.all_day && (patch.start_at_ms.is_some() || patch.end_at_ms.is_some()) {
+            let mut dates = json!({});
+            cal_all_day(
+                &mut dates,
+                true,
+                patch.start_at_ms.unwrap_or(current.start_at_ms),
+                patch.end_at_ms.unwrap_or(current.end_at_ms),
+                &current.timezone,
+            )?;
+            fields.remove("start_at_ms");
+            fields.remove("end_at_ms");
+            fields.extend(dates.as_object().expect("date patch object").clone());
+        }
+        if patch.status.as_deref() == Some("confirmed") && current.status == "tentative" {
+            let body = json!({"version": version, "patch": fields});
+            return self
+                .cal_event(Method::POST, &format!("{path}/confirm"), Some(&body))
+                .await;
+        }
+        if patch.status.as_deref() == Some("cancelled")
+            && (current.status != "cancelled" || self.idempotency_key.is_some())
+        {
+            let body = json!({"version": version});
+            return self
+                .cal_event(Method::POST, &format!("{path}/cancel"), Some(&body))
+                .await;
+        }
+        ensure!(
+            patch
+                .status
+                .as_deref()
+                .is_none_or(|status| status == current.status),
+            "the event status changed; use a versioned transition"
+        );
+        fields.insert("version".into(), json!(version));
+        self.cal_event(Method::PATCH, &path, Some(&body)).await
+    }
+
+    pub async fn confirm_event(&self, event_id: &str, version: Option<i64>) -> Result<CalendarEvent> {
+        self.transition_event(event_id, "confirm", version).await
+    }
+
+    pub async fn dismiss_event(&self, event_id: &str, version: Option<i64>) -> Result<CalendarEvent> {
+        self.transition_event(event_id, "dismiss", version).await
+    }
+
+    pub async fn cancel_event(&self, event_id: &str, version: Option<i64>) -> Result<CalendarEvent> {
+        self.transition_event(event_id, "cancel", version).await
+    }
+
+    pub async fn restore_event(&self, event_id: &str) -> Result<CalendarEvent> {
+        self.transition_event(event_id, "restore", None).await
+    }
+
+    pub async fn transition_event(
+        &self,
+        event_id: &str,
+        action: &str,
+        version: Option<i64>,
+    ) -> Result<CalendarEvent> {
+        let version = match version {
+            Some(version) => version,
+            None => self.get_event(event_id).await?.version,
+        };
+        let path = format!("/v1/events/{}/{action}", url_encode(event_id));
+        self.cal_event(Method::POST, &path, Some(&json!({"version": version})))
+            .await
+    }
+
+    pub async fn list_todos(&self, status: Option<&str>, list_slug: Option<&str>) -> Result<Value> {
+        let mut params = Vec::new();
+        if let Some(status) = status {
+            params.push(format!("status={}", url_encode(status)));
+        }
+        if let Some(list) = list_slug {
+            params.push(format!("list_slug={}", url_encode(list)));
+        }
+        let path = if params.is_empty() {
+            "/v1/todos".to_string()
+        } else {
+            format!("/v1/todos?{}", params.join("&"))
+        };
+        self.call_json(Method::GET, &path, None).await
+    }
+
+    pub async fn get_todo(&self, todo_id: &str) -> Result<CalTodo> {
+        self.call(
+            Method::GET,
+            &format!("/v1/todos/{}", url_encode(todo_id)),
+            None,
+            None,
+        )
+        .await
+    }
+
+    pub async fn add_todo(&self, body: &Value) -> Result<CalTodo> {
+        self.call(Method::POST, "/v1/todos", Some(body), None).await
+    }
+
+    pub async fn propose_todo(&self, body: &Value) -> Result<CalTodo> {
+        self.call(Method::POST, "/v1/todos/proposals", Some(body), None)
+            .await
+    }
+
+    pub async fn transition_todo(
+        &self,
+        todo_id: &str,
+        action: &str,
+        version: Option<i64>,
+    ) -> Result<CalTodo> {
+        let version = match version {
+            Some(v) => v,
+            None => self.get_todo(todo_id).await?.version,
+        };
+        let path = format!("/v1/todos/{}/{action}", url_encode(todo_id));
+        self.call(Method::POST, &path, Some(&json!({"version": version})), None)
+            .await
+    }
+
+    async fn cal_event(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<CalendarEvent> {
+        let mut event = self.call_json(method, path, body).await?;
+        cal_provenance(&mut event);
+        parse_single_calendar_event(event)
+    }
+}
+
+fn cal_provenance(event: &mut Value) {
+    if let Some(id) = event["source_ref"]
+        .as_str()
+        .and_then(|r| r.strip_prefix("aumn-hub:"))
+        .and_then(|id| id.parse::<i64>().ok())
+    {
+        event["source_inbox_id"] = json!(id);
+    }
+}
+
+fn cal_all_day(
+    event: &mut Value,
+    all_day: bool,
+    start: i64,
+    end: i64,
+    timezone: &str,
+) -> Result<()> {
+    if all_day {
+        let tz = jiff::tz::TimeZone::get(timezone)?;
+        let date = |ts| -> Result<String> {
+            Ok(jiff::Timestamp::from_millisecond(ts)?
+                .to_zoned(tz.clone())
+                .date()
+                .to_string())
+        };
+        event["start_date"] = json!(date(start)?);
+        event["end_date"] = json!(date(end)?);
+    }
+    Ok(())
+}
+
+fn parse_calendar_list(val: Value) -> Result<Vec<CalendarEvent>> {
+    if val.is_array() {
+        return Ok(serde_json::from_value(val)?);
+    }
+    let env: EventsListEnvelope = serde_json::from_value(val)?;
+    Ok(if !env.events.is_empty() {
+        env.events
+    } else {
+        env.items
+    })
+}
+
+fn parse_single_calendar_event(val: Value) -> Result<CalendarEvent> {
+    if let Some(ev_val) = val.get("event").cloned()
+        && !ev_val.is_null()
+    {
+        return serde_json::from_value(ev_val)
+            .context("invalid nested CalendarEvent payload from aumn-cal");
+    }
+    serde_json::from_value(val).context("invalid CalendarEvent payload from aumn-cal")
+}

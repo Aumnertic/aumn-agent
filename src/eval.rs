@@ -9,7 +9,8 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::config::AgentConfig;
-use crate::hub_client::{CalendarEvent, InboxEvent};
+use crate::cal_client::CalendarEvent;
+use crate::inbox_client::InboxEvent;
 use crate::patrol::{
     PatrolModelReport, build_patrol_input, parse_classification, patrol_agent_builder,
     validate_report,
