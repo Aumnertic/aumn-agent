@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 
-use crate::channels::{CardRouter, Channel, OutboundCard};
+use crate::channels::{CardRouter, Channel, ChannelCapabilities, OutboundCard};
 use crate::config::OneBotConfig;
 use crate::mailbox::MailboxSender;
 
@@ -25,6 +25,23 @@ impl OneBotChannel {
 impl Channel for OneBotChannel {
     fn name(&self) -> &'static str {
         "onebot"
+    }
+
+    fn capabilities(&self) -> ChannelCapabilities {
+        ChannelCapabilities {
+            native_buttons: false,
+            editable_cards: false,
+            typing_indicator: false,
+        }
+    }
+
+    fn is_enabled(&self) -> bool {
+        self.cfg.enabled
+    }
+
+    fn is_user_authorized(&self, user_id: &str) -> Result<bool> {
+        Ok(self.cfg.allowed_user_ids.is_empty()
+            || self.cfg.allowed_user_ids.iter().any(|id| id == user_id))
     }
 
     fn default_chat_id(&self) -> Option<String> {

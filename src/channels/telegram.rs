@@ -1,3 +1,7 @@
+mod pairing;
+
+use std::convert::Infallible;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -5,15 +9,17 @@ use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
-use crate::channels::{CardRouter, Channel, OutboundCard};
-use crate::config::TelegramConfig;
+use crate::channels::controls::{BOT_COMMANDS, is_local_command, split_command};
+use crate::channels::{CardRouter, Channel, ChannelCapabilities, OutboundCard};
+use crate::config::{AgentConfig, TelegramConfig};
 use crate::mailbox::{MailboxSender, MainEvent};
-use crate::store::{InboundUpdateRecord, Store, now_ms};
+use crate::store::{InboundUpdateRecord, KV_TG_OFFSET, Store, now_ms};
 
-const KV_TG_OFFSET: &str = "telegram.update_offset";
+pub use pairing::confirm_pairing;
 
 /// Sanitizes `reqwest::Error` at the Telegram HTTP boundary so neither `Display` nor `Debug`
 /// (`?err`) can EVER leak the `/bot<TELEGRAM_BOT_TOKEN>/...` request URL into logs!
@@ -42,8 +48,10 @@ pub fn sanitize_telegram_error(
 
 pub struct TelegramChannel {
     cfg: TelegramConfig,
+    config_path: Option<PathBuf>,
     store: Store,
     http: reqwest::Client,
+    bot_username: OnceCell<String>,
     dispatch_lock: tokio::sync::Mutex<()>,
 }
 
@@ -57,6 +65,11 @@ struct TgEnvelope<T> {
 #[derive(Debug, Deserialize)]
 struct TgSentMessage {
     message_id: i64,
+}
+
+#[derive(Deserialize)]
+struct TgBot {
+    username: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -96,11 +109,15 @@ struct TgCallbackMessage {
 #[derive(Debug, Deserialize)]
 struct TgUser {
     id: i64,
+    #[serde(default)]
+    is_bot: bool,
 }
 
 #[derive(Debug, Deserialize)]
 struct TgChat {
     id: i64,
+    #[serde(default, rename = "type")]
+    kind: String,
 }
 
 impl TelegramChannel {
@@ -112,9 +129,119 @@ impl TelegramChannel {
             .unwrap_or_default();
         Self {
             cfg,
+            config_path: None,
             store,
             http,
+            bot_username: OnceCell::new(),
             dispatch_lock: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    pub fn with_config_path(mut self, path: PathBuf) -> Self {
+        self.config_path = Some(path);
+        self
+    }
+
+    async fn prepare_inbound_update(
+        &self,
+        upd: TgUpdate,
+        allowed_ids: &[i64],
+        now: i64,
+    ) -> Result<Option<InboundUpdateRecord>> {
+        if let Some(cb) = upd.callback_query {
+            if !allowed_ids.contains(&cb.from.id) {
+                warn!(uid = cb.from.id, "dropped unauthorized Telegram callback");
+                return Ok(None);
+            }
+            let Some(data) = cb.data.filter(|s| !s.trim().is_empty()) else {
+                return Ok(None);
+            };
+            let chat_id = match cb.message {
+                Some(message) => message.chat.id.to_string(),
+                None => {
+                    let card = match super::parse_card_callback(&data) {
+                        Some(callback) => self.store.get_channel_card(&callback.card_id)?,
+                        None => None,
+                    };
+                    card.map(|card| card.chat_id)
+                        .or_else(|| self.default_chat_id())
+                        .unwrap_or_default()
+                }
+            };
+            return Ok(Some(InboundUpdateRecord {
+                channel: "telegram".to_string(),
+                update_id: upd.update_id,
+                kind: "callback".to_string(),
+                chat_id,
+                user_id: cb.from.id.to_string(),
+                callback_id: Some(cb.id),
+                payload_text: data,
+                status: "pending".to_string(),
+                created_at_ms: now,
+                updated_at_ms: now,
+            }));
+        }
+
+        if let Some(msg) = upd.message {
+            let Some(user) = msg.from else {
+                return Ok(None);
+            };
+            let Some(text) = msg
+                .text
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty())
+            else {
+                return Ok(None);
+            };
+            let (command, args) = split_command(&text);
+            let pair = command.split('@').next() == Some("/pair");
+            if pair && (msg.chat.kind != "private" || user.is_bot || self.config_path.is_none()) {
+                return Ok(None);
+            }
+            if !(pair && args.is_empty()) && !allowed_ids.contains(&user.id) {
+                debug!(
+                    uid = user.id,
+                    msg_id = msg.message_id,
+                    "dropped unauthorized Telegram message"
+                );
+                return Ok(None);
+            }
+            let Some(text) = self.normalize_command(text).await? else {
+                return Ok(None);
+            };
+            return Ok(Some(InboundUpdateRecord {
+                channel: "telegram".to_string(),
+                update_id: upd.update_id,
+                kind: if text == "/pair" {
+                    "private_pair"
+                } else {
+                    "message"
+                }
+                .into(),
+                chat_id: msg.chat.id.to_string(),
+                user_id: user.id.to_string(),
+                callback_id: None,
+                payload_text: text,
+                status: "pending".to_string(),
+                created_at_ms: now,
+                updated_at_ms: now,
+            }));
+        }
+
+        Ok(None)
+    }
+
+    fn allowed_user_ids(&self) -> Result<Vec<i64>> {
+        match &self.config_path {
+            Some(path) => AgentConfig::load(Some(path))
+                .map(|cfg| cfg.channels.telegram.allowed_user_ids)
+                .map_err(|_| {
+                    anyhow!(
+                        "could not reload Telegram allowlist from {}",
+                        path.display()
+                    )
+                }),
+            None => Ok(self.cfg.allowed_user_ids.clone()),
         }
     }
 
@@ -219,15 +346,53 @@ impl TelegramChannel {
         Ok(last_id)
     }
 
-    fn is_user_allowed(&self, uid: i64) -> bool {
-        if self.cfg.allowed_user_ids.is_empty() {
-            warn!(
-                uid,
-                "channels.telegram.allowed_user_ids is empty — rejecting inbound message for safety!"
-            );
-            return false;
+    async fn register_commands(&self) {
+        let commands = BOT_COMMANDS.map(|(command, description)| {
+            serde_json::json!({ "command": command, "description": description })
+        });
+        let payload = serde_json::json!({ "commands": commands });
+        loop {
+            if self
+                .post_tg_api::<bool>("setMyCommands", &payload)
+                .await
+                .is_ok_and(|env| env.ok && env.result == Some(true))
+            {
+                return;
+            }
+            warn!("could not register Telegram commands; retrying in 30s");
+            tokio::time::sleep(Duration::from_secs(30)).await;
         }
-        self.cfg.allowed_user_ids.contains(&uid)
+    }
+
+    async fn normalize_command(&self, text: String) -> Result<Option<String>> {
+        let (command, args) = split_command(&text);
+        let Some((name, target)) = command
+            .split_once('@')
+            .filter(|(name, _)| is_local_command(name))
+        else {
+            return Ok(Some(text));
+        };
+        let username = self
+            .bot_username
+            .get_or_try_init(|| async {
+                let env = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    self.post_tg_api::<TgBot>("getMe", &serde_json::json!({})),
+                )
+                .await??;
+                env.result
+                    .filter(|_| env.ok)
+                    .map(|bot| bot.username)
+                    .ok_or_else(|| anyhow!("Telegram getMe omitted bot username"))
+            })
+            .await?;
+        Ok(target.eq_ignore_ascii_case(username).then(|| {
+            if args.is_empty() {
+                name.to_string()
+            } else {
+                format!("{name} {args}")
+            }
+        }))
     }
 
     async fn answer_callback_query(&self, callback_id: &str, toast: &str) -> Result<()> {
@@ -268,10 +433,26 @@ impl TelegramChannel {
         mailbox_tx: &MailboxSender,
         card_router: &CardRouter,
     ) -> Result<()> {
+        if rec.kind == "private_pair" {
+            if self.issue_pairing_code(rec).await.is_ok() {
+                self.store
+                    .mark_inbound_update_status("telegram", rec.update_id, "done")?;
+            } else {
+                // The same code can be retried even if Telegram processed a lost response.
+                warn!(
+                    update_id = rec.update_id,
+                    "Telegram pairing delivery not confirmed; will retry"
+                );
+                self.store
+                    .fail_inbound_attempt("telegram", rec.update_id, 6)?;
+            }
+            return Ok(());
+        }
+        let allowed_ids = self.allowed_user_ids()?;
         if !rec
             .user_id
             .parse()
-            .is_ok_and(|uid| self.is_user_allowed(uid))
+            .is_ok_and(|uid| allowed_ids.contains(&uid))
         {
             self.store
                 .mark_inbound_update_status("telegram", rec.update_id, "failed")?;
@@ -305,8 +486,10 @@ impl TelegramChannel {
                 }
             }
         } else {
-            self.store
-                .bind_inbound_reschedule("telegram", rec.update_id)?;
+            if !is_local_command(split_command(&rec.payload_text).0) {
+                self.store
+                    .bind_inbound_reschedule("telegram", rec.update_id)?;
+            }
             if let Err(err) = mailbox_tx
                 .send(MainEvent::UserChat {
                     channel: "telegram".to_string(),
@@ -365,16 +548,51 @@ impl Channel for TelegramChannel {
         "telegram"
     }
 
+    fn capabilities(&self) -> ChannelCapabilities {
+        ChannelCapabilities {
+            native_buttons: true,
+            editable_cards: true,
+            typing_indicator: true,
+        }
+    }
+
     fn is_enabled(&self) -> bool {
         self.cfg.enabled
+    }
+
+    fn is_user_authorized(&self, user_id: &str) -> Result<bool> {
+        let allowed = self.allowed_user_ids()?;
+        Ok(user_id
+            .trim()
+            .parse::<i64>()
+            .is_ok_and(|uid| allowed.contains(&uid)))
     }
 
     fn default_chat_id(&self) -> Option<String> {
         let cid = self.cfg.default_chat_id.trim();
         if cid.is_empty() {
-            self.cfg.allowed_user_ids.first().map(|uid| uid.to_string())
+            self.allowed_user_ids()
+                .ok()?
+                .first()
+                .map(|uid| uid.to_string())
         } else {
             Some(cid.to_string())
+        }
+    }
+
+    async fn keep_typing(&self, chat_id: &str) -> Infallible {
+        let payload = serde_json::json!({ "chat_id": chat_id, "action": "typing" });
+        let period = Duration::from_secs(4);
+        let mut refresh = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+        refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            let action = self.post_tg_api::<bool>("sendChatAction", &payload);
+            if !matches!(tokio::time::timeout(Duration::from_secs(3), action).await,
+                Ok(Ok(env)) if env.ok && env.result == Some(true))
+            {
+                debug!(chat_id, "Telegram typing update failed");
+            }
+            refresh.tick().await;
         }
     }
 
@@ -448,33 +666,26 @@ impl Channel for TelegramChannel {
             return Ok(());
         }
 
-        // Crash recovery: clear stale in-flight claims from any previous process run, then claim & dispatch.
+        // Long polling stays independent of mailbox backpressure and slow callbacks.
         self.store.reset_inbound_update_claims("telegram")?;
-        let recovered = self
-            .recover_pending_inbound(&mailbox_tx, &card_router)
-            .await?;
-        if recovered > 0 {
-            info!(
-                count = recovered,
-                "recovered pending Telegram inbound updates from SQLite"
-            );
-        }
-
-        // Periodic background inbound recovery so transient LLM/tool failures retry without restart!
-        struct CancelOnDrop(CancellationToken);
-        impl Drop for CancelOnDrop {
-            fn drop(&mut self) {
-                self.0.cancel();
-            }
-        }
         let recovery_stop = shutdown.child_token();
-        let _recovery_guard = CancelOnDrop(recovery_stop.clone());
+        let _recovery_guard = recovery_stop.clone().drop_guard();
+        {
+            let ch = Arc::clone(&self);
+            let stop = recovery_stop.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = stop.cancelled() => {}
+                    _ = ch.register_commands() => {}
+                }
+            });
+        }
         {
             let ch = Arc::clone(&self);
             let tx = mailbox_tx.clone();
             let router = Arc::clone(&card_router);
             tokio::spawn(async move {
-                let mut ticker = tokio::time::interval(Duration::from_secs(2));
+                let mut ticker = tokio::time::interval(Duration::from_secs(1));
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 loop {
                     tokio::select! {
@@ -483,8 +694,13 @@ impl Channel for TelegramChannel {
                         _ = ch.store.inbound_advanced() => {}
                         _ = ticker.tick() => {}
                     }
-                    if let Err(err) = ch.recover_pending_inbound(&tx, &router).await {
-                        warn!(?err, "periodic Telegram inbound recovery failed");
+                    tokio::select! {
+                        _ = recovery_stop.cancelled() => return,
+                        result = ch.recover_pending_inbound(&tx, &router) => {
+                            if let Err(err) = result {
+                                warn!(?err, "Telegram inbound recovery failed");
+                            }
+                        }
                     }
                 }
             });
@@ -526,106 +742,69 @@ impl Channel for TelegramChannel {
                 },
             };
 
-            let Some(updates) = env.result else {
+            let Some(mut updates) = env.result else {
                 warn!(desc = ?env.description, "Telegram getUpdates non-ok");
                 tokio::time::sleep(Duration::from_secs(3)).await;
                 continue;
             };
 
             if updates.is_empty() {
-                let _ = self
-                    .recover_pending_inbound(&mailbox_tx, &card_router)
-                    .await;
+                if self.cfg.poll_timeout_secs == 0 {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
                 continue;
             }
 
-            // Step 1: Collect authorized updates and compute next_offset.
+            // Preserve ordering even if a proxy delivers an unsorted batch.
+            updates.sort_unstable_by_key(|update| update.update_id);
+            let allowed_ids = match self.allowed_user_ids() {
+                Ok(ids) => ids,
+                Err(err) => {
+                    warn!(%err, "Telegram allowlist unavailable; retrying in 3s");
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    continue;
+                }
+            };
             let mut batch_records: Vec<InboundUpdateRecord> = Vec::new();
             let mut next_offset = offset;
 
             for upd in updates {
-                next_offset = next_offset.max(upd.update_id + 1);
-                let now = now_ms();
-
-                if let Some(cb) = upd.callback_query {
-                    if !self.is_user_allowed(cb.from.id) {
-                        warn!(uid = cb.from.id, "dropped unauthorized Telegram callback");
-                        continue;
-                    }
-                    let Some(data) = cb.data.filter(|s| !s.trim().is_empty()) else {
-                        continue;
-                    };
-                    let chat_id = match cb.message {
-                        Some(message) => message.chat.id.to_string(),
-                        None => {
-                            let card = match super::parse_card_callback(&data) {
-                                Some(callback) => self.store.get_channel_card(&callback.card_id)?,
-                                None => None,
-                            };
-                            card.map(|card| card.chat_id)
-                                .or_else(|| self.default_chat_id())
-                                .unwrap_or_default()
-                        }
-                    };
-                    batch_records.push(InboundUpdateRecord {
-                        channel: "telegram".to_string(),
-                        update_id: upd.update_id,
-                        kind: "callback".to_string(),
-                        chat_id,
-                        user_id: cb.from.id.to_string(),
-                        callback_id: Some(cb.id),
-                        payload_text: data,
-                        status: "pending".to_string(),
-                        created_at_ms: now,
-                        updated_at_ms: now,
-                    });
+                if upd.update_id < offset {
                     continue;
                 }
-
-                if let Some(msg) = upd.message {
-                    let Some(user) = msg.from else { continue };
-                    if !self.is_user_allowed(user.id) {
-                        debug!(
-                            uid = user.id,
-                            msg_id = msg.message_id,
-                            "dropped unauthorized Telegram message"
+                let candidate_next = upd.update_id.saturating_add(1);
+                let upd_id = upd.update_id;
+                let now = now_ms();
+                match self.prepare_inbound_update(upd, &allowed_ids, now).await {
+                    Ok(Some(rec)) => {
+                        batch_records.push(rec);
+                        next_offset = next_offset.max(candidate_next);
+                    }
+                    Ok(None) => {
+                        next_offset = next_offset.max(candidate_next);
+                    }
+                    Err(err) => {
+                        warn!(
+                            update_id = upd_id,
+                            %err,
+                            "holding Telegram offset after transient getMe error"
                         );
-                        continue;
+                        break;
                     }
-                    let Some(text) = msg.text.map(|t| t.trim().to_string()) else {
-                        continue;
-                    };
-                    if text.is_empty() {
-                        continue;
-                    }
-                    batch_records.push(InboundUpdateRecord {
-                        channel: "telegram".to_string(),
-                        update_id: upd.update_id,
-                        kind: "message".to_string(),
-                        chat_id: msg.chat.id.to_string(),
-                        user_id: user.id.to_string(),
-                        callback_id: None,
-                        payload_text: text,
-                        status: "pending".to_string(),
-                        created_at_ms: now,
-                        updated_at_ms: now,
-                    });
                 }
             }
 
-            // Step 2: Atomically persist `INSERT OR IGNORE` updates AND advance `KV_TG_OFFSET`
-            // in the exact same SQLite transaction!
-            self.store.stage_inbound_updates_with_offset(
-                &batch_records,
-                KV_TG_OFFSET,
-                next_offset,
-            )?;
+            for delivery_id in self
+                .store
+                .stage_telegram_updates(&batch_records, next_offset)?
+            {
+                // The outbox recovery loop picks this up even if the mailbox is full.
+                let _ = mailbox_tx.try_send(MainEvent::OutboxReady { delivery_id });
+            }
+            if next_offset == offset {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            }
             offset = next_offset;
-
-            // Step 3: Claim and dispatch only unclaimed `pending` updates (`update_id ASC`),
-            // preventing any re-delivered `update_id` from ever executing twice!
-            self.recover_pending_inbound(&mailbox_tx, &card_router)
-                .await?;
         }
     }
 }
