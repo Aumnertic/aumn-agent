@@ -6,6 +6,12 @@ pub(super) struct Faults {
     pub hold_list: AtomicBool,
     pub list_entered: Notify,
     pub release_list: Notify,
+    pub hold_direct: AtomicBool,
+    pub direct_entered: Notify,
+    pub release_direct: Notify,
+    pub hold_undo_card: AtomicBool,
+    pub undo_card_entered: Notify,
+    pub release_undo_card: Notify,
     pub fail_tail: AtomicBool,
     pub master: Mutex<Option<CalendarEvent>>,
 }
@@ -17,12 +23,12 @@ pub(super) fn tool_reply(mode: &str, body: &Value) -> Option<Value> {
     }
     let parts = match mode {
         "slow_chat" if last.contains("查询") => {
-            json!([{"functionCall":{"name":"calendar_quick_act","args":{"op":"list"}}}])
+            json!([{"functionCall":{"name":"cal","args":{"op":"list"}}}])
         }
         "partial_batch" => json!([
             {"functionCall":{"name":"dispatch_subagent","args":{"role":"assistant_worker","title":"batch worker","spec":"report"}}},
-            {"functionCall":{"name":"manage_watch_rule","args":{"op":"add","note":"watch this batch"}}},
-            {"functionCall":{"name":"calendar_quick_act","args":{"op":"list"}}},
+            {"functionCall":{"name":"manage_hooks","args":{"op":"upsert","name":"batch-watch","description":"watch this batch","script":"source \"$AUMN_HOOK_RUNTIME\"\nsilent \"ok\"","poll_interval_secs":60,"wake_prompt":"check"}}},
+            {"functionCall":{"name":"cal","args":{"op":"list"}}},
         ]),
         "correct_time" if last.contains("10:00") || last.contains("14:00") => {
             let start = if last.contains("14:00") {
@@ -30,7 +36,7 @@ pub(super) fn tool_reply(mode: &str, body: &Value) -> Option<Value> {
             } else {
                 "2026-12-12 10:00"
             };
-            json!([{"functionCall":{"name":"calendar_quick_act","args":{"op":"reschedule","event_id":"meeting","start_at":start}}}])
+            json!([{"functionCall":{"name":"cal","args":{"op":"reschedule","event_id":"meeting","start_at":start}}}])
         }
         _ => return None,
     };
@@ -70,8 +76,8 @@ async fn a_chat_keeps_its_correction_order_while_another_chat_advances() -> Resu
     let mut cfg = make_cfg(&tmp, &base)?;
     configure_telegram(&mut cfg, &base);
     let store = Store::open(&cfg.db_path)?;
-    let hub = HubClient::new(&cfg.hub);
-    let router = CardRouter::new(store.clone(), hub.clone(), &cfg.timezone);
+    let cal = CalClient::new(&cfg.cal)?;
+    let router = CardRouter::new(store.clone(), cal.clone(), &cfg.timezone);
     let channel = Arc::new(RecordingChannel::default());
     let telegram = TelegramChannel::new(cfg.channels.telegram.clone(), store.clone());
     let (tx, mut rx) = MainMailbox::channel(16);
@@ -114,7 +120,7 @@ async fn a_chat_keeps_its_correction_order_while_another_chat_advances() -> Resu
         );
         main.handle_event(ev).await?;
     }
-    let event = hub.get_calendar_event("meeting").await?;
+    let event = cal.get_event("meeting").await?;
     assert_eq!(event.version, 3);
     assert_eq!(
         aumn_agent::tools::format_ms_in_tz(event.start_at_ms, &cfg.timezone),
@@ -133,7 +139,7 @@ async fn a_slow_tool_cannot_block_a_different_chat() -> Result<()> {
     configure_telegram(&mut cfg, &base);
     let store = Store::open(&cfg.db_path)?;
     let telegram = TelegramChannel::new(cfg.channels.telegram.clone(), store.clone());
-    let router = CardRouter::new(store.clone(), HubClient::new(&cfg.hub), &cfg.timezone);
+    let router = CardRouter::new(store.clone(), CalClient::new(&cfg.cal)?, &cfg.timezone);
     let (tx, rx) = MainMailbox::channel(16);
     let channel = Arc::new(RecordingChannel::default());
     let main = build_main(&cfg, store.clone(), channel, &tx);
@@ -222,7 +228,7 @@ async fn restarting_serve_resumes_the_unfinished_call_in_a_tool_batch() -> Resul
         Ok::<_, anyhow::Error>(())
     })
     .await??;
-    assert_eq!(store.list_active_watch_rules(now_ms())?.len(), 1);
+    assert!(store.get_hook("batch-watch")?.is_some());
     first.kill().await?;
     state.main_faults.release_list.notify_one();
     let mut second = serve()?;
@@ -238,7 +244,7 @@ async fn restarting_serve_resumes_the_unfinished_call_in_a_tool_batch() -> Resul
     second.kill().await?;
     assert!(store.is_outbox_sent("outbox_reply_telegram_51")?);
     assert_eq!(store.list_subagent_tasks(false, 10)?.len(), 1);
-    assert_eq!(store.list_active_watch_rules(now_ms())?.len(), 1);
+    assert!(store.get_hook("batch-watch")?.is_some());
     let requests = state.gemini_requests.lock().unwrap();
     assert_eq!(
         requests
@@ -255,7 +261,7 @@ async fn restarting_serve_resumes_the_unfinished_call_in_a_tool_batch() -> Resul
     assert!(
         requests
             .iter()
-            .any(|r| r["contents"].to_string().contains("added_rule")
+            .any(|r| r["contents"].to_string().contains("batch-watch")
                 && r["contents"].to_string().contains("task_id")
                 && r["contents"].to_string().contains("events"))
     );
@@ -306,7 +312,7 @@ async fn reminders_match_expanded_occurrences_even_when_detail_returns_the_maste
     let base = start_regression_server(state.clone()).await?;
     let cfg = make_cfg(&tmp, &base)?;
     let store = Store::open(&cfg.db_path)?;
-    let hub = HubClient::new(&cfg.hub);
+    let cal = CalClient::new(&cfg.cal)?;
     let (tx, mut rx) = MainMailbox::channel(16);
     let channel = Arc::new(RecordingChannel::default());
     let main = build_main(&cfg, store.clone(), channel.clone(), &tx);
@@ -318,10 +324,10 @@ async fn reminders_match_expanded_occurrences_even_when_detail_returns_the_maste
     *state.main_faults.master.lock().unwrap() = Some(master);
     state.calendar.lock().unwrap().push(instance.clone());
     assert_ne!(
-        hub.get_calendar_event(&instance.id).await?.start_at_ms,
+        cal.get_event(&instance.id).await?.start_at_ms,
         instance.start_at_ms
     );
-    let scheduler = Scheduler::new(cfg.clone(), store, hub, ModelRegistry::new(cfg), tx);
+    let scheduler = Scheduler::new(cfg.clone(), store, cal, ModelRegistry::new(cfg), tx);
     assert_eq!(scheduler.check_due_reminders(now_ms()).await?, 1);
     main.handle_event(rx.try_recv()?).await?;
     assert_eq!(channel.sent_texts.lock().unwrap().len(), 1);
@@ -337,7 +343,8 @@ async fn stalled_uds_response_expires_and_an_independent_reply_is_delivered_imme
     let mut cfg = make_cfg(&tmp, "http://127.0.0.1:1")?;
     let socket = tmp.path().join("hub.sock");
     let listener = tokio::net::UnixListener::bind(&socket)?;
-    cfg.hub.uds_path = Some(socket);
+    cfg.hub.uds_path = Some(socket.clone());
+    cfg.cal.uds_path = Some(socket);
     let entered = Arc::new(Notify::new());
     let accepted = entered.clone();
     let server = tokio::spawn(async move {
@@ -392,12 +399,12 @@ async fn stalled_uds_response_expires_and_an_independent_reply_is_delivered_imme
         Ok::<_, anyhow::Error>(())
     })
     .await??;
-    let hub = HubClient::new(&cfg.hub);
-    let failure = tokio::time::timeout(Duration::from_secs(18), hub.healthz())
+    let inbox = InboxClient::new(&cfg.hub);
+    let failure = tokio::time::timeout(Duration::from_secs(18), inbox.healthz())
         .await?
         .unwrap_err();
     assert!(failure.to_string().contains("timed out"), "{failure:#}");
-    assert!(tokio::time::timeout(Duration::from_secs(2), hub.healthz()).await??);
+    assert!(tokio::time::timeout(Duration::from_secs(2), inbox.healthz()).await??);
     shutdown.cancel();
     foreground.await??;
     server.abort();

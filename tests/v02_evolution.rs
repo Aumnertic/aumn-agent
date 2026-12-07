@@ -13,10 +13,10 @@ mod gemini {
     use std::time::Duration;
 
     use anyhow::Result;
+    use aumn_agent::cal_client::CalClient;
     use aumn_agent::channels::CardRouter;
-    use aumn_agent::channels::telegram::TelegramChannel;
     use aumn_agent::config::AgentConfig;
-    use aumn_agent::hub_client::HubClient;
+    use aumn_agent::inbox_client::InboxClient;
     use aumn_agent::mailbox::MainMailbox;
     use aumn_agent::main_agent::MainAgent;
     use aumn_agent::store::Store;
@@ -84,20 +84,27 @@ mod gemini {
         fs::write(temp.path().join("MEMORY.md"), "长期记忆标记")?;
         let models = ModelRegistry::new(cfg.clone());
         let store = Store::open_in_memory()?;
-        let hub = HubClient::new(&cfg.hub);
+        let inbox = InboxClient::new(&cfg.hub);
+        let cal = CalClient::new(&cfg.cal)?;
         let (tx, _rx) = MainMailbox::channel(8);
-        let runtime =
-            SubagentRuntime::new(cfg.clone(), store.clone(), hub.clone(), models.clone(), tx);
-        let channel = Arc::new(TelegramChannel::new(
+        let runtime = SubagentRuntime::new(
+            cfg.clone(),
+            store.clone(),
+            inbox.clone(),
+            cal.clone(),
+            models.clone(),
+            tx,
+        );
+        let channel = Arc::new(aumn_agent::channels::telegram::TelegramChannel::new(
             cfg.channels.telegram.clone(),
             store.clone(),
         ));
         let cards = Arc::new(CardRouter::new(
             store.clone(),
-            hub.clone(),
+            cal.clone(),
             cfg.timezone.clone(),
         ));
-        let main = MainAgent::new(cfg, store.clone(), hub, models, runtime, channel, cards);
+        let main = MainAgent::new(cfg, store.clone(), inbox, cal, models, runtime, channel, cards);
 
         main.converse_user_turn("test:prefix", None, "第一问")
             .await?;
@@ -139,16 +146,17 @@ mod gemini {
         assert_eq!(
             tools,
             [
+                "shell",
+                "read",
+                "write",
+                "edit",
+                "cal",
+                "inbox",
+                "memory",
+                "load_skill",
                 "dispatch_subagent",
                 "manage_subagents",
-                "calendar_quick_act",
-                "manage_watch_rule",
-                "load_skill",
-                "memory_search",
-                "memory_read",
-                "inspect_subagent_run",
-                "inspect_repo_status",
-                "inspect_file_slice",
+                "manage_hooks",
             ]
         );
         let thinking = "/generationConfig/thinkingConfig/thinkingLevel";
@@ -1055,8 +1063,9 @@ mod mcp {
     use std::time::Duration;
 
     use anyhow::Result;
+    use aumn_agent::cal_client::CalClient;
     use aumn_agent::config::{AgentConfig, McpServerConfig, McpTransport};
-    use aumn_agent::hub_client::HubClient;
+    use aumn_agent::inbox_client::InboxClient;
     use aumn_agent::mailbox::{MainEvent, MainMailbox, SubagentOutcome};
     use aumn_agent::mcp::McpManager;
     use aumn_agent::mcp::policy::McpApprovalMode;
@@ -1167,7 +1176,8 @@ mod mcp {
         let supervisor = SubagentRuntime::new(
             cfg.clone(),
             Store::open_in_memory()?,
-            HubClient::new(&cfg.hub),
+            InboxClient::new(&cfg.hub),
+            CalClient::new(&cfg.cal)?,
             models.clone(),
             tx,
         );

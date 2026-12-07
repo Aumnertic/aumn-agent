@@ -98,7 +98,8 @@ impl Scenario {
         Ok(PatrolEngine::new(
             self.cfg.clone(),
             Store::open(&self.cfg.db_path)?,
-            HubClient::new(&self.cfg.hub),
+            InboxClient::new(&self.cfg.hub),
+            CalClient::new(&self.cfg.cal)?,
             ModelRegistry::new(self.cfg.clone()),
             self.tx.clone(),
         ))
@@ -291,7 +292,7 @@ async fn urgent_arrival_during_the_first_model_call_preempts_an_eight_message_ba
         .collect();
     assert_eq!(first_ids, [1, 9, 3, 5, 7]);
     assert_eq!(
-        HubClient::new(&s.cfg.hub)
+        InboxClient::new(&s.cfg.hub)
             .get_cursor(&s.cfg.hub.consumer_id)
             .await?
             .last_event_id,
@@ -310,7 +311,7 @@ async fn briefing_calendar_503_does_not_generate_or_cache_an_empty_day() -> Resu
     let scheduler = Scheduler::new(
         s.cfg.clone(),
         store.clone(),
-        HubClient::new(&s.cfg.hub),
+        CalClient::new(&s.cfg.cal)?,
         ModelRegistry::new(s.cfg.clone()),
         s.tx.clone(),
     );

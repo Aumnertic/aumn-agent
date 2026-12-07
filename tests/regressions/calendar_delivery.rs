@@ -125,7 +125,7 @@ async fn interrupted_confirmation_recovers_original_revision_and_retries_telegra
     let url = start_regression_server(state.clone()).await?;
     let cfg = make_cfg(&tmp, &url)?;
     let store = Store::open(&cfg.db_path)?;
-    let hub = HubClient::new(&cfg.hub);
+    let cal = CalClient::new(&cfg.cal)?;
     let channel = TelegramChannel::new(
         TelegramConfig {
             enabled: true,
@@ -141,7 +141,7 @@ async fn interrupted_confirmation_recovers_original_revision_and_retries_telegra
     let router = || {
         CardRouter::new(
             Store::open(&cfg.db_path).unwrap(),
-            hub.clone(),
+            cal.clone(),
             &cfg.timezone,
         )
     };
@@ -163,7 +163,7 @@ async fn interrupted_confirmation_recovers_original_revision_and_retries_telegra
             .await
             .is_err()
     );
-    assert_eq!(hub.get_calendar_event(id).await?.version, 2);
+    assert_eq!(cal.get_event(id).await?.version, 2);
     assert_eq!(store.get_channel_card(&card)?.unwrap().status, "open");
     state.lose_edit_once.store(true, Ordering::SeqCst);
     assert!(
@@ -204,7 +204,7 @@ async fn interrupted_confirmation_recovers_original_revision_and_retries_telegra
     router()
         .handle_callback(&channel, "777", &undo, &tx)
         .await?;
-    let current = hub.get_calendar_event(id).await?;
+    let current = cal.get_event(id).await?;
     assert_eq!(current.location.as_deref(), Some("301"));
     assert_eq!(current.version, 3);
 
@@ -229,7 +229,7 @@ async fn interrupted_confirmation_recovers_original_revision_and_retries_telegra
         .await?;
     assert!(msg.contains("过期"));
     assert_eq!(
-        hub.get_calendar_event(id).await?.location.as_deref(),
+        cal.get_event(id).await?.location.as_deref(),
         Some("708")
     );
     Ok(())

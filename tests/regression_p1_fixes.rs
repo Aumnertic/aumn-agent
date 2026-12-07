@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use async_trait::async_trait;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
@@ -18,10 +18,11 @@ use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
+use aumn_agent::cal_client::{CalClient, CalendarEvent};
 use aumn_agent::channels::telegram::TelegramChannel;
 use aumn_agent::channels::{CardRouter, Channel, OutboundCard};
 use aumn_agent::config::{AgentConfig, TelegramConfig};
-use aumn_agent::hub_client::{CalendarEvent, HubClient, InboxEvent};
+use aumn_agent::inbox_client::{InboxClient, InboxEvent};
 use aumn_agent::mailbox::{MailboxSender, MainEvent, MainMailbox};
 use aumn_agent::main_agent::MainAgent;
 use aumn_agent::memory::MemorySystem;
@@ -39,6 +40,8 @@ mod calendar_delivery;
 mod main_delivery;
 #[path = "regressions/patrol.rs"]
 mod patrol_recovery;
+#[path = "regressions/telegram_controls.rs"]
+mod telegram_controls;
 
 fn make_fake_jwt(exp_epoch_secs: i64, account_id: &str) -> String {
     let header = BASE64_URL_SAFE_NO_PAD.encode(r#"{"alg":"none","typ":"JWT"}"#);
@@ -110,6 +113,8 @@ struct RegressionMockState {
     patrol_fixture: Arc<patrol_recovery::Faults>,
     inbox: Arc<Mutex<Vec<InboxEvent>>>,
     calendar: Arc<Mutex<Vec<CalendarEvent>>>,
+    calendar_revisions: Arc<Mutex<HashMap<(String, i64), CalendarEvent>>>,
+    restore_bodies: Arc<Mutex<Vec<(String, Value)>>>,
     cursors: Arc<Mutex<HashMap<String, i64>>>,
     codex_mode: Arc<Mutex<String>>,
     codex_calls: Arc<AtomicUsize>,
@@ -366,7 +371,7 @@ async fn start_regression_server(state: RegressionMockState) -> Result<String> {
                 if mode == "reschedule_selected" && !has_fn_resp {
                     let target = if body.to_string().contains("card-A") { "card-A" } else { "card-B" };
                     return Json(json!({"candidates":[{"content":{"role":"model","parts":[{"functionCall":{
-                        "name":"calendar_quick_act","args":{"op":"reschedule","event_id":target,"start_at":"2026-12-12 08:00"}
+                        "name":"cal","args":{"op":"reschedule","event_id":target,"start_at":"2026-12-12 08:00"}
                     }}]},"finishReason":"STOP"}]})).into_response();
                 }
                 let call_no = st.gemini_requests.lock().unwrap().len();
@@ -386,7 +391,7 @@ async fn start_regression_server(state: RegressionMockState) -> Result<String> {
                                     "role": "model",
                                     "parts": [{
                                         "functionCall": {
-                                            "name": "calendar_quick_act",
+                                            "name": "cal",
                                             "args": {
                                                 "op": "create_confirmed",
                                                 "title": "夜跑",
@@ -444,16 +449,35 @@ async fn start_regression_server(state: RegressionMockState) -> Result<String> {
             }),
         )
         .route(
-            "/v1/internal/consumers/{id}",
+            "/v1/inbox/context",
+            get(|State(st): State<RegressionMockState>, Query(q): Query<HashMap<String, String>>| async move {
+                let source = q.get("source").map(String::as_str).unwrap_or("");
+                let cid = q.get("conversation_id").map(String::as_str).unwrap_or("");
+                let limit = q.get("limit").and_then(|s| s.parse::<usize>().ok()).unwrap_or(25);
+                let mut items: Vec<InboxEvent> = st
+                    .inbox
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|e| e.source == source && e.conversation_id.as_deref() == Some(cid))
+                    .cloned()
+                    .collect();
+                items.sort_by_key(|e| e.id);
+                items.truncate(limit);
+                Json(json!({ "events": items }))
+            }),
+        )
+        .route(
+            "/v1/consumers/{id}",
             get(|State(st): State<RegressionMockState>, AxumPath(id): AxumPath<String>| async move {
                 let cur = *st.cursors.lock().unwrap().get(&id).unwrap_or(&0);
                 Json(json!({ "consumer_id": id, "last_event_id": cur, "latest_inbox_id": 100 }))
             }),
         )
         .route(
-            "/v1/internal/consumers/{id}/ack",
+            "/v1/consumers/{id}/ack",
             post(|State(st): State<RegressionMockState>, AxumPath(id): AxumPath<String>, Json(body): Json<Value>| async move {
-                let target = body["last_event_id"].as_i64().unwrap();
+                let target = body.get("id").or_else(|| body.get("last_event_id")).and_then(|v| v.as_i64()).unwrap();
                 if st.fail_ack_once.swap(false, Ordering::SeqCst) ||
                     st.fail_ack_at.compare_exchange(target, -1, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
                     return (
@@ -462,16 +486,14 @@ async fn start_regression_server(state: RegressionMockState) -> Result<String> {
                     )
                         .into_response();
                 }
-                if let Some(lid) = body.get("last_event_id").and_then(|v| v.as_i64()) {
-                    let mut map = st.cursors.lock().unwrap();
-                    let entry = map.entry(id).or_insert(0);
-                    *entry = (*entry).max(lid);
-                }
+                let mut map = st.cursors.lock().unwrap();
+                let entry = map.entry(id).or_insert(0);
+                *entry = (*entry).max(target);
                 (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
             }),
         )
         .route(
-            "/v1/calendar/events",
+            "/v1/events",
             get(|State(st): State<RegressionMockState>| async move {
                 if st.main_faults.hold_list.swap(false, Ordering::SeqCst) {
                     st.main_faults.list_entered.notify_one();
@@ -481,115 +503,17 @@ async fn start_regression_server(state: RegressionMockState) -> Result<String> {
                     return StatusCode::SERVICE_UNAVAILABLE.into_response();
                 }
                 Json(json!({ "events": st.calendar.lock().unwrap().clone() })).into_response()
-            }),
-        )
-        .route(
-            "/v1/calendar/events/{id}",
-            get(|State(st): State<RegressionMockState>, AxumPath(id): AxumPath<String>| async move {
-                if let Some(ev) = st.main_faults.master.lock().unwrap().as_ref().filter(|ev| ev.id == id) {
-                    return Json(json!({"event":ev})).into_response();
-                }
-                let cal = st.calendar.lock().unwrap();
-                match cal.iter().find(|e| e.id == id) {
-                    Some(ev) => (StatusCode::OK, Json(json!({ "event": ev }))).into_response(),
-                    None => (StatusCode::NOT_FOUND, Json(json!({ "error": "not_found" }))).into_response(),
-                }
             })
-            .patch(|State(st): State<RegressionMockState>, AxumPath(id): AxumPath<String>, Json(body): Json<Value>| async move {
-                let mut cal = st.calendar.lock().unwrap();
-                let ev = cal.iter_mut().find(|e| e.id == id).expect("calendar event exists");
-                st.patch_bodies.lock().unwrap().push(body.clone());
-                if body["version"].as_i64() != Some(ev.version) {
-                    return StatusCode::CONFLICT.into_response();
-                }
-                if let Some(t) = body.get("title").and_then(|v| v.as_str()) {
-                    ev.title = t.to_string();
-                }
-                if let Some(d) = body.get("description").and_then(|v| v.as_str()) {
-                    ev.description = d.to_string();
-                }
-                if let Some(loc) = body.get("location") {
-                    ev.location = loc.as_str().map(str::to_owned);
-                }
-                if let Some(s) = body.get("start_at_ms").and_then(|v| v.as_i64()) {
-                    ev.start_at_ms = s;
-                }
-                if let Some(e) = body.get("end_at_ms").and_then(|v| v.as_i64()) {
-                    ev.end_at_ms = e;
-                }
-                if let Some(status) = body.get("status").and_then(|v| v.as_str()) {
-                    ev.status = status.to_string();
-                }
-                ev.version += 1;
-                if st.lose_patch_response.swap(false, Ordering::SeqCst) {
-                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
-                }
-                Json(json!({ "event": ev.clone() })).into_response()
-            }),
-        )
-        .route(
-            "/v1/internal/calendar/proposals",
-            post(|State(st): State<RegressionMockState>, Json(body): Json<Value>| async move {
-                if let Some(status) = st.patrol_fixture.proposal_status(&body) {
-                    return status.into_response();
-                }
-                let attempt = st.proposal_attempts.fetch_add(1, Ordering::SeqCst);
-                if attempt == 1 && st.fail_second_proposal_once.swap(false, Ordering::SeqCst) {
-                    return (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(json!({ "error": "proposal B failed on first write" })),
-                    )
-                        .into_response();
-                }
-                let mut cal = st.calendar.lock().unwrap();
-                let ext_id = body.get("external_id").and_then(|v| v.as_str()).map(ToString::to_string);
-                if let Some(ext) = &ext_id
-                    && let Some(existing) = cal.iter().find(|e| e.external_id.as_ref() == Some(ext))
-                {
-                    return (StatusCode::OK, Json(json!({ "event": existing }))).into_response();
-                }
-                let ev = CalendarEvent {
-                    id: format!("prop_{}", cal.len() + 1),
-                    ics_uid: format!("uid_prop_{}@aumn", cal.len() + 1),
-                    source: "agent".to_string(),
-                    external_id: ext_id,
-                    title: body["title"].as_str().unwrap_or("提案").to_string(),
-                    description: String::new(),
-                    location: body.get("location").and_then(|v| v.as_str()).map(ToString::to_string),
-                    category: "meeting".to_string(),
-                    event_kind: "span".to_string(),
-                    all_day: false,
-                    start_at_ms: body["start_at_ms"].as_i64().unwrap_or(0),
-                    end_at_ms: body["end_at_ms"].as_i64().unwrap_or(0),
-                    start_date: None,
-                    end_date: None,
-                    timezone: "Asia/Shanghai".to_string(),
-                    rrule: None,
-                    status: "tentative".to_string(),
-                    priority: 2,
-                    confidence: Some(0.9),
-                    source_inbox_id: body.get("source_inbox_id").and_then(|v| v.as_i64()),
-                    reminders_minutes: vec![15],
-                    created_by: "agent".to_string(),
-                    version: 1,
-                    created_at_ms: now_ms(),
-                    updated_at_ms: now_ms(),
-                };
-                cal.push(ev.clone());
-                (StatusCode::OK, Json(json!({ "event": ev }))).into_response()
-            }),
-        )
-        .route(
-            "/v1/internal/calendar/direct",
-            post(|State(st): State<RegressionMockState>, headers: axum::http::HeaderMap, Json(body): Json<Value>| async move {
+            .post(|State(st): State<RegressionMockState>, headers: axum::http::HeaderMap, Json(body): Json<Value>| async move {
                 let key = headers.get("idempotency-key").unwrap().to_str().unwrap().to_owned();
                 assert_eq!(body["external_id"], key);
                 st.direct_keys.lock().unwrap().push(key.clone());
-                let mut cal = st.calendar.lock().unwrap();
-                if let Some(existing) = cal.iter().find(|ev| ev.external_id.as_ref() == Some(&key)) {
-                    return Json(json!({ "event": existing })).into_response();
-                }
-                let ev = CalendarEvent {
+                let ev = {
+                    let mut cal = st.calendar.lock().unwrap();
+                    if let Some(existing) = cal.iter().find(|ev| ev.external_id.as_ref() == Some(&key)) {
+                        return Json(json!({ "event": existing })).into_response();
+                    }
+                    let ev = CalendarEvent {
                     id: format!("direct_{}", cal.len() + 1),
                     ics_uid: format!("uid_direct_{}@aumn", cal.len() + 1),
                     source: "manual".to_string(),
@@ -610,17 +534,204 @@ async fn start_regression_server(state: RegressionMockState) -> Result<String> {
                     priority: 2,
                     confidence: None,
                     source_inbox_id: None,
+                    source_ref: None,
                     reminders_minutes: vec![15],
                     created_by: "me".to_string(),
                     version: 1,
                     created_at_ms: now_ms(),
                     updated_at_ms: now_ms(),
+                    };
+                    cal.push(ev.clone());
+                    ev
                 };
-                cal.push(ev.clone());
+                if st.main_faults.hold_direct.load(Ordering::SeqCst) {
+                    st.main_faults.direct_entered.notify_one();
+                    st.main_faults.release_direct.notified().await;
+                }
                 if st.lose_direct_response.swap(false, Ordering::SeqCst) {
                     return StatusCode::SERVICE_UNAVAILABLE.into_response();
                 }
                 Json(json!({ "event": ev })).into_response()
+            }),
+        )
+        .route(
+            "/v1/events/{id}",
+            get(|State(st): State<RegressionMockState>, AxumPath(id): AxumPath<String>| async move {
+                if let Some(ev) = st.main_faults.master.lock().unwrap().as_ref().filter(|ev| ev.id == id) {
+                    return Json(json!({"event":ev})).into_response();
+                }
+                let cal = st.calendar.lock().unwrap();
+                match cal.iter().find(|e| e.id == id) {
+                    Some(ev) => (StatusCode::OK, Json(json!({ "event": ev }))).into_response(),
+                    None => (StatusCode::NOT_FOUND, Json(json!({ "error": "not_found" }))).into_response(),
+                }
+            })
+            .patch(|State(st): State<RegressionMockState>, AxumPath(id): AxumPath<String>, Json(body): Json<Value>| async move {
+                let mut cal = st.calendar.lock().unwrap();
+                let ev = cal.iter_mut().find(|e| e.id == id).expect("calendar event exists");
+                st.patch_bodies.lock().unwrap().push(body.clone());
+                if body["version"].as_i64() != Some(ev.version) {
+                    return StatusCode::CONFLICT.into_response();
+                }
+                let before = ev.clone();
+                if let Some(t) = body.get("title").and_then(|v| v.as_str()) {
+                    ev.title = t.to_string();
+                }
+                if let Some(d) = body.get("description").and_then(|v| v.as_str()) {
+                    ev.description = d.to_string();
+                }
+                if let Some(loc) = body.get("location") {
+                    ev.location = loc.as_str().map(str::to_owned);
+                }
+                if let Some(s) = body.get("start_at_ms").and_then(|v| v.as_i64()) {
+                    ev.start_at_ms = s;
+                }
+                if let Some(e) = body.get("end_at_ms").and_then(|v| v.as_i64()) {
+                    ev.end_at_ms = e;
+                }
+                if let Some(status) = body.get("status").and_then(|v| v.as_str()) {
+                    ev.status = status.to_string();
+                }
+                ev.version += 1;
+                st.calendar_revisions
+                    .lock()
+                    .unwrap()
+                    .insert((id.clone(), ev.version), before);
+                if st.lose_patch_response.swap(false, Ordering::SeqCst) {
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
+                Json(json!({ "event": ev.clone() })).into_response()
+            }),
+        )
+        .route(
+            "/v1/events/proposals",
+            post(|State(st): State<RegressionMockState>, Json(body): Json<Value>| async move {
+                if let Some(status) = st.patrol_fixture.proposal_status(&body) {
+                    return status.into_response();
+                }
+                let attempt = st.proposal_attempts.fetch_add(1, Ordering::SeqCst);
+                if attempt == 1 && st.fail_second_proposal_once.swap(false, Ordering::SeqCst) {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({ "error": "proposal B failed on first write" })),
+                    )
+                        .into_response();
+                }
+                let mut cal = st.calendar.lock().unwrap();
+                let ext_id = body.get("external_id").and_then(|v| v.as_str()).map(ToString::to_string);
+                if let Some(ext) = &ext_id
+                    && let Some(existing) = cal.iter().find(|e| e.external_id.as_ref() == Some(ext))
+                {
+                    return (StatusCode::OK, Json(json!({ "event": existing }))).into_response();
+                }
+                let source_inbox_id = body
+                    .get("source_inbox_id")
+                    .and_then(|v| v.as_i64())
+                    .or_else(|| {
+                        body.get("source_ref")
+                            .and_then(|v| v.as_str())
+                            .and_then(|s| s.strip_prefix("aumn-hub:"))
+                            .and_then(|s| s.parse::<i64>().ok())
+                    });
+                let ev = CalendarEvent {
+                    id: format!("prop_{}", cal.len() + 1),
+                    ics_uid: format!("uid_prop_{}@aumn", cal.len() + 1),
+                    source: "agent".to_string(),
+                    external_id: ext_id,
+                    title: body["title"].as_str().unwrap_or("提案").to_string(),
+                    description: String::new(),
+                    location: body.get("location").and_then(|v| v.as_str()).map(ToString::to_string),
+                    category: "meeting".to_string(),
+                    event_kind: "span".to_string(),
+                    all_day: false,
+                    start_at_ms: body["start_at_ms"].as_i64().unwrap_or(0),
+                    end_at_ms: body["end_at_ms"].as_i64().unwrap_or(0),
+                    start_date: None,
+                    end_date: None,
+                    timezone: "Asia/Shanghai".to_string(),
+                    rrule: None,
+                    status: "tentative".to_string(),
+                    priority: 2,
+                    confidence: Some(0.9),
+                    source_inbox_id,
+                    source_ref: None,
+                    reminders_minutes: vec![15],
+                    created_by: "agent".to_string(),
+                    version: 1,
+                    created_at_ms: now_ms(),
+                    updated_at_ms: now_ms(),
+                };
+                cal.push(ev.clone());
+                (StatusCode::OK, Json(json!({ "event": ev }))).into_response()
+            }),
+        )
+        .route(
+            "/v1/events/{id}/{action}",
+            post(|State(st): State<RegressionMockState>, AxumPath((id, action)): AxumPath<(String, String)>, Json(body): Json<Value>| async move {
+                let mut cal = st.calendar.lock().unwrap();
+                let ev = cal.iter_mut().find(|e| e.id == id).expect("calendar event exists");
+                if let Some(expected_version) = body.get("version").and_then(|v| v.as_i64())
+                    && expected_version != ev.version
+                {
+                    return StatusCode::CONFLICT.into_response();
+                }
+                let before = ev.clone();
+                if action == "restore" {
+                    st.restore_bodies
+                        .lock()
+                        .unwrap()
+                        .push((id.clone(), body.clone()));
+                    let prior = st
+                        .calendar_revisions
+                        .lock()
+                        .unwrap()
+                        .get(&(id.clone(), ev.version))
+                        .cloned();
+                    if let Some(mut prev) = prior {
+                        let next_version = ev.version + 1;
+                        prev.version = next_version;
+                        *ev = prev;
+                    } else {
+                        ev.status = "tentative".to_string();
+                        ev.version += 1;
+                    }
+                    st.calendar_revisions
+                        .lock()
+                        .unwrap()
+                        .insert((id.clone(), ev.version), before);
+                    return Json(json!({ "event": ev.clone() })).into_response();
+                }
+                if action == "confirm"
+                    && let Some(patch) = body.get("patch").and_then(|v| v.as_object())
+                {
+                    if let Some(t) = patch.get("title").and_then(|v| v.as_str()) {
+                        ev.title = t.to_string();
+                    }
+                    if let Some(d) = patch.get("description").and_then(|v| v.as_str()) {
+                        ev.description = d.to_string();
+                    }
+                    if let Some(loc) = patch.get("location") {
+                        ev.location = loc.as_str().map(str::to_owned);
+                    }
+                    if let Some(s) = patch.get("start_at_ms").and_then(|v| v.as_i64()) {
+                        ev.start_at_ms = s;
+                    }
+                    if let Some(e) = patch.get("end_at_ms").and_then(|v| v.as_i64()) {
+                        ev.end_at_ms = e;
+                    }
+                }
+                ev.status = match action.as_str() {
+                    "confirm" => "confirmed".to_string(),
+                    "dismiss" => "dismissed".to_string(),
+                    "cancel" => "cancelled".to_string(),
+                    _ => ev.status.clone(),
+                };
+                ev.version += 1;
+                st.calendar_revisions
+                    .lock()
+                    .unwrap()
+                    .insert((id.clone(), ev.version), before);
+                Json(json!({ "event": ev.clone() })).into_response()
             }),
         )
         .route("/fixture/v1/models", get(|| async { Json(json!({"models":[]})) }))
@@ -657,6 +768,14 @@ async fn start_regression_server(state: RegressionMockState) -> Result<String> {
             }),
         )
         .route(
+            "/bottest_token/sendChatAction",
+            post(|| async { Json(json!({"ok":true,"result":true})) }),
+        )
+        .route(
+            "/bottest_token/setMyCommands",
+            post(|| async { Json(json!({"ok":true,"result":true})) }),
+        )
+        .route(
             "/bottest_token/sendMessage",
             post(|State(st): State<RegressionMockState>, Json(body): Json<Value>| async move {
                 let text = body["text"].as_str().unwrap_or_default();
@@ -666,9 +785,17 @@ async fn start_regression_server(state: RegressionMockState) -> Result<String> {
                 if text == "尾" && st.main_faults.fail_tail.swap(false, Ordering::SeqCst) {
                     return StatusCode::TOO_MANY_REQUESTS.into_response();
                 }
-                let mut sent = st.tg_sent_messages.lock().unwrap();
-                sent.push(body);
-                Json(json!({ "ok": true, "result": { "message_id": 700 + sent.len() as i64 } })).into_response()
+                let is_card = body.get("reply_markup").is_some();
+                let message_id = {
+                    let mut sent = st.tg_sent_messages.lock().unwrap();
+                    sent.push(body);
+                    700 + sent.len() as i64
+                };
+                if is_card && st.main_faults.hold_undo_card.swap(false, Ordering::SeqCst) {
+                    st.main_faults.undo_card_entered.notify_one();
+                    st.main_faults.release_undo_card.notified().await;
+                }
+                Json(json!({ "ok": true, "result": { "message_id": message_id } })).into_response()
             }),
         )
         .route("/bottest_token/editMessageText", post(|State(st): State<RegressionMockState>, Json(body): Json<Value>| async move {
@@ -713,6 +840,10 @@ fn make_cfg(tmp: &TempDir, base_url: &str) -> Result<AgentConfig> {
     };
     cfg.hub.uds_path = Some(tmp.path().join("no_hub.sock"));
     cfg.hub.http_base_url = base_url.to_string();
+    cfg.cal.uds_path = Some(tmp.path().join("no_cal.sock"));
+    cfg.cal.http_base_url = base_url.to_string();
+    cfg.hooks.state_dir = tmp.path().join("hooks");
+    cfg.hooks.enabled = false;
     cfg.memory.repo_path = tmp.path().join("memory-repo");
     cfg.models.main.provider = "gemini".to_string();
     cfg.models.main.api_key = Some("reg-gemini-key".to_string());
@@ -733,6 +864,8 @@ fn make_inbox_event(id: i64, body: &str) -> InboxEvent {
         source: "dingtalk".to_string(),
         external_id: Some(format!("ext:{id}")),
         conversation_id: Some("cid_1".to_string()),
+        conversation_alias: None,
+        display_title: None,
         chat_type: "group".to_string(),
         conversation_title: Some("测试群".to_string()),
         sender_id: None,
@@ -763,17 +896,19 @@ async fn p1_3_and_other_1_2_telegram_dedup_recovery_without_restart_and_disabled
     };
 
     let store = Store::open(&cfg.db_path)?;
-    let hub = HubClient::new(&cfg.hub);
+    let inbox = InboxClient::new(&cfg.hub);
+    let cal = CalClient::new(&cfg.cal)?;
     let models = ModelRegistry::new(cfg.clone());
     let (mailbox_tx, mailbox_rx) = MainMailbox::channel(64);
     let subagents = SubagentRuntime::new(
         cfg.clone(),
         store.clone(),
-        hub.clone(),
+        inbox.clone(),
+        cal.clone(),
         models.clone(),
         mailbox_tx.clone(),
     );
-    let cards = Arc::new(CardRouter::new(store.clone(), hub.clone(), &cfg.timezone));
+    let cards = Arc::new(CardRouter::new(store.clone(), cal.clone(), &cfg.timezone));
 
     // ---- Other #1: `enabled = false` with valid token MUST NOT send or mark outbox `sent`! ----
     let now_init = now_ms();
@@ -792,7 +927,8 @@ async fn p1_3_and_other_1_2_telegram_dedup_recovery_without_restart_and_disabled
     let disabled_main = Arc::new(MainAgent::new(
         cfg.clone(),
         store.clone(),
-        hub.clone(),
+        inbox.clone(),
+        cal.clone(),
         models.clone(),
         subagents.clone(),
         disabled_tg.clone(),
@@ -848,7 +984,8 @@ async fn p1_3_and_other_1_2_telegram_dedup_recovery_without_restart_and_disabled
     let main = Arc::new(MainAgent::new(
         cfg.clone(),
         store.clone(),
-        hub.clone(),
+        inbox,
+        cal,
         models,
         subagents,
         tg.clone(),
@@ -876,7 +1013,8 @@ async fn p1_3_and_other_1_2_telegram_dedup_recovery_without_restart_and_disabled
         }
         Ok::<_, anyhow::Error>(())
     })
-    .await??;
+    .await
+    .context("waiting for the recovered calendar write and model retry")??;
     // Wait briefly to confirm the re-delivered `update_id = 42` does NOT create a 2nd event!
     tokio::time::sleep(Duration::from_millis(250)).await;
     assert_eq!(
@@ -958,7 +1096,8 @@ async fn p1_3_and_other_1_2_telegram_dedup_recovery_without_restart_and_disabled
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })
-    .await??;
+    .await
+    .context("waiting for both Telegram replies after the transient model error")??;
 
     shutdown.cancel();
     let _ = tg_loop.await;
@@ -974,22 +1113,25 @@ async fn p1_4_5_and_other_3_5_patrol_partial_proposals_empty_json_ack_503_and_co
     let tmp = TempDir::new()?;
     let cfg = make_cfg(&tmp, &base_url)?;
     let store = Store::open(&cfg.db_path)?;
-    let hub = HubClient::new(&cfg.hub);
+    let inbox = InboxClient::new(&cfg.hub);
+    let cal = CalClient::new(&cfg.cal)?;
     let models = ModelRegistry::new(cfg.clone());
     let (mailbox_tx, mut mailbox_rx) = MainMailbox::channel(64);
     let subagents = SubagentRuntime::new(
         cfg.clone(),
         store.clone(),
-        hub.clone(),
+        inbox.clone(),
+        cal.clone(),
         models.clone(),
         mailbox_tx.clone(),
     );
-    let cards = Arc::new(CardRouter::new(store.clone(), hub.clone(), &cfg.timezone));
+    let cards = Arc::new(CardRouter::new(store.clone(), cal.clone(), &cfg.timezone));
     let channel = Arc::new(RecordingChannel::default());
     let main = MainAgent::new(
         cfg.clone(),
         store.clone(),
-        hub.clone(),
+        inbox.clone(),
+        cal.clone(),
         models.clone(),
         subagents,
         channel.clone(),
@@ -998,7 +1140,8 @@ async fn p1_4_5_and_other_3_5_patrol_partial_proposals_empty_json_ack_503_and_co
     let patrol = PatrolEngine::new(
         cfg.clone(),
         store.clone(),
-        hub.clone(),
+        inbox.clone(),
+        cal.clone(),
         models,
         mailbox_tx.clone(),
     );
@@ -1016,7 +1159,7 @@ async fn p1_4_5_and_other_3_5_patrol_partial_proposals_empty_json_ack_503_and_co
         .push(make_inbox_event(2, "周五下午三点组会 B"));
     *state.codex_mode.lock().unwrap() = "empty_braces".to_string();
     assert!(patrol.run_incremental_patrol("heartbeat").await.is_err());
-    assert_eq!(hub.get_cursor(&cfg.hub.consumer_id).await?.last_event_id, 0);
+    assert_eq!(inbox.get_cursor(&cfg.hub.consumer_id).await?.last_event_id, 0);
     assert!(store.list_patrol_runs(10)?.is_empty());
 
     // ---- P1 #4: Proposal A succeeds, Proposal B fails on first write -> retry recovers BOTH cards! ----
@@ -1031,7 +1174,7 @@ async fn p1_4_5_and_other_3_5_patrol_partial_proposals_empty_json_ack_503_and_co
         1,
         "Proposal A already persisted in Hub before Proposal B failed"
     );
-    assert_eq!(hub.get_cursor(&cfg.hub.consumer_id).await?.last_event_id, 0);
+    assert_eq!(inbox.get_cursor(&cfg.hub.consumer_id).await?.last_event_id, 0);
 
     // Retry: resumes persisted batch WITHOUT re-calling LLM, materializes B, delivers BOTH A & B cards!
     let recovered = patrol
@@ -1064,7 +1207,7 @@ async fn p1_4_5_and_other_3_5_patrol_partial_proposals_empty_json_ack_503_and_co
     *state.codex_mode.lock().unwrap() = "single_alert".to_string();
     state.fail_ack_once.store(true, Ordering::SeqCst);
     assert!(patrol.run_incremental_patrol("break_glass").await.is_err());
-    assert_eq!(hub.get_cursor(&cfg.hub.consumer_id).await?.last_event_id, 2);
+    assert_eq!(inbox.get_cursor(&cfg.hub.consumer_id).await?.last_event_id, 2);
 
     // Simulate outbox recovery delivering the pending notification before ACK retry completes:
     assert_eq!(main.recover_pending_outbox(&mailbox_tx).await?, 1);
@@ -1078,7 +1221,7 @@ async fn p1_4_5_and_other_3_5_patrol_partial_proposals_empty_json_ack_503_and_co
     while let Ok(extra_ev) = mailbox_rx.try_recv() {
         main.handle_event(extra_ev).await?;
     }
-    assert_eq!(hub.get_cursor(&cfg.hub.consumer_id).await?.last_event_id, 5);
+    assert_eq!(inbox.get_cursor(&cfg.hub.consumer_id).await?.last_event_id, 5);
     assert_eq!(
         channel.sent_texts.lock().unwrap().len(),
         texts_before_ack_test + 1,
@@ -1107,6 +1250,7 @@ async fn p1_4_5_and_other_3_5_patrol_partial_proposals_empty_json_ack_503_and_co
         priority: 2,
         confidence: None,
         source_inbox_id: None,
+        source_ref: None,
         reminders_minutes: vec![15],
         created_by: "me".to_string(),
         version: 1,
@@ -1148,7 +1292,7 @@ async fn p1_4_5_and_other_3_5_patrol_partial_proposals_empty_json_ack_503_and_co
         .handle_callback(channel.as_ref(), "777", &ok_cb, &mailbox_tx)
         .await?;
     assert_eq!(
-        hub.get_calendar_event("defense-os")
+        cal.get_event("defense-os")
             .await?
             .location
             .as_deref(),
@@ -1161,7 +1305,7 @@ async fn p1_4_5_and_other_3_5_patrol_partial_proposals_empty_json_ack_503_and_co
     cards
         .handle_callback(channel.as_ref(), "777", &undo_cb, &mailbox_tx)
         .await?;
-    let restored = hub.get_calendar_event("defense-os").await?;
+    let restored = cal.get_event("defense-os").await?;
     assert_eq!(restored.location.as_deref(), Some("301"));
     assert_eq!(restored.status, "confirmed");
 
@@ -1175,28 +1319,31 @@ async fn other_4_and_p1_6_reminder_congestion_dedup_and_e2e_archivist_entity_mer
     let tmp = TempDir::new()?;
     let cfg = make_cfg(&tmp, &base_url)?;
     let store = Store::open(&cfg.db_path)?;
-    let hub = HubClient::new(&cfg.hub);
+    let inbox = InboxClient::new(&cfg.hub);
+    let cal = CalClient::new(&cfg.cal)?;
     let models = ModelRegistry::new(cfg.clone());
     let (mailbox_tx, mut mailbox_rx) = MainMailbox::channel(64);
     let subagents = SubagentRuntime::new(
         cfg.clone(),
         store.clone(),
-        hub.clone(),
+        inbox.clone(),
+        cal.clone(),
         models.clone(),
         mailbox_tx.clone(),
     );
-    let cards = Arc::new(CardRouter::new(store.clone(), hub.clone(), &cfg.timezone));
+    let cards = Arc::new(CardRouter::new(store.clone(), cal.clone(), &cfg.timezone));
     let channel = Arc::new(RecordingChannel::default());
     let main = MainAgent::new(
         cfg.clone(),
         store.clone(),
-        hub.clone(),
+        inbox,
+        cal.clone(),
         models.clone(),
         subagents.clone(),
         channel.clone(),
         cards,
     );
-    let scheduler = Scheduler::new(cfg.clone(), store.clone(), hub, models.clone(), mailbox_tx);
+    let scheduler = Scheduler::new(cfg.clone(), store.clone(), cal, models.clone(), mailbox_tx);
 
     // ---- Other #4: Mailbox backed up 60s (> 45s stale threshold) claims reminder twice, sends ONCE! ----
     let base_now = now_ms();
@@ -1221,6 +1368,7 @@ async fn other_4_and_p1_6_reminder_congestion_dedup_and_e2e_archivist_entity_mer
         priority: 2,
         confidence: None,
         source_inbox_id: None,
+        source_ref: None,
         reminders_minutes: vec![15],
         created_by: "me".to_string(),
         version: 1,
@@ -1444,6 +1592,7 @@ stream_max_retries = 0
         if cat "$f" >/dev/null 2>&1 || (exec 3>>"$f") 2>/dev/null; then echo "$f allowed"; else echo "$f denied"; fi
     done > sandbox-report.txt"#.into();
     state.cli_responses.lock().unwrap().clear();
+    cfg.models.acp_coder.sandbox_mode = "workspace-write".into();
     cfg.models.acp_coder.use_worktree = false;
     let runner = AcpCoderRunner::with_protected_paths(
         cfg.models.acp_coder,
@@ -1474,17 +1623,19 @@ fn build_main(
     channel: Arc<dyn Channel>,
     tx: &MailboxSender,
 ) -> MainAgent {
-    let hub = HubClient::new(&cfg.hub);
+    let inbox = InboxClient::new(&cfg.hub);
+    let cal = CalClient::new(&cfg.cal).unwrap();
     let models = ModelRegistry::new(cfg.clone());
-    let router = Arc::new(CardRouter::new(store.clone(), hub.clone(), &cfg.timezone));
+    let router = Arc::new(CardRouter::new(store.clone(), cal.clone(), &cfg.timezone));
     let workers = SubagentRuntime::new(
         cfg.clone(),
         store.clone(),
-        hub.clone(),
+        inbox.clone(),
+        cal.clone(),
         models.clone(),
         tx.clone(),
     );
-    MainAgent::new(cfg.clone(), store, hub, models, workers, channel, router)
+    MainAgent::new(cfg.clone(), store, inbox, cal, models, workers, channel, router)
 }
 
 fn inbound(id: i64, kind: &str, payload: &str) -> InboundUpdateRecord {
@@ -1517,8 +1668,8 @@ async fn conflict_confirmation_and_undo_match_the_versioned_preview() -> Result<
     let tmp = TempDir::new()?;
     let state = RegressionMockState::default();
     let cfg = make_cfg(&tmp, &start_regression_server(state.clone()).await?)?;
-    let hub = HubClient::new(&cfg.hub);
-    let router = CardRouter::new(Store::open(&cfg.db_path)?, hub.clone(), &cfg.timezone);
+    let cal = CalClient::new(&cfg.cal)?;
+    let router = CardRouter::new(Store::open(&cfg.db_path)?, cal.clone(), &cfg.timezone);
     let channel = RecordingChannel::default();
     let (tx, _rx) = MainMailbox::channel(16);
     let id = "meeting";
@@ -1547,7 +1698,7 @@ async fn conflict_confirmation_and_undo_match_the_versioned_preview() -> Result<
     router
         .handle_callback(&channel, "777", &cb(&card, "ok"), &tx)
         .await?;
-    assert_eq!(hub.get_calendar_event(id).await?.version, 1);
+    assert_eq!(cal.get_event(id).await?.version, 1);
     let time = change(json!({"new_start_at_rfc3339":"2026-12-11 15:30"}));
     let card = router
         .send_conflict_update_card(&channel, "10001", "time", &time)
@@ -1565,7 +1716,7 @@ async fn conflict_confirmation_and_undo_match_the_versioned_preview() -> Result<
     router
         .handle_callback(&channel, "777", &cb(&card, "ok"), &tx)
         .await?;
-    let ev = hub.get_calendar_event(id).await?;
+    let ev = cal.get_event(id).await?;
     assert_eq!(ev.location.as_deref(), Some("301"));
     assert_eq!(ev.end_at_ms - ev.start_at_ms, 15 * 60_000);
     let room = change(json!({"new_location":"506"}));
@@ -1580,10 +1731,7 @@ async fn conflict_confirmation_and_undo_match_the_versioned_preview() -> Result<
     router
         .handle_callback(&channel, "777", &cb(&card, "ok"), &tx)
         .await?;
-    assert_eq!(
-        hub.get_calendar_event(id).await?.location.as_deref(),
-        Some("708")
-    );
+    assert_eq!(cal.get_event(id).await?.location.as_deref(), Some("708"));
     state.calendar.lock().unwrap()[0].location = None;
     let card = router
         .send_conflict_update_card(&channel, "10001", "room2", &room)
@@ -1594,11 +1742,11 @@ async fn conflict_confirmation_and_undo_match_the_versioned_preview() -> Result<
     router
         .handle_callback(&channel, "777", &cb(&card, "un"), &tx)
         .await?;
-    assert!(hub.get_calendar_event(id).await?.location.is_none());
+    assert!(cal.get_event(id).await?.location.is_none());
     {
-        let bodies = state.patch_bodies.lock().unwrap();
-        let last = bodies.last().unwrap();
-        assert_eq!(last, &json!({"location":null,"version":4}));
+        let restores = state.restore_bodies.lock().unwrap();
+        let last = restores.last().unwrap();
+        assert_eq!(last, &(id.to_string(), json!({"version": 4})));
     }
     let card = router
         .send_conflict_update_card(&channel, "10001", "room3", &room)
@@ -1616,7 +1764,7 @@ async fn conflict_confirmation_and_undo_match_the_versioned_preview() -> Result<
     router
         .handle_callback(&channel, "777", &cb(&card, "un"), &tx)
         .await?;
-    let ev = hub.get_calendar_event(id).await?;
+    let ev = cal.get_event(id).await?;
     assert_eq!(
         (
             ev.title.as_str(),
@@ -1639,8 +1787,8 @@ async fn telegram_binds_reschedule_in_dispatch_order_and_checks_revocation_on_re
     cfg.channels.telegram.bot_token = Some("test_token".into());
     cfg.channels.telegram.allowed_user_ids = vec![777];
     let store = Store::open(&cfg.db_path)?;
-    let hub = HubClient::new(&cfg.hub);
-    let router = CardRouter::new(store.clone(), hub.clone(), &cfg.timezone);
+    let cal = CalClient::new(&cfg.cal)?;
+    let router = CardRouter::new(store.clone(), cal.clone(), &cfg.timezone);
     let tg = TelegramChannel::new(cfg.channels.telegram.clone(), store.clone());
     let channel = Arc::new(RecordingChannel::default());
     let (tx, mut rx) = MainMailbox::channel(16);
@@ -1667,10 +1815,10 @@ async fn telegram_binds_reschedule_in_dispatch_order_and_checks_revocation_on_re
     while let Ok(ev) = rx.try_recv() {
         main.handle_event(ev).await?;
     }
-    let event = hub.get_calendar_event("card-A").await?;
+    let event = cal.get_event("card-A").await?;
     assert_eq!(event.version, 2);
     assert_eq!(event.end_at_ms - event.start_at_ms, 15 * 60_000);
-    assert_eq!(hub.get_calendar_event("card-B").await?.version, 1);
+    assert_eq!(cal.get_event("card-B").await?.version, 1);
     let calls = state.gemini_requests.lock().unwrap().len();
     store.enqueue_inbound_update(&inbound(4, "message", "加场会议"))?;
     store.enqueue_inbound_update(&inbound(5, "callback", &buttons[0]))?;
@@ -1721,7 +1869,7 @@ async fn two_outbox_consumers_claim_once_and_due_reminders_recheck_the_hub() -> 
     let scheduler = Scheduler::new(
         cfg.clone(),
         store,
-        HubClient::new(&cfg.hub),
+        CalClient::new(&cfg.cal)?,
         ModelRegistry::new(cfg),
         tx,
     );
@@ -1746,13 +1894,15 @@ async fn patrol_validates_the_whole_verdict_and_repairs_partial_legacy_journals(
     let mut cfg = make_cfg(&tmp, &start_regression_server(state.clone()).await?)?;
     cfg.patrol.max_batch_events = 2;
     let store = Store::open(&cfg.db_path)?;
-    let hub = HubClient::new(&cfg.hub);
+    let inbox = InboxClient::new(&cfg.hub);
+    let cal = CalClient::new(&cfg.cal)?;
     let (tx, _rx) = MainMailbox::channel(16);
     let engine = || {
         PatrolEngine::new(
             cfg.clone(),
             store.clone(),
-            hub.clone(),
+            inbox.clone(),
+            cal.clone(),
             ModelRegistry::new(cfg.clone()),
             tx.clone(),
         )
@@ -1766,7 +1916,7 @@ async fn patrol_validates_the_whole_verdict_and_repairs_partial_legacy_journals(
     state.fail_calendar_read.store(true, Ordering::SeqCst);
     assert!(patrol.run_incremental_patrol("heartbeat").await.is_err());
     assert_eq!(state.codex_calls.load(Ordering::SeqCst), 0);
-    assert_eq!(hub.get_cursor(&cfg.hub.consumer_id).await?.last_event_id, 0);
+    assert_eq!(inbox.get_cursor(&cfg.hub.consumer_id).await?.last_event_id, 0);
 
     state.fail_calendar_read.store(false, Ordering::SeqCst);
     *state.codex_mode.lock().unwrap() = "invalid_second_time".into();
@@ -1796,7 +1946,7 @@ async fn patrol_validates_the_whole_verdict_and_repairs_partial_legacy_journals(
         .push(make_inbox_event(3, "一条新消息"));
     let patrol = engine();
     patrol.run_incremental_patrol("heartbeat").await?;
-    assert_eq!(hub.get_cursor(&cfg.hub.consumer_id).await?.last_event_id, 3);
+    assert_eq!(inbox.get_cursor(&cfg.hub.consumer_id).await?.last_event_id, 3);
     assert_eq!(journal_count()?, 0);
     let cal = state.calendar.lock().unwrap();
     assert_eq!(cal.iter().filter(|ev| ev.title == "组会 A").count(), 1);
@@ -1823,13 +1973,15 @@ async fn fast_tracked_event_survives_failed_final_ack_and_engine_restart() -> Re
     let mut cfg = make_cfg(&tmp, &start_regression_server(state.clone()).await?)?;
     cfg.patrol.max_batch_events = 2;
     let store = Store::open(&cfg.db_path)?;
-    let hub = HubClient::new(&cfg.hub);
+    let inbox = InboxClient::new(&cfg.hub);
+    let cal = CalClient::new(&cfg.cal)?;
     let (tx, _rx) = MainMailbox::channel(16);
     let engine = || {
         PatrolEngine::new(
             cfg.clone(),
             store.clone(),
-            hub.clone(),
+            inbox.clone(),
+            cal.clone(),
             ModelRegistry::new(cfg.clone()),
             tx.clone(),
         )
@@ -1845,14 +1997,14 @@ async fn fast_tracked_event_survives_failed_final_ack_and_engine_restart() -> Re
     let patrol = engine();
     patrol.notify_external_event_for_test(urgent);
     assert!(patrol.run_incremental_patrol("break_glass").await.is_err());
-    assert_eq!(hub.get_cursor(&cfg.hub.consumer_id).await?.last_event_id, 4);
+    assert_eq!(inbox.get_cursor(&cfg.hub.consumer_id).await?.last_event_id, 4);
     assert_eq!(store.list_pending_outbound_deliveries()?.len(), 1);
     let calls = state.codex_calls.load(Ordering::SeqCst);
     drop(patrol);
     engine().run_incremental_patrol("heartbeat").await?;
     assert_eq!(state.codex_calls.load(Ordering::SeqCst), calls);
     assert_eq!(store.list_pending_outbound_deliveries()?.len(), 1);
-    assert_eq!(hub.get_cursor(&cfg.hub.consumer_id).await?.last_event_id, 5);
+    assert_eq!(inbox.get_cursor(&cfg.hub.consumer_id).await?.last_event_id, 5);
     Ok(())
 }
 
@@ -1879,7 +2031,7 @@ async fn telegram_repolls_after_non_json_chinese_502_and_retires_a_permanent_mod
     ));
     let router = Arc::new(CardRouter::new(
         store.clone(),
-        HubClient::new(&cfg.hub),
+        CalClient::new(&cfg.cal)?,
         &cfg.timezone,
     ));
     let main = build_main(&cfg, store.clone(), channel.clone(), &tx);
@@ -2033,13 +2185,15 @@ async fn repeated_unparseable_time_becomes_a_review_notice_and_releases_the_curs
     let state = RegressionMockState::default();
     let cfg = make_cfg(&tmp, &start_regression_server(state.clone()).await?)?;
     let store = Store::open(&cfg.db_path)?;
-    let hub = HubClient::new(&cfg.hub);
+    let inbox = InboxClient::new(&cfg.hub);
+    let cal = CalClient::new(&cfg.cal)?;
     let (tx, _rx) = MainMailbox::channel(16);
     let engine = || {
         PatrolEngine::new(
             cfg.clone(),
             store.clone(),
-            hub.clone(),
+            inbox.clone(),
+            cal.clone(),
             ModelRegistry::new(cfg.clone()),
             tx.clone(),
         )
@@ -2051,7 +2205,7 @@ async fn repeated_unparseable_time_becomes_a_review_notice_and_releases_the_curs
         .push(make_inbox_event(1, "组会通知"));
     *state.codex_mode.lock().unwrap() = "invalid_second_time".into();
     assert!(engine().run_incremental_patrol("heartbeat").await.is_err());
-    assert_eq!(hub.get_cursor(&cfg.hub.consumer_id).await?.last_event_id, 0);
+    assert_eq!(inbox.get_cursor(&cfg.hub.consumer_id).await?.last_event_id, 0);
     let report = engine()
         .run_incremental_patrol("heartbeat")
         .await?
@@ -2061,7 +2215,7 @@ async fn repeated_unparseable_time_becomes_a_review_notice_and_releases_the_curs
     assert!(report.urgent_alerts[0].reason.contains("周五下午三点"));
     assert_eq!(report.proposals.len(), 1);
     assert_eq!(state.calendar.lock().unwrap().len(), 1);
-    assert_eq!(hub.get_cursor(&cfg.hub.consumer_id).await?.last_event_id, 1);
+    assert_eq!(inbox.get_cursor(&cfg.hub.consumer_id).await?.last_event_id, 1);
     assert_eq!(store.list_pending_outbound_deliveries()?.len(), 1);
     Ok(())
 }

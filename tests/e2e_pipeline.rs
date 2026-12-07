@@ -18,18 +18,18 @@ use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
+use aumn_agent::cal_client::{CalClient, CalendarEvent};
 use aumn_agent::channels::telegram::TelegramChannel;
 use aumn_agent::channels::{CardRouter, Channel, OutboundCard};
 use aumn_agent::config::{AcpCoderConfig, AgentConfig, TelegramConfig, expand_tilde};
 use aumn_agent::gate::{GateDecision, UrgencyGate};
-use aumn_agent::hub_client::{
-    CalendarEvent, HubClient, HubStreamFrame, InboxEvent, SseFrameParser,
-};
+use aumn_agent::hooks::{HookProbeOutcome, HookRunner};
+use aumn_agent::inbox_client::{InboxClient, InboxEvent};
 use aumn_agent::mailbox::{BriefingKind, MailboxSender, MainEvent, MainMailbox, SubagentOutcome};
 use aumn_agent::main_agent::MainAgent;
 use aumn_agent::patrol::PatrolEngine;
 use aumn_agent::scheduler::Scheduler;
-use aumn_agent::store::{InboundUpdateRecord, OutboundDeliveryRecord, Store, now_ms};
+use aumn_agent::store::{HookUpsert, InboundUpdateRecord, OutboundDeliveryRecord, Store, now_ms};
 use aumn_agent::subagents::acp_coder::AcpCoderRunner;
 use aumn_agent::subagents::providers::{ModelRegistry, execute_single_probe};
 use aumn_agent::subagents::spec::SpecEnricher;
@@ -253,6 +253,23 @@ fn build_mock_router(state: MockWorldState) -> Router {
                         }));
                     }
 
+                    if let Some(op) = mode.strip_prefix("cal_") {
+                        let args = match op {
+                            "agenda" => json!({"op":"agenda"}),
+                            "create_confirmed" => json!({"op":"create_confirmed","title":"快速记录",
+                                "start_at":"2027-08-12T18:00:00+08:00","end_at":"2027-08-12T19:00:00+08:00"}),
+                            "propose_todo" => json!({"op":"propose_todo","title":"核对实验","due":"2027-08-15"}),
+                            _ => panic!("unknown fixture cal tool call"),
+                        };
+                        let part = if has_fn_resp {
+                            assert!(contents_str.contains(if op == "agenda" { "todos" } else { args["title"].as_str().unwrap() }));
+                            json!({"text":"日历工具执行成功"})
+                        } else {
+                            json!({"functionCall":{"name":"cal","args":args}})
+                        };
+                        return Json(json!({"candidates":[{"content":{"role":"model","parts":[part]},"finishReason":"STOP"}]}));
+                    }
+
                     if mode == "probe" && !has_fn_resp {
                         return Json(json!({
                             "candidates": [{
@@ -310,7 +327,7 @@ fn build_mock_router(state: MockWorldState) -> Router {
                                     "role": "model",
                                     "parts": [{
                                         "functionCall": {
-                                            "name": "calendar_quick_act",
+                                            "name": "cal",
                                             "args": {
                                                 "op": "create_confirmed",
                                                 "title": "明晚操场夜跑",
@@ -336,7 +353,7 @@ fn build_mock_router(state: MockWorldState) -> Router {
                                     "role": "model",
                                     "parts": [{
                                         "functionCall": {
-                                            "name": "calendar_quick_act",
+                                            "name": "cal",
                                             "args": {
                                                 "op": "reschedule",
                                                 "event_id": "cal_1",
@@ -397,7 +414,33 @@ fn build_mock_router(state: MockWorldState) -> Router {
             ),
         )
         .route(
-            "/v1/internal/consumers/{id}",
+            "/v1/inbox/context",
+            get(
+                |State(st): State<MockWorldState>, Query(q): Query<HashMap<String, String>>| async move {
+                    let source = q.get("source").map(String::as_str).unwrap_or("");
+                    let cid = q.get("conversation_id").map(String::as_str).unwrap_or("");
+                    let limit = q
+                        .get("limit")
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .unwrap_or(25);
+                    let mut items: Vec<InboxEvent> = st
+                        .inbox
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|e| {
+                            e.source == source && e.conversation_id.as_deref() == Some(cid)
+                        })
+                        .cloned()
+                        .collect();
+                    items.sort_by_key(|e| e.id);
+                    items.truncate(limit);
+                    Json(json!({ "events": items }))
+                },
+            ),
+        )
+        .route(
+            "/v1/consumers/{id}",
             get(|State(st): State<MockWorldState>, AxumPath(id): AxumPath<String>| async move {
                 let cur = *st.cursors.lock().unwrap().get(&id).unwrap_or(&0);
                 Json(json!({
@@ -408,12 +451,16 @@ fn build_mock_router(state: MockWorldState) -> Router {
             }),
         )
         .route(
-            "/v1/internal/consumers/{id}/ack",
+            "/v1/consumers/{id}/ack",
             post(
                 |State(st): State<MockWorldState>,
                  AxumPath(id): AxumPath<String>,
                  Json(body): Json<Value>| async move {
-                    if let Some(lid) = body.get("last_event_id").and_then(|v| v.as_i64()) {
+                    if let Some(lid) = body
+                        .get("id")
+                        .or_else(|| body.get("last_event_id"))
+                        .and_then(|v| v.as_i64())
+                    {
                         let mut map = st.cursors.lock().unwrap();
                         let entry = map.entry(id).or_insert(0);
                         *entry = (*entry).max(lid);
@@ -423,12 +470,16 @@ fn build_mock_router(state: MockWorldState) -> Router {
             ),
         )
         .route(
-            "/v1/internal/consumers/{id}/cursor",
+            "/v1/consumers/{id}/cursor",
             put(
                 |State(st): State<MockWorldState>,
                  AxumPath(id): AxumPath<String>,
                  Json(body): Json<Value>| async move {
-                    if let Some(lid) = body.get("last_event_id").and_then(|v| v.as_i64()) {
+                    if let Some(lid) = body
+                        .get("id")
+                        .or_else(|| body.get("last_event_id"))
+                        .and_then(|v| v.as_i64())
+                    {
                         st.cursors.lock().unwrap().insert(id, lid);
                     }
                     Json(json!({"ok": true}))
@@ -436,14 +487,63 @@ fn build_mock_router(state: MockWorldState) -> Router {
             ),
         )
         .route(
-            "/v1/calendar/events",
+            "/v1/events",
             get(|State(st): State<MockWorldState>| async move {
                 let list = st.calendar.lock().unwrap().clone();
                 Json(json!({ "events": list }))
+            })
+            .post(|State(st): State<MockWorldState>, Json(body): Json<Value>| async move {
+                let mut cal = st.calendar.lock().unwrap();
+                let ext_id = body
+                    .get("external_id")
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string);
+                if let Some(ext) = &ext_id
+                    && let Some(existing) = cal.iter().find(|e| e.external_id.as_ref() == Some(ext))
+                {
+                    return Json(json!({ "event": existing }));
+                }
+                let ev = CalendarEvent {
+                    id: format!("cal_{}", cal.len() + 1),
+                    ics_uid: format!("uid_direct_{}@aumn", cal.len() + 1),
+                    source: "manual".to_string(),
+                    external_id: ext_id,
+                    title: body["title"].as_str().unwrap_or("直接日程").to_string(),
+                    description: String::new(),
+                    location: body
+                        .get("location")
+                        .and_then(|v| v.as_str())
+                        .map(ToString::to_string),
+                    category: body
+                        .get("category")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("personal")
+                        .to_string(),
+                    event_kind: "span".to_string(),
+                    all_day: false,
+                    start_at_ms: body["start_at_ms"].as_i64().unwrap_or(0),
+                    end_at_ms: body["end_at_ms"].as_i64().unwrap_or(0),
+                    start_date: None,
+                    end_date: None,
+                    timezone: "Asia/Shanghai".to_string(),
+                    rrule: None,
+                    status: "confirmed".to_string(),
+                    priority: 2,
+                    confidence: None,
+                    source_inbox_id: None,
+                    source_ref: None,
+                    reminders_minutes: vec![15],
+                    created_by: "me".to_string(),
+                    version: 1,
+                    created_at_ms: now_ms(),
+                    updated_at_ms: now_ms(),
+                };
+                cal.push(ev.clone());
+                Json(json!({ "event": ev }))
             }),
         )
         .route(
-            "/v1/calendar/events/{id}",
+            "/v1/events/{id}",
             get(
                 |State(st): State<MockWorldState>, AxumPath(id): AxumPath<String>| async move {
                     let cal = st.calendar.lock().unwrap();
@@ -484,7 +584,7 @@ fn build_mock_router(state: MockWorldState) -> Router {
             ),
         )
         .route(
-            "/v1/internal/calendar/proposals",
+            "/v1/events/proposals",
             post(|State(st): State<MockWorldState>, Json(body): Json<Value>| async move {
                 if st.fail_proposals.load(Ordering::SeqCst) {
                     return (
@@ -503,6 +603,15 @@ fn build_mock_router(state: MockWorldState) -> Router {
                 {
                     return (StatusCode::OK, Json(json!({ "event": existing }))).into_response();
                 }
+                let source_inbox_id = body
+                    .get("source_inbox_id")
+                    .and_then(|v| v.as_i64())
+                    .or_else(|| {
+                        body.get("source_ref")
+                            .and_then(|v| v.as_str())
+                            .and_then(|s| s.strip_prefix("aumn-hub:"))
+                            .and_then(|s| s.parse::<i64>().ok())
+                    });
                 let ev = CalendarEvent {
                     id: format!("cal_{}", cal.len() + 1),
                     ics_uid: format!("uid_{}@aumn", cal.len() + 1),
@@ -534,7 +643,8 @@ fn build_mock_router(state: MockWorldState) -> Router {
                     status: "tentative".to_string(),
                     priority: 2,
                     confidence: body.get("confidence").and_then(|v| v.as_f64()),
-                    source_inbox_id: body.get("source_inbox_id").and_then(|v| v.as_i64()),
+                    source_inbox_id,
+                    source_ref: None,
                     reminders_minutes: vec![15],
                     created_by: "agent".to_string(),
                     version: 1,
@@ -546,52 +656,11 @@ fn build_mock_router(state: MockWorldState) -> Router {
             }),
         )
         .route(
-            "/v1/internal/calendar/direct",
-            post(|State(st): State<MockWorldState>, Json(body): Json<Value>| async move {
-                let mut cal = st.calendar.lock().unwrap();
-                let ev = CalendarEvent {
-                    id: format!("cal_{}", cal.len() + 1),
-                    ics_uid: format!("uid_direct_{}@aumn", cal.len() + 1),
-                    source: "manual".to_string(),
-                    external_id: None,
-                    title: body["title"].as_str().unwrap_or("直接日程").to_string(),
-                    description: String::new(),
-                    location: body
-                        .get("location")
-                        .and_then(|v| v.as_str())
-                        .map(ToString::to_string),
-                    category: body
-                        .get("category")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("personal")
-                        .to_string(),
-                    event_kind: "span".to_string(),
-                    all_day: false,
-                    start_at_ms: body["start_at_ms"].as_i64().unwrap_or(0),
-                    end_at_ms: body["end_at_ms"].as_i64().unwrap_or(0),
-                    start_date: None,
-                    end_date: None,
-                    timezone: "Asia/Shanghai".to_string(),
-                    rrule: None,
-                    status: "confirmed".to_string(),
-                    priority: 2,
-                    confidence: None,
-                    source_inbox_id: None,
-                    reminders_minutes: vec![15],
-                    created_by: "me".to_string(),
-                    version: 1,
-                    created_at_ms: now_ms(),
-                    updated_at_ms: now_ms(),
-                };
-                cal.push(ev.clone());
-                Json(json!({ "event": ev }))
-            }),
-        )
-        .route(
-            "/v1/calendar/events/{id}/{action}",
+            "/v1/events/{id}/{action}",
             post(
                 |State(st): State<MockWorldState>,
-                 AxumPath((id, action)): AxumPath<(String, String)>| async move {
+                 AxumPath((id, action)): AxumPath<(String, String)>,
+                 Json(body): Json<Value>| async move {
                     if action == "dismiss" && st.fail_dismiss.load(Ordering::SeqCst) {
                         return (
                             StatusCode::BAD_GATEWAY,
@@ -601,6 +670,25 @@ fn build_mock_router(state: MockWorldState) -> Router {
                     }
                     let mut cal = st.calendar.lock().unwrap();
                     let ev = cal.iter_mut().find(|e| e.id == id).expect("event exists");
+                    if action == "confirm"
+                        && let Some(patch) = body.get("patch").and_then(|v| v.as_object())
+                    {
+                        if let Some(t) = patch.get("title").and_then(|v| v.as_str()) {
+                            ev.title = t.to_string();
+                        }
+                        if let Some(d) = patch.get("description").and_then(|v| v.as_str()) {
+                            ev.description = d.to_string();
+                        }
+                        if let Some(loc) = patch.get("location").and_then(|v| v.as_str()) {
+                            ev.location = Some(loc.to_string());
+                        }
+                        if let Some(s) = patch.get("start_at_ms").and_then(|v| v.as_i64()) {
+                            ev.start_at_ms = s;
+                        }
+                        if let Some(e) = patch.get("end_at_ms").and_then(|v| v.as_i64()) {
+                            ev.end_at_ms = e;
+                        }
+                    }
                     ev.status = match action.as_str() {
                         "confirm" => "confirmed".to_string(),
                         "dismiss" => "dismissed".to_string(),
@@ -756,6 +844,10 @@ fn make_test_config(tmp: &TempDir, base_url: &str) -> AgentConfig {
     cfg.hub.uds_path = Some(tmp.path().join("nonexistent_hubd.sock"));
     cfg.memory.repo_path = tmp.path().join("memory-repo");
     cfg.hub.http_base_url = base_url.to_string();
+    cfg.cal.uds_path = Some(tmp.path().join("nonexistent_cal.sock"));
+    cfg.cal.http_base_url = base_url.to_string();
+    cfg.hooks.state_dir = tmp.path().join("hooks");
+    cfg.hooks.enabled = false;
     cfg.models.main.provider = "gemini".to_string();
     cfg.models.main.api_key = Some("test-ai-studio-gemini-key".to_string());
     cfg.models.main.api_base_url = base_url.to_string();
@@ -812,24 +904,27 @@ async fn startup_drains_more_than_a_mailbox_of_pending_reports_despite_text_fail
         })?;
     }
 
-    let hub = HubClient::new(&cfg.hub);
+    let inbox = InboxClient::new(&cfg.hub);
+    let cal = CalClient::new(&cfg.cal)?;
     let models = ModelRegistry::new(cfg.clone());
     let (tx, rx) = MainMailbox::channel(256);
     let workers = SubagentRuntime::new(
         cfg.clone(),
         store.clone(),
-        hub.clone(),
+        inbox.clone(),
+        cal.clone(),
         models.clone(),
         tx.clone(),
     );
-    let cards = Arc::new(CardRouter::new(store.clone(), hub.clone(), &cfg.timezone));
+    let cards = Arc::new(CardRouter::new(store.clone(), cal.clone(), &cfg.timezone));
     let channel = Arc::new(MockChannel::default());
     *channel.fail_text.lock().unwrap() = Some("retained fixture reply".into());
     *channel.fail_chat.lock().unwrap() = Some("20002".into());
     let main = Arc::new(MainAgent::new(
         cfg,
         store.clone(),
-        hub,
+        inbox,
+        cal,
         models,
         workers,
         channel.clone(),
@@ -986,23 +1081,26 @@ async fn test_phase1_privilege_isolation_three_card_entries_and_card_idempotency
     let cfg = make_test_config(&tmp, &base_url);
 
     let store = Store::open(&cfg.db_path)?;
-    let hub = HubClient::new(&cfg.hub);
+    let inbox = InboxClient::new(&cfg.hub);
+    let cal = CalClient::new(&cfg.cal)?;
     let models = ModelRegistry::new(cfg.clone());
     let (mailbox_tx, mut mailbox_rx) = MainMailbox::channel(64);
 
     let subagents = SubagentRuntime::new(
         cfg.clone(),
         store.clone(),
-        hub.clone(),
+        inbox.clone(),
+        cal.clone(),
         models.clone(),
         mailbox_tx.clone(),
     );
-    let card_router = Arc::new(CardRouter::new(store.clone(), hub.clone(), &cfg.timezone));
+    let card_router = Arc::new(CardRouter::new(store.clone(), cal.clone(), &cfg.timezone));
     let mock_channel = Arc::new(MockChannel::default());
     let main_agent = MainAgent::new(
         cfg.clone(),
         store.clone(),
-        hub.clone(),
+        inbox,
+        cal,
         models,
         subagents.clone(),
         mock_channel.clone(),
@@ -1227,12 +1325,14 @@ async fn test_phase1_privilege_isolation_three_card_entries_and_card_idempotency
 
 #[tokio::test]
 async fn test_phase2_utf8_sse_multipage_drain_outbox_ack_and_isolated_replay() -> Result<()> {
-    // ---- Bug-6: 1-byte chunked SSE stream splitting 3-byte Chinese UTF-8 characters ----
+    // ---- FD-3 isolation & Chinese UTF-8 framing in HookRunner + UrgencyGate ----
     let urgent_event = InboxEvent {
         id: 99,
         source: "dingtalk".to_string(),
         external_id: Some("utf8:99".to_string()),
         conversation_id: Some("cid_mcm".to_string()),
+        conversation_alias: None,
+        display_title: None,
         chat_type: "group".to_string(),
         conversation_title: Some("数模美赛群".to_string()),
         sender_id: None,
@@ -1244,26 +1344,67 @@ async fn test_phase2_utf8_sse_multipage_drain_outbox_ack_and_isolated_replay() -
         policy: Some("normal".to_string()),
         meta_json: json!({}),
     };
-    let raw_sse = format!(
-        "event: inbox\r\ndata: {}\r\n\r\n",
-        serde_json::to_string(&urgent_event)?
+    let hook_tmp = TempDir::new()?;
+    let hook_base = start_mock_server(MockWorldState::default()).await;
+    let mut hook_cfg = make_test_config(&hook_tmp, &hook_base);
+    hook_cfg.hooks.seed_builtins = false;
+    let hook_store = Store::open(&hook_cfg.db_path)?;
+    let hook_models = ModelRegistry::new(hook_cfg.clone());
+    let hook_skills = Arc::new(aumn_agent::skills::SkillRegistry::scan(&hook_cfg.skills));
+    let hook_mem = Arc::new(aumn_agent::memory::MemorySystem::new(
+        hook_cfg.memory.clone(),
+        hook_store.clone(),
+    ));
+    let hook_runner = HookRunner::new(
+        hook_cfg.clone(),
+        hook_store.clone(),
+        InboxClient::new(&hook_cfg.hub),
+        CalClient::new(&hook_cfg.cal)?,
+        hook_models,
+        hook_skills,
+        hook_mem,
+    )?;
+    let body_quoted = format!("'{}'", urgent_event.body.replace('\'', "'\"'\"'"));
+    let payload_quoted = format!(
+        "'{}'",
+        serde_json::to_string(&urgent_event)?.replace('\'', "'\"'\"'")
     );
-    let mut parser = SseFrameParser::default();
-    let mut parsed_frames = Vec::new();
-    for single_byte in raw_sse.as_bytes().chunks(1) {
-        parsed_frames.extend(parser.push_bytes(single_byte));
-    }
-    assert_eq!(parsed_frames.len(), 1);
-    let HubStreamFrame::Inbox(decoded_ev) = &parsed_frames[0] else {
-        panic!("expected Inbox frame");
+    hook_store.upsert_hook_once(
+        None,
+        &HookUpsert {
+            name: "utf8-noise-test".into(),
+            description: "UTF-8 + FD-3 test".into(),
+            script: format!(
+                "source \"$AUMN_HOOK_RUNTIME\"\necho 'noisy stdout ignored'\necho 'stderr ignored' >&2\nwake {body_quoted} {payload_quoted}"
+            ),
+            poll_interval_secs: 60,
+            wake_prompt: "verify".into(),
+            priority: "urgent".into(),
+            debounce_ms: 0,
+            worker_profile: "readonly".into(),
+            expires_at_ms: None,
+            max_consecutive_failures: 3,
+        },
+    )?;
+    let hook_res = hook_runner.run_hook_once("utf8-noise-test", false).await?;
+    let HookProbeOutcome::Wake {
+        summary,
+        payload,
+        stdout_tail,
+        ..
+    } = hook_res.outcome
+    else {
+        panic!("expected Wake outcome from FD-3 hook, got: {:?}", hook_res.outcome);
     };
-    assert_eq!(decoded_ev.body, urgent_event.body);
-    assert!(!decoded_ev.body.contains('\u{FFFD}'));
+    assert_eq!(summary, urgent_event.body);
+    assert!(!summary.contains('\u{FFFD}'));
+    assert!(stdout_tail.contains("noisy stdout ignored"));
+    assert_eq!(payload["body"], urgent_event.body);
 
     let mem_store = Store::open_in_memory()?;
     let gate = UrgencyGate::new(AgentConfig::default().identity, mem_store);
     assert!(matches!(
-        gate.evaluate(decoded_ev),
+        gate.evaluate(&urgent_event),
         GateDecision::BreakGlass { .. }
     ));
 
@@ -1281,6 +1422,8 @@ async fn test_phase2_utf8_sse_multipage_drain_outbox_ack_and_isolated_replay() -
             source: "dingtalk".to_string(),
             external_id: Some(format!("c:{id}")),
             conversation_id: Some("cid_lab".to_string()),
+            conversation_alias: None,
+            display_title: None,
             chat_type: "group".to_string(),
             conversation_title: Some("课题组群".to_string()),
             sender_id: None,
@@ -1300,13 +1443,15 @@ async fn test_phase2_utf8_sse_multipage_drain_outbox_ack_and_isolated_replay() -
     cfg.patrol.max_batch_events = 2; // Force 3 pages (1..2, 3..4, 5)!
 
     let store = Store::open(&cfg.db_path)?;
-    let hub = HubClient::new(&cfg.hub);
+    let inbox = InboxClient::new(&cfg.hub);
+    let cal = CalClient::new(&cfg.cal)?;
     let models = ModelRegistry::new(cfg.clone());
     let (mailbox_tx, mut mailbox_rx) = MainMailbox::channel(16);
     let patrol = PatrolEngine::new(
         cfg.clone(),
         store.clone(),
-        hub.clone(),
+        inbox.clone(),
+        cal,
         models.clone(),
         mailbox_tx.clone(),
     );
@@ -1316,7 +1461,7 @@ async fn test_phase2_utf8_sse_multipage_drain_outbox_ack_and_isolated_replay() -
     let ev5 = state.inbox.lock().unwrap()[4].clone();
     patrol.notify_external_event_for_test(ev5.clone());
     assert!(patrol.run_incremental_patrol("break_glass").await.is_err());
-    assert_eq!(hub.get_cursor(&cfg.hub.consumer_id).await?.last_event_id, 0);
+    assert_eq!(inbox.get_cursor(&cfg.hub.consumer_id).await?.last_event_id, 0);
 
     // Heal proposals -> break-glass fast-tracks #5 AND drains all pages 1..=5 without double-creating proposal!
     state.fail_proposals.store(false, Ordering::SeqCst);
@@ -1328,13 +1473,13 @@ async fn test_phase2_utf8_sse_multipage_drain_outbox_ack_and_isolated_replay() -
     assert_eq!(drained.to_event_id, 5);
     assert!(drained.pages_processed >= 3);
     assert!(patrol.is_idle());
-    assert_eq!(hub.get_cursor(&cfg.hub.consumer_id).await?.last_event_id, 5);
+    assert_eq!(inbox.get_cursor(&cfg.hub.consumer_id).await?.last_event_id, 5);
     assert_eq!(state.calendar.lock().unwrap().len(), 1);
     assert_eq!(store.list_pending_outbound_deliveries()?.len(), 1);
     let _ = mailbox_rx.try_recv().expect("PatrolEscalation queued");
 
     // ---- Bug-4: Non-dry-run `replay_range` uses isolated cursor and NEVER jumps production cursor! ----
-    hub.rewind_cursor(&cfg.hub.consumer_id, 1).await?;
+    inbox.rewind_cursor(&cfg.hub.consumer_id, 1).await?;
     let replay_out = patrol.replay_range(4, 5, false, true, false).await?;
     assert!(replay_out.would_escalate);
     assert!(
@@ -1342,12 +1487,13 @@ async fn test_phase2_utf8_sse_multipage_drain_outbox_ack_and_isolated_replay() -
         "CLI replay without consumer must report notification_delivered = false!"
     );
     assert_eq!(
-        hub.get_cursor(&cfg.hub.consumer_id).await?.last_event_id,
+        inbox.get_cursor(&cfg.hub.consumer_id).await?.last_event_id,
         1,
         "production cursor MUST NOT be modified by replay_range!"
     );
     assert_eq!(
-        hub.get_cursor(&format!("{}-replay", cfg.hub.consumer_id))
+        inbox
+            .get_cursor(&format!("{}-replay", cfg.hub.consumer_id))
             .await?
             .last_event_id,
         5
@@ -1383,6 +1529,7 @@ async fn test_phase3_acp_coder_flags_briefing_and_crash_safe_reminders() -> Resu
         priority: 2,
         confidence: None,
         source_inbox_id: None,
+        source_ref: None,
         reminders_minutes: vec![15],
         created_by: "me".to_string(),
         version: 1,
@@ -1394,7 +1541,8 @@ async fn test_phase3_acp_coder_flags_briefing_and_crash_safe_reminders() -> Resu
     let tmp = TempDir::new()?;
     let cfg = make_test_config(&tmp, &base_url);
     let store = Store::open(&cfg.db_path)?;
-    let hub = HubClient::new(&cfg.hub);
+    let inbox = InboxClient::new(&cfg.hub);
+    let cal = CalClient::new(&cfg.cal)?;
     let models = ModelRegistry::new(cfg.clone());
     let (mailbox_tx, mut mailbox_rx) = MainMailbox::channel(16);
 
@@ -1408,10 +1556,21 @@ async fn test_phase3_acp_coder_flags_briefing_and_crash_safe_reminders() -> Resu
         &strict_fake_codex,
         r#"#!/bin/sh
 set -eu
-if [ "$1" != "-a" ] || [ "$2" != "never" ] || [ "$3" != "exec" ]; then
+if [ "$1" != "-a" ] || [ "$3" != "exec" ]; then
   echo "unexpected top-level arguments before exec: $1 $2 $3" >&2
   exit 2
 fi
+case "$2" in
+  never)
+    ;;
+  on-request)
+    [ "$4" = "-s" ] && [ "$5" = "danger-full-access" ] &&
+    [ "$6" = "-c" ] && [ "$7" = 'approvals_reviewer="auto_review"' ] || exit 2
+    ;;
+  *)
+    exit 2
+    ;;
+esac
 shift 3
 out=""
 while [ "$#" -gt 0 ]; do
@@ -1438,39 +1597,52 @@ echo "已完成 Worktree 沙箱代码修改并通过单测" > "$out"
         std::fs::set_permissions(&strict_fake_codex, std::fs::Permissions::from_mode(0o755))?;
     }
 
-    let runner = AcpCoderRunner::new(AcpCoderConfig {
+    let restricted = AcpCoderConfig {
         codex_bin: strict_fake_codex.to_string_lossy().to_string(),
         default_workspace: tmp.path().to_path_buf(),
         allowed_roots: Vec::new(),
         sandbox_mode: "workspace-write".to_string(),
         use_worktree: true,
         timeout_secs: 30,
-    });
+    };
+    let runner = AcpCoderRunner::new(restricted.clone());
     let coder_out = runner
         .execute("t1", &ui_spec, None, None, CancellationToken::new())
         .await?;
     assert!(coder_out.contains("已完成 Worktree 沙箱代码修改"));
+    let full_access = AcpCoderRunner::new(AcpCoderConfig {
+        sandbox_mode: AcpCoderConfig::default().sandbox_mode,
+        ..restricted
+    });
+    assert!(
+        full_access
+            .execute("t2", &ui_spec, None, None, CancellationToken::new())
+            .await?
+            .contains("已完成 Worktree 沙箱代码修改")
+    );
 
     // P1-5: Two-phase reminder recovery when send fails before `mark_reminder_sent`!
     let subagents = SubagentRuntime::new(
         cfg.clone(),
         store.clone(),
-        hub.clone(),
+        inbox.clone(),
+        cal.clone(),
         models.clone(),
         mailbox_tx.clone(),
     );
-    let card_router = Arc::new(CardRouter::new(store.clone(), hub.clone(), &cfg.timezone));
+    let card_router = Arc::new(CardRouter::new(store.clone(), cal.clone(), &cfg.timezone));
     let mock_channel = Arc::new(MockChannel::default());
     let main_agent = MainAgent::new(
         cfg.clone(),
         store.clone(),
-        hub.clone(),
+        inbox,
+        cal.clone(),
         models.clone(),
         subagents,
         mock_channel.clone(),
         card_router,
     );
-    let scheduler = Scheduler::new(cfg, store.clone(), hub, models, mailbox_tx.clone());
+    let scheduler = Scheduler::new(cfg, store.clone(), cal, models, mailbox_tx.clone());
 
     assert_eq!(scheduler.check_due_reminders(now).await?, 1);
     let rem_ev = mailbox_rx.try_recv().expect("ReminderDue queued");
@@ -1541,21 +1713,24 @@ async fn worker_failures_preserve_proposal_cards_and_atomic_completion() -> Resu
     let channel = Arc::new(MockChannel::default());
     let start = || -> Result<_> {
         let store = Store::open(&cfg.db_path)?;
-        let hub = HubClient::new(&cfg.hub);
+        let inbox = InboxClient::new(&cfg.hub);
+        let cal = CalClient::new(&cfg.cal)?;
         let models = ModelRegistry::new(cfg.clone());
         let (tx, rx) = MainMailbox::channel(16);
         let workers = SubagentRuntime::new(
             cfg.clone(),
             store.clone(),
-            hub.clone(),
+            inbox.clone(),
+            cal.clone(),
             models.clone(),
             tx.clone(),
         );
-        let cards = Arc::new(CardRouter::new(store.clone(), hub.clone(), &cfg.timezone));
+        let cards = Arc::new(CardRouter::new(store.clone(), cal.clone(), &cfg.timezone));
         let main = MainAgent::new(
             cfg.clone(),
             store.clone(),
-            hub,
+            inbox,
+            cal,
             models,
             workers.clone(),
             channel.clone(),
@@ -1650,5 +1825,360 @@ async fn worker_failures_preserve_proposal_cards_and_atomic_completion() -> Resu
             .iter()
             .all(|(_, card)| card.rows[0][0].label.contains("确认"))
     );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a locally built aumn-cal binary (AUMN_CAL_TEST_BIN)"]
+async fn cal_uds_quick_actions_cards_and_reminder_hook() -> Result<()> {
+    use aumn_agent::channels::encode_card_callback;
+    use aumn_agent::cal_client::{PatchCalendarRequest, ProposalCalendarRequest};
+    use aumn_agent::config::CalConfig;
+    use aumn_agent::mailbox::ConflictUpdateItem;
+    use std::{
+        os::unix::fs::PermissionsExt,
+        path::PathBuf,
+        process::{Child, Command, Stdio},
+    };
+
+    struct Daemon(Child);
+    impl Drop for Daemon {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let bin = PathBuf::from(std::env::var_os("AUMN_CAL_TEST_BIN").expect("set AUMN_CAL_TEST_BIN"))
+        .canonicalize()?;
+    let remain_script = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../aumn-cal/deploy/reminders.sh")
+        .canonicalize()?;
+    let temp = TempDir::new_in("/tmp")?;
+    let socket = temp.path().join("cal.sock");
+    let cal_cfg = temp.path().join("cal.toml");
+    std::fs::write(
+        &cal_cfg,
+        format!(
+            "listen = \"127.0.0.1:0\"\nsocket = {:?}\ndatabase = {:?}\n",
+            socket.to_str().unwrap(),
+            temp.path().join("cal.db").to_str().unwrap()
+        ),
+    )?;
+    let mut daemon = Daemon(
+        Command::new(&bin)
+            .arg("--config")
+            .arg(&cal_cfg)
+            .arg("serve")
+            .env("AUMN_CAL_AGENT_TOKEN", "agent-test")
+            .stdout(Stdio::null())
+            .spawn()?,
+    );
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !socket.exists() {
+            assert!(
+                daemon.0.try_wait().unwrap().is_none(),
+                "calendar daemon exited before binding its socket"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    let hook = temp.path().join("reminder.sh");
+    let quote = |path: &Path| format!("'{}'", path.to_str().unwrap().replace('\'', "'\"'\"'"));
+    std::fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh\nAUMN_CAL_BIN={} exec {}\n",
+            quote(&bin),
+            quote(&remain_script)
+        ),
+    )?;
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755))?;
+
+    let state = MockWorldState::default();
+    let base = start_mock_server(state.clone()).await;
+    let mut cfg = make_test_config(&temp, &base);
+    cfg.cal = CalConfig {
+        uds_path: Some(socket.clone()),
+        reminder_hook: Some(hook),
+        token: Some("agent-test".into()),
+        ..CalConfig::default()
+    };
+    let inbox = InboxClient::validated(&cfg.hub)?;
+    let cal = CalClient::new(&cfg.cal)?;
+    let store = Store::open(&cfg.db_path)?;
+    let (tx, mut rx) = MainMailbox::channel(16);
+    let models = ModelRegistry::new(cfg.clone());
+    let workers = SubagentRuntime::new(
+        cfg.clone(),
+        store.clone(),
+        inbox.clone(),
+        cal.clone(),
+        models.clone(),
+        tx.clone(),
+    );
+    let channel = Arc::new(MockChannel::default());
+    let cards = Arc::new(CardRouter::new(
+        store.clone(),
+        cal.clone(),
+        cfg.timezone.clone(),
+    ));
+    let scheduler = Scheduler::new(
+        cfg.clone(),
+        store.clone(),
+        cal.clone(),
+        models.clone(),
+        tx.clone(),
+    );
+    let agent = MainAgent::new(
+        cfg,
+        store.clone(),
+        inbox,
+        cal.clone(),
+        models,
+        workers,
+        channel.clone(),
+        cards.clone(),
+    );
+
+    let telegram = |text: &str| MainEvent::UserChat {
+        channel: "telegram".into(),
+        chat_id: "10001".into(),
+        user_id: "777".into(),
+        text: text.to_owned(),
+        inbound_update_id: None,
+    };
+    *state.gemini_mode.lock().unwrap() = "cal_agenda".into();
+    agent
+        .handle_event(telegram("查一下今天的日程和待办"))
+        .await?;
+    *state.gemini_mode.lock().unwrap() = "cal_create_confirmed".into();
+    agent
+        .handle_event(telegram("帮我记录 8 月 12 日晚六点会议"))
+        .await?;
+    let saved = cal
+        .list_events(1_800_000_000_000, 1_820_000_000_000, Some(&["confirmed"]))
+        .await?;
+    assert_eq!(saved[0].title, "快速记录");
+
+    let http = reqwest::Client::builder().unix_socket(socket).build()?;
+    let commit_without_card =
+        |event_id: &str, action: &str, card_id: &str, op: &str, version: i64| {
+            http.post(format!("http://localhost/v1/events/{event_id}/{action}"))
+                .bearer_auth("agent-test")
+                .header("Idempotency-Key", format!("card:{card_id}:{op}:{version}"))
+                .json(&json!({"version":version}))
+                .send()
+        };
+    let proposal_request = ProposalCalendarRequest {
+        title: "群消息提案".into(),
+        description: None,
+        location: None,
+        category: "general".into(),
+        event_kind: "span".into(),
+        all_day: false,
+        start_at_ms: saved[0].start_at_ms,
+        end_at_ms: saved[0].end_at_ms,
+        timezone: "Asia/Shanghai".into(),
+        confidence: Some(0.9),
+        source_inbox_id: Some(42),
+        external_id: Some("event-proposal-42".into()),
+    };
+    let proposal = cal.propose_event(&proposal_request).await?;
+    assert_eq!(proposal.source_inbox_id, Some(42));
+    let proposal_card = cards
+        .send_tentative_proposal_card(channel.as_ref(), "10001", &proposal)
+        .await?;
+    let callback = || {
+        channel.sent_cards.lock().unwrap().last().unwrap().1.rows[0][0]
+            .callback_data
+            .clone()
+    };
+    let due_card = callback();
+    let calls = state.gemini_calls.load(Ordering::SeqCst);
+    cards
+        .handle_callback(channel.as_ref(), "777", &due_card, &tx)
+        .await?;
+    let confirmed = cal.get_event(&proposal.id).await?;
+    assert_eq!(confirmed.status, "confirmed");
+    let undo = channel.edited_cards.lock().unwrap().last().unwrap().2.rows[0][0]
+        .callback_data
+        .clone();
+    assert_eq!(
+        commit_without_card(
+            &proposal.id,
+            "restore",
+            &proposal_card,
+            "un",
+            confirmed.version
+        )
+        .await?
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        cards
+            .handle_callback(channel.as_ref(), "777", &undo, &tx)
+            .await?,
+        "已撤回刚才的操作"
+    );
+    let restored = cal.get_event(&proposal.id).await?;
+    assert_eq!(restored.status, "tentative");
+    assert_eq!(restored.version, confirmed.version + 1);
+
+    let proposal = cal
+        .propose_event(&ProposalCalendarRequest {
+            title: "忽略响应丢失".into(),
+            external_id: Some("lost-dismiss".into()),
+            ..proposal_request
+        })
+        .await?;
+    let dismiss_card = cards
+        .send_tentative_proposal_card(channel.as_ref(), "10001", &proposal)
+        .await?;
+    assert_eq!(
+        commit_without_card(
+            &proposal.id,
+            "dismiss",
+            &dismiss_card,
+            "ig",
+            proposal.version
+        )
+        .await?
+        .status(),
+        StatusCode::OK
+    );
+    let ignore = encode_card_callback(&dismiss_card, "ig");
+    assert_eq!(
+        cards
+            .handle_callback(channel.as_ref(), "777", &ignore, &tx)
+            .await?,
+        "已忽略并记入防打扰样本"
+    );
+    assert_eq!(
+        cards
+            .handle_callback(channel.as_ref(), "777", &ignore, &tx)
+            .await?,
+        "该卡片已处理"
+    );
+    let dismissed = cal.get_event(&proposal.id).await?;
+    assert_eq!(dismissed.version, proposal.version + 1);
+    assert_eq!(dismissed.status, "dismissed");
+    assert_eq!(store.list_recent_dismissed_clues(10)?.len(), 1);
+
+    let original = &saved[0];
+    let conflict = ConflictUpdateItem {
+        existing_event_id: original.id.clone(),
+        existing_title: original.title.clone(),
+        proposed_change: "更新名称和地点".into(),
+        source_inbox_id: None,
+        new_title: Some("审核后的名称".into()),
+        new_location: Some("审核后的地点".into()),
+        new_start_at_rfc3339: None,
+        new_end_at_rfc3339: None,
+        cancel_event: false,
+    };
+    let conflict_card = cards
+        .send_conflict_update_card(channel.as_ref(), "10001", "undo-conflict", &conflict)
+        .await?;
+    assert_eq!(
+        cards
+            .handle_callback(channel.as_ref(), "777", &callback(), &tx)
+            .await?,
+        "已应用日程变更"
+    );
+    let updated = cal.get_event(&original.id).await?;
+    assert_eq!(updated.title, "审核后的名称");
+    assert_eq!(updated.location.as_deref(), Some("审核后的地点"));
+    assert_eq!(
+        commit_without_card(
+            &original.id,
+            "restore",
+            &conflict_card,
+            "un",
+            updated.version
+        )
+        .await?
+        .status(),
+        StatusCode::OK
+    );
+    let conflict_undo = encode_card_callback(&conflict_card, "un");
+    assert_eq!(
+        cards
+            .handle_callback(channel.as_ref(), "777", &conflict_undo, &tx)
+            .await?,
+        "已撤回刚才的操作"
+    );
+    let restored = cal.get_event(&original.id).await?;
+    assert_eq!(restored.title, original.title);
+    assert_eq!(restored.location, original.location);
+    assert_eq!(restored.version, updated.version + 1);
+
+    let stale_card = cards
+        .send_conflict_update_card(channel.as_ref(), "10001", "stale-undo", &conflict)
+        .await?;
+    cards
+        .handle_callback(channel.as_ref(), "777", &callback(), &tx)
+        .await?;
+    let newer = cal
+        .patch_event(
+            &original.id,
+            &PatchCalendarRequest {
+                title: Some("后续手动编辑".into()),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let stale_undo = encode_card_callback(&stale_card, "un");
+    assert_eq!(
+        cards
+            .handle_callback(channel.as_ref(), "777", &stale_undo, &tx)
+            .await?,
+        "日程已变更，这张撤回卡已过期"
+    );
+    let current = cal.get_event(&original.id).await?;
+    assert_eq!(current.title, newer.title);
+    assert_eq!(current.version, newer.version);
+    assert_eq!(state.gemini_calls.load(Ordering::SeqCst), calls);
+
+    *state.gemini_mode.lock().unwrap() = "cal_propose_todo".into();
+    agent
+        .handle_event(telegram("先发个待办确认卡，核对实验"))
+        .await?;
+    let todo_callback = callback();
+    let calls = state.gemini_calls.load(Ordering::SeqCst);
+    assert_eq!(
+        cards
+            .handle_callback(channel.as_ref(), "777", &todo_callback, &tx)
+            .await?,
+        "已确认待办"
+    );
+    assert_eq!(state.gemini_calls.load(Ordering::SeqCst), calls);
+
+    let mut due = http
+        .post("http://localhost/v1/todos")
+        .bearer_auth("agent-test")
+        .json(&json!({"title":"定点提醒测试","due_at_ms":now_ms() - 1000}))
+        .send()
+        .await?;
+    assert_eq!(due.status(), StatusCode::CREATED);
+    let _ = due.chunk().await?;
+    assert_eq!(scheduler.check_due_reminders(now_ms()).await?, 1);
+    let notification = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await?
+        .unwrap();
+    assert!(matches!(notification, MainEvent::CalReminderDue { .. }));
+    agent.handle_event(notification.clone()).await?;
+    agent.handle_event(notification).await?;
+    let reminders = channel
+        .sent_texts
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, text)| text.contains("待办到期：定点提醒测试"))
+        .count();
+    assert_eq!(reminders, 1);
+    assert_eq!(state.gemini_calls.load(Ordering::SeqCst), calls);
     Ok(())
 }
