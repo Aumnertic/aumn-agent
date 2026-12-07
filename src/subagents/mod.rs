@@ -14,16 +14,18 @@ use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
+use crate::cal_client::CalClient;
 use crate::config::AgentConfig;
-use crate::hub_client::HubClient;
+use crate::inbox_client::InboxClient;
 use crate::mailbox::{MailboxSender, MainEvent, SubagentOutcome};
 use crate::mcp::McpManager;
 use crate::memory::MemorySystem;
 use crate::skills::{LoadSkillTool, SkillRegistry};
 use crate::store::{Store, SubagentTaskRecord, now_ms};
+use crate::tools::inspect::InspectedSubagentRun;
 use crate::tools::{
     CalendarProposeTool, CalendarQueryTool, InboxContextTool, InboxSearchTool, MemoryReadTool,
-    MemorySearchTool,
+    MemorySearchTool, ReadTool, WorkspacePolicy,
 };
 
 use self::acp_coder::AcpCoderRunner;
@@ -50,11 +52,13 @@ impl StoredSubagentCompletion {
 pub struct SubagentRuntime {
     cfg: AgentConfig,
     store: Store,
-    hub: HubClient,
+    inbox: InboxClient,
+    cal: CalClient,
     models: ModelRegistry,
     skills: Arc<SkillRegistry>,
     mcp: McpManager,
     memory: Arc<MemorySystem>,
+    workspace: Arc<WorkspacePolicy>,
     enricher: SpecEnricher,
     acp_coder: AcpCoderRunner,
     mailbox_tx: MailboxSender,
@@ -65,7 +69,8 @@ impl SubagentRuntime {
     pub fn new(
         cfg: AgentConfig,
         store: Store,
-        hub: HubClient,
+        inbox: InboxClient,
+        cal: CalClient,
         models: ModelRegistry,
         mailbox_tx: MailboxSender,
     ) -> Arc<Self> {
@@ -80,14 +85,17 @@ impl SubagentRuntime {
         );
         let mcp = McpManager::new(&cfg.mcp, models.clone());
         let memory = Arc::new(MemorySystem::new(cfg.memory.clone(), store.clone()));
+        let workspace = Arc::new(WorkspacePolicy::new(&cfg));
         Arc::new(Self {
             cfg,
             store,
-            hub,
+            inbox,
+            cal,
             models,
             skills,
             mcp,
             memory,
+            workspace,
             enricher,
             acp_coder,
             mailbox_tx,
@@ -95,7 +103,7 @@ impl SubagentRuntime {
         })
     }
 
-    pub(crate) fn skills(&self) -> &Arc<SkillRegistry> {
+    pub fn skills(&self) -> &Arc<SkillRegistry> {
         &self.skills
     }
 
@@ -270,6 +278,19 @@ impl SubagentRuntime {
         self.store.list_subagent_tasks(only_running, limit)
     }
 
+    pub fn inspect_task(&self, task_id: &str) -> Result<InspectedSubagentRun> {
+        let task = self
+            .store
+            .get_subagent_task(task_id)?
+            .context("subagent task not found")?;
+        let duration_ms = task
+            .finished_at_ms
+            .unwrap_or_else(now_ms)
+            .saturating_sub(task.started_at_ms)
+            .max(0);
+        Ok(InspectedSubagentRun { task, duration_ms })
+    }
+
     async fn run_assistant_worker(
         &self,
         task_id: &str,
@@ -295,24 +316,28 @@ impl SubagentRuntime {
             .on_unsupported(OnUnsupported::Ignore)
             .default_max_turns(max_turns)
             .tool(InboxSearchTool {
-                hub: self.hub.clone(),
+                inbox: self.inbox.clone(),
             })
             .tool(InboxContextTool {
-                hub: self.hub.clone(),
+                inbox: self.inbox.clone(),
             })
             .tool(CalendarQueryTool {
-                hub: self.hub.clone(),
+                cal: self.cal.clone(),
                 timezone: self.cfg.timezone.clone(),
             })
             .tool(CalendarProposeTool {
-                hub: self.hub.clone(),
+                cal: self.cal.clone(),
                 timezone: self.cfg.timezone.clone(),
                 store: self.store.clone(),
                 task_id: task_id.to_owned(),
             })
+            .tool(ReadTool {
+                policy: Arc::clone(&self.workspace),
+            })
             .tool(LoadSkillTool {
                 registry: Arc::clone(&self.skills),
                 caller_role: "assistant_worker",
+                unlock_sink: None,
             })
             .tool(MemorySearchTool {
                 memory: Arc::clone(&self.memory),

@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use anyhow::{Result, bail};
+use anyhow::{Result, bail, ensure};
 use rig_agent::Agent;
 use rig_agent::completion::PromptError;
 use rig_agent::run::{
@@ -74,8 +74,12 @@ impl InboundTurn<'_> {
                 next_tool: 0,
             },
         };
-        let tools = agent.tool_server_handle().toolset();
         loop {
+            ensure!(
+                self.store
+                    .is_inbound_update_pending(self.channel, self.id)?,
+                "inbound turn is no longer pending"
+            );
             match turn.run.next_step()? {
                 AgentRunStep::CallModel {
                     prompt,
@@ -111,6 +115,11 @@ impl InboundTurn<'_> {
                 }
                 AgentRunStep::CallTools { calls } => {
                     for call in calls {
+                        ensure!(
+                            self.store
+                                .is_inbound_update_pending(self.channel, self.id)?,
+                            "inbound turn is no longer pending"
+                        );
                         let answer = match call {
                             PendingToolCall::Execute(call) => {
                                 let key = format!(
@@ -122,10 +131,17 @@ impl InboundTurn<'_> {
                                 );
                                 let mut context = ToolContext::new();
                                 context.insert(InboundToolCall(key))?;
-                                let name = call.name().as_str();
+                                let name = match call.name().as_str() {
+                                    "calendar_quick_act" => "cal",
+                                    name => name,
+                                };
                                 let args = call.tool_call().function.arguments_json();
-                                let mut result = tools.execute(name, &args, &mut context).await;
-                                if name == "calendar_quick_act"
+                                let mut result = agent
+                                    .tool_server_handle()
+                                    .toolset()
+                                    .execute(name, &args, &mut context)
+                                    .await;
+                                if matches!(name, "calendar_quick_act" | "cal")
                                     && result.is_error()
                                     && self
                                         .store
@@ -134,7 +150,11 @@ impl InboundTurn<'_> {
                                 {
                                     // The journal now contains the authoritative response. Return
                                     // it to the model with the original provider call ID.
-                                    result = tools.execute(name, args, &mut context).await;
+                                    result = agent
+                                        .tool_server_handle()
+                                        .toolset()
+                                        .execute(name, args, &mut context)
+                                        .await;
                                 }
                                 call.answer(result)
                             }

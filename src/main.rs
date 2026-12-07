@@ -7,11 +7,14 @@ use tokio_util::sync::CancellationToken;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
-use aumn_agent::channels::telegram::TelegramChannel;
-use aumn_agent::channels::{CardRouter, Channel};
+use aumn_agent::cal_client::CalClient;
+use aumn_agent::channels::onebot::OneBotChannel;
+use aumn_agent::channels::telegram::{TelegramChannel, confirm_pairing};
+use aumn_agent::channels::{CardRouter, Channel, ChannelRegistry};
 use aumn_agent::config::{AgentConfig, expand_tilde};
 use aumn_agent::eval::{load_dataset, run_evaluation};
-use aumn_agent::hub_client::HubClient;
+use aumn_agent::hooks::HookRunner;
+use aumn_agent::inbox_client::InboxClient;
 use aumn_agent::mailbox::{BriefingKind, MainMailbox};
 use aumn_agent::main_agent::MainAgent;
 use aumn_agent::mcp::McpManager;
@@ -23,6 +26,7 @@ use aumn_agent::scheduler::Scheduler;
 use aumn_agent::store::{Store, now_ms};
 use aumn_agent::subagents::SubagentRuntime;
 use aumn_agent::subagents::providers::{ModelRegistry, ProbeTarget, run_llm_probe};
+use aumn_agent::wakeup::WakeupDispatcher;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -68,6 +72,12 @@ enum McpSubcommands {
 }
 
 #[derive(Debug, Subcommand)]
+enum TelegramSubcommands {
+    /// Enter the code from /pair in a private chat with the running bot
+    Pair,
+}
+
+#[derive(Debug, Subcommand)]
 enum MemorySubcommands {
     /// Initialize the local Git-backed memory repository
     Init {
@@ -92,6 +102,11 @@ enum MemorySubcommands {
 enum Commands {
     /// Run the persistent daemon (SSE stream + UrgencyGate + 25m HeartbeatPatrol + Scheduler + Telegram)
     Serve,
+    /// Pair a Telegram user with this agent
+    Telegram {
+        #[command(subcommand)]
+        action: TelegramSubcommands,
+    },
     /// Manage dedicated ChatGPT Pro 20x OAuth credentials (`./data/codex_auth.json`)
     Auth {
         #[command(subcommand)]
@@ -159,9 +174,30 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
-    let cfg = AgentConfig::load(cli.config.as_deref())?;
+    let config_path = AgentConfig::config_path(cli.config.as_deref());
+    let cfg = AgentConfig::load(Some(&config_path))?;
 
     match cli.command.unwrap_or(Commands::Serve) {
+        Commands::Telegram {
+            action: TelegramSubcommands::Pair,
+        } => {
+            let db_path = std::path::absolute(&cfg.db_path)?;
+            anyhow::ensure!(
+                db_path.is_file(),
+                "找不到运行数据库 {}。请使用与 serve 相同的配置和工作目录。",
+                db_path.display()
+            );
+            eprintln!("请输入 Telegram Bot 私聊中 /pair 返回的配对码。");
+            let mut code = String::new();
+            std::io::stdin().read_line(&mut code)?;
+            let store = Store::open(&db_path)?;
+            let user_id = confirm_pairing(&store, &cfg.channels.telegram, &config_path, &code)
+                .with_context(|| format!("配对使用的数据库为 {}", db_path.display()))?;
+            println!(
+                "已将 Telegram 用户 {user_id} 加入 {} 的白名单。",
+                config_path.display()
+            );
+        }
         Commands::Memory { action } => run_memory_command(cfg, action).await?,
         Commands::Eval { dataset, output } => {
             let cases = load_dataset(&dataset)?;
@@ -237,13 +273,15 @@ async fn main() -> Result<()> {
             deliver,
         } => {
             let store = Store::open(&cfg.db_path)?;
-            let hub = HubClient::new(&cfg.hub);
+            let inbox = InboxClient::validated(&cfg.hub)?;
+            let cal = CalClient::new(&cfg.cal)?;
             let models = ModelRegistry::new(cfg.clone());
             let (mailbox_tx, mut mailbox_rx) = MainMailbox::channel(16);
             let patrol = PatrolEngine::new(
                 cfg.clone(),
                 store.clone(),
-                hub.clone(),
+                inbox.clone(),
+                cal.clone(),
                 models.clone(),
                 mailbox_tx.clone(),
             );
@@ -256,21 +294,30 @@ async fn main() -> Result<()> {
                 let subagents = SubagentRuntime::new(
                     cfg.clone(),
                     store.clone(),
-                    hub.clone(),
+                    inbox.clone(),
+                    cal.clone(),
                     models.clone(),
                     mailbox_tx,
                 );
                 let card_router = Arc::new(CardRouter::new(
                     store.clone(),
-                    hub.clone(),
+                    cal.clone(),
                     cfg.timezone.clone(),
                 ));
                 let tg = Arc::new(TelegramChannel::new(
                     cfg.channels.telegram.clone(),
                     store.clone(),
                 ));
-                let main_agent =
-                    MainAgent::new(cfg, store.clone(), hub, models, subagents, tg, card_router);
+                let main_agent = MainAgent::new(
+                    cfg,
+                    store.clone(),
+                    inbox,
+                    cal,
+                    models,
+                    subagents,
+                    tg,
+                    card_router,
+                );
                 if let Ok(ev) = mailbox_rx.try_recv() {
                     main_agent.handle_event(ev).await?;
                 }
@@ -282,10 +329,10 @@ async fn main() -> Result<()> {
         }
         Commands::Briefing { kind, dry_run } => {
             let store = Store::open(&cfg.db_path)?;
-            let hub = HubClient::new(&cfg.hub);
+            let cal = CalClient::new(&cfg.cal)?;
             let models = ModelRegistry::new(cfg.clone());
             let (mailbox_tx, _mailbox_rx) = MainMailbox::channel(8);
-            let sched = Scheduler::new(cfg, store, hub, models, mailbox_tx);
+            let sched = Scheduler::new(cfg, store, cal, models, mailbox_tx);
             let bkind = match kind {
                 CliBriefingKind::Morning => BriefingKind::Morning,
                 CliBriefingKind::Evening => BriefingKind::Evening,
@@ -333,7 +380,7 @@ async fn main() -> Result<()> {
             }
         }
         Commands::Serve => {
-            run_daemon(cfg).await?;
+            run_daemon(cfg, config_path).await?;
         }
     }
 
@@ -381,7 +428,7 @@ async fn run_memory_command(mut cfg: AgentConfig, action: MemorySubcommands) -> 
     Ok(())
 }
 
-async fn run_daemon(cfg: AgentConfig) -> Result<()> {
+async fn run_daemon(cfg: AgentConfig, config_path: PathBuf) -> Result<()> {
     let store = Store::open(&cfg.db_path)?;
     let daemon_lock = std::fs::File::options()
         .read(true)
@@ -396,34 +443,39 @@ async fn run_daemon(cfg: AgentConfig) -> Result<()> {
     if interrupted > 0 {
         tracing::warn!(interrupted, "marked interrupted subagents as failed");
     }
-    let hub = HubClient::new(&cfg.hub);
+    let inbox = InboxClient::validated(&cfg.hub)?;
+    let cal = CalClient::new(&cfg.cal)?;
     let models = ModelRegistry::new(cfg.clone());
     let (mailbox_tx, mailbox_rx) = MainMailbox::channel(256);
 
     let subagents = SubagentRuntime::new(
         cfg.clone(),
         store.clone(),
-        hub.clone(),
+        inbox.clone(),
+        cal.clone(),
         models.clone(),
         mailbox_tx.clone(),
     );
 
     let card_router = Arc::new(CardRouter::new(
         store.clone(),
-        hub.clone(),
+        cal.clone(),
         cfg.timezone.clone(),
     ));
 
-    let tg_channel = Arc::new(TelegramChannel::new(
-        cfg.channels.telegram.clone(),
-        store.clone(),
-    ));
-    let channel_dyn: Arc<dyn Channel> = tg_channel.clone();
+    let tg_channel = Arc::new(
+        TelegramChannel::new(cfg.channels.telegram.clone(), store.clone())
+            .with_config_path(config_path),
+    );
+    let onebot_channel = Arc::new(OneBotChannel::new(cfg.channels.onebot.clone()));
+    let channels = ChannelRegistry::new(tg_channel.clone() as Arc<dyn Channel>)
+        .with_channel(onebot_channel.clone() as Arc<dyn Channel>);
 
     let patrol = PatrolEngine::new(
         cfg.clone(),
         store.clone(),
-        hub.clone(),
+        inbox.clone(),
+        cal.clone(),
         models.clone(),
         mailbox_tx.clone(),
     );
@@ -431,49 +483,75 @@ async fn run_daemon(cfg: AgentConfig) -> Result<()> {
     let scheduler = Scheduler::with_memory(
         cfg.clone(),
         store.clone(),
-        hub.clone(),
+        cal.clone(),
         models.clone(),
         mailbox_tx.clone(),
         Arc::clone(&memory),
     );
 
     if cfg.memory.enabled {
+        let memory_init = Arc::clone(&memory);
         tokio::task::spawn_blocking(move || {
-            if let Err(err) = memory.repo.ensure_initialized() {
+            if let Err(err) = memory_init.repo.ensure_initialized() {
                 tracing::warn!(%err, "memory repository initialization failed");
             }
-            memory.refresh_context();
+            memory_init.refresh_context();
         });
     }
 
-    let main_agent = Arc::new(MainAgent::new(
+    let hook_runner = HookRunner::new(
         cfg.clone(),
-        store,
-        hub,
-        models,
-        subagents,
-        channel_dyn,
-        card_router.clone(),
-    ));
+        store.clone(),
+        inbox.clone(),
+        cal.clone(),
+        models.clone(),
+        Arc::clone(subagents.skills()),
+        memory,
+    )?
+    .with_patrol(patrol)
+    .with_scheduler(Arc::clone(&scheduler));
+
+    let main_agent = Arc::new(
+        MainAgent::with_channels(
+            cfg.clone(),
+            store.clone(),
+            inbox,
+            cal,
+            models,
+            subagents,
+            channels,
+            card_router.clone(),
+        )
+        .with_hook_runner(Arc::clone(&hook_runner)),
+    );
 
     let shutdown = CancellationToken::new();
     main_agent.spawn_outbox_recovery(mailbox_tx.clone(), shutdown.clone());
 
-    // 1. Start unidirectional SSE + UrgencyGate + 25m HeartbeatPatrol
-    patrol.spawn_background_loops(shutdown.clone());
-
-    // 2. Start 08:30 / 21:30 Briefing & two-phase crash-safe Reminder Scheduler
+    // 1. Start 08:30 / 21:30 Briefing & two-phase crash-safe Reminder Scheduler
     scheduler.spawn_background_loop(shutdown.clone());
 
-    // 3. Start Telegram inbound Long-Poller + durable update recovery + 0-token CardRouter
+    // 2. Start Telegram inbound Long-Poller + durable update recovery + 0-token CardRouter
     {
         let tg_clone = tg_channel;
         let tx = mailbox_tx.clone();
-        let router = card_router;
+        let router = card_router.clone();
         let sd = shutdown.clone();
         tokio::spawn(async move {
             if let Err(err) = tg_clone.run_inbound_loop(tx, router, sd).await {
                 tracing::error!(error = %err, "Telegram inbound loop exited with error");
+            }
+        });
+    }
+
+    // 3. Start OneBot inbound adapter when enabled
+    if onebot_channel.is_enabled() {
+        let tx = mailbox_tx;
+        let router = card_router;
+        let sd = shutdown.clone();
+        tokio::spawn(async move {
+            if let Err(err) = onebot_channel.run_inbound_loop(tx, router, sd).await {
+                tracing::error!(error = %err, "OneBot inbound loop exited with error");
             }
         });
     }
@@ -486,6 +564,8 @@ async fn run_daemon(cfg: AgentConfig) -> Result<()> {
         sd_sig.cancel();
     });
 
-    info!("aumn-agent daemon initialized and serving");
-    main_agent.run_serial_loop(mailbox_rx, shutdown).await
+    info!("aumn-agent daemon initialized and serving via WakeupDispatcher");
+    WakeupDispatcher::new(cfg, store, main_agent, hook_runner)
+        .run_loop(mailbox_rx, shutdown)
+        .await
 }

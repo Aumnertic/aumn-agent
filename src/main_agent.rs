@@ -1,35 +1,42 @@
 mod turn;
 
 use std::collections::{HashMap, VecDeque, hash_map::Entry};
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use futures::{StreamExt, stream::FuturesUnordered};
 use rig_agent::AgentBuilder;
 use rig_agent::completion::PromptError;
-use rig_core::completion::{Message, OnUnsupported};
+use rig_core::completion::{Message, OnUnsupported, Reasoning};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, warn};
 
-use crate::channels::{CardRouter, Channel};
+use crate::cal_client::CalClient;
+use crate::channels::controls::{
+    handle_control_command, is_local_command, resolve_session_reasoning, split_command,
+};
+use crate::channels::{CardRouter, Channel, ChannelRegistry};
 use crate::config::AgentConfig;
-use crate::hub_client::HubClient;
+use crate::hooks::{HookRunner, WorkerHandoffPayload};
+use crate::inbox_client::{InboxClient, http_status};
 use crate::mailbox::{
     MailboxSender, MainEvent, MainMailbox, PatrolEscalationPayload, SubagentOutcome,
     wrap_untrusted_background_data,
 };
-use crate::skills::LoadSkillTool;
-use crate::store::{BriefingReceipt, OutboundDeliveryRecord, PendingReschedule, Store};
+use crate::skills::{LoadSkillTool, SkillUnlockSink};
+use crate::store::{
+    BriefingReceipt, OutboundDeliveryRecord, PendingReschedule, STOPPED_CALENDAR_OUTBOX_PREFIX,
+    Store, now_ms,
+};
 use crate::subagents::providers::ModelRegistry;
 use crate::subagents::{StoredSubagentCompletion, SubagentRuntime};
-use crate::tools::inspect::{
-    InspectFileSliceTool, InspectPolicy, InspectRepoStatusTool, InspectSubagentRunTool,
-};
 use crate::tools::{
-    CalendarQuickActTool, DispatchSubagentTool, ManageSubagentsTool, ManageWatchRuleTool,
-    MemoryReadTool, MemorySearchTool, format_ms_in_tz,
+    CalTool, CalendarQuickActTool, DispatchSubagentTool, EditTool, InboxTool, ManageHooksTool,
+    ManageSubagentsTool, MemoryTool, ReadTool, ShellTool, WorkspacePolicy, WriteTool,
+    format_ms_in_tz,
 };
 
 const DEFAULT_ASSISTANT_PROMPT: &str = include_str!("../config/prompts/assistant.md");
@@ -43,12 +50,16 @@ pub struct StoredPatrolEscalation {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredChatReply {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) channel: Option<String>,
     pub chat_id: Option<String>,
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) briefing: Option<BriefingReceipt>,
     #[serde(default)]
     pub(crate) reschedule_prompt: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) stopped_calendar_update: Option<i64>,
 }
 
 impl StoredChatReply {
@@ -68,6 +79,7 @@ enum MailboxLane {
     Chat(String, String),
     Reminders,
     Notifications,
+    StoppedCalendar,
 }
 
 impl MailboxLane {
@@ -76,7 +88,12 @@ impl MailboxLane {
             MainEvent::UserChat {
                 channel, chat_id, ..
             } => Self::Chat(channel.clone(), chat_id.clone()),
-            MainEvent::ReminderDue { .. } => Self::Reminders,
+            MainEvent::ReminderDue { .. } | MainEvent::CalReminderDue { .. } => Self::Reminders,
+            MainEvent::OutboxReady { delivery_id }
+                if delivery_id.starts_with(STOPPED_CALENDAR_OUTBOX_PREFIX) =>
+            {
+                Self::StoppedCalendar
+            }
             _ => Self::Notifications,
         }
     }
@@ -85,40 +102,104 @@ impl MailboxLane {
 pub struct MainAgent {
     cfg: AgentConfig,
     store: Store,
-    hub: HubClient,
+    inbox: InboxClient,
+    cal: CalClient,
     models: ModelRegistry,
     subagents: Arc<SubagentRuntime>,
-    channel: Arc<dyn Channel>,
+    channels: ChannelRegistry,
     card_router: Arc<CardRouter>,
-    inspect: Arc<InspectPolicy>,
+    hook_runner: Arc<HookRunner>,
+    workspace: Arc<WorkspacePolicy>,
+    reminder_delivery_lock: tokio::sync::Mutex<()>,
+}
+
+fn default_hook_state_dir(cfg: &AgentConfig) -> PathBuf {
+    let default_hooks = Path::new("./data/hooks");
+    let default_db = Path::new("./data/agent.db");
+    if cfg.hooks.state_dir != default_hooks || cfg.db_path == default_db {
+        return cfg.hooks.state_dir.clone();
+    }
+    if let Some(parent) = cfg
+        .db_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty() && *p != Path::new("."))
+    {
+        return parent.join("hooks");
+    }
+    std::env::temp_dir().join(format!("aumn-hooks-{}", uuid::Uuid::now_v7().simple()))
 }
 
 impl MainAgent {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         cfg: AgentConfig,
         store: Store,
-        hub: HubClient,
+        inbox: InboxClient,
+        cal: CalClient,
         models: ModelRegistry,
         subagents: Arc<SubagentRuntime>,
         channel: Arc<dyn Channel>,
         card_router: Arc<CardRouter>,
     ) -> Self {
-        let inspect = Arc::new(InspectPolicy::new(&cfg));
+        Self::with_channels(
+            cfg,
+            store,
+            inbox,
+            cal,
+            models,
+            subagents,
+            ChannelRegistry::new(channel),
+            card_router,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_channels(
+        cfg: AgentConfig,
+        store: Store,
+        inbox: InboxClient,
+        cal: CalClient,
+        models: ModelRegistry,
+        subagents: Arc<SubagentRuntime>,
+        channels: ChannelRegistry,
+        card_router: Arc<CardRouter>,
+    ) -> Self {
+        let mut hook_cfg = cfg.clone();
+        hook_cfg.hooks.state_dir = default_hook_state_dir(&cfg);
+        let hook_runner = HookRunner::new(
+            hook_cfg,
+            store.clone(),
+            inbox.clone(),
+            cal.clone(),
+            models.clone(),
+            Arc::clone(subagents.skills()),
+            Arc::clone(subagents.memory()),
+        )
+        .expect("initialize fallback HookRunner");
+        let workspace = Arc::new(WorkspacePolicy::new(&cfg));
         Self {
             cfg,
             store,
-            hub,
+            inbox,
+            cal,
             models,
             subagents,
-            channel,
+            channels,
             card_router,
-            inspect,
+            hook_runner,
+            workspace,
+            reminder_delivery_lock: tokio::sync::Mutex::new(()),
         }
+    }
+
+    pub fn with_hook_runner(mut self, hook_runner: Arc<HookRunner>) -> Self {
+        self.hook_runner = hook_runner;
+        self
     }
 
     /// Queue a bounded snapshot for the running mailbox consumer.
     pub async fn recover_pending_outbox(&self, mailbox_tx: &MailboxSender) -> Result<usize> {
-        if !self.channel.is_enabled() {
+        if !self.channels.any_enabled() {
             return Ok(0);
         }
         let through = self.store.outbox_high_water()?;
@@ -147,7 +228,7 @@ impl MainAgent {
         let main = Arc::clone(self);
         tokio::spawn(async move {
             // Kick off an immediate recovery check on startup before the first 10s tick.
-            if main.channel.is_enabled()
+            if main.channels.any_enabled()
                 && let Err(err) = main.recover_pending_outbox(&mailbox_tx).await
             {
                 warn!(%err, "could not queue pending outbound deliveries on startup");
@@ -160,7 +241,7 @@ impl MainAgent {
                     _ = shutdown.cancelled() => return,
                     _ = tick.tick() => {}
                 }
-                if !main.channel.is_enabled() {
+                if !main.channels.any_enabled() {
                     continue;
                 }
                 tokio::select! {
@@ -237,16 +318,71 @@ impl MainAgent {
                     self.store.release_inbound_update_claim(&channel, uid)?;
                     return Ok(());
                 }
+                let ch = self.channels.resolve(Some(&channel));
+                if !ch.is_user_authorized(&user_id)? {
+                    warn!(
+                        channel = %channel,
+                        user_id = %user_id,
+                        chat_id = %chat_id,
+                        "dropping UserChat from unauthorized or revoked user"
+                    );
+                    if let Some(uid) = inbound_update_id {
+                        self.store
+                            .mark_inbound_update_status(&channel, uid, "failed")?;
+                    }
+                    return Ok(());
+                }
+                if is_local_command(split_command(&text).0) {
+                    let result = handle_control_command(
+                        &self.store,
+                        &self.models,
+                        self.subagents.skills(),
+                        &channel,
+                        &chat_id,
+                        &text,
+                        inbound_update_id,
+                    );
+                    let did = match result {
+                        Ok(did) => did,
+                        Err(err) => {
+                            if let Some(id) = inbound_update_id {
+                                self.store.fail_inbound_attempt(&channel, id, 6)?;
+                            }
+                            return Err(err);
+                        }
+                    };
+                    return self.deliver_outbox(&did).await;
+                }
+                if !ch.capabilities().native_buttons
+                    && let Some(matched) = self
+                        .card_router
+                        .try_match_quick_reply(ch.as_ref(), &chat_id, &user_id, &text, None)
+                        .await?
+                {
+                    if let Some(did) = matched.reschedule_delivery_id {
+                        self.deliver_outbox(&did).await?;
+                    } else if !matched.card_message_sent && !matched.toast.is_empty() {
+                        let _ = ch.send_text(&chat_id, &matched.toast).await?;
+                    }
+                    if let Some(uid) = inbound_update_id {
+                        self.store
+                            .mark_inbound_update_status(&channel, uid, "done")?;
+                    }
+                    return Ok(());
+                }
                 let session_key = format!("{channel}:{chat_id}");
-                let turn_outcome: Result<Option<OutboundDeliveryRecord>> = async {
+                let ch_clone = Arc::clone(&ch);
+                let chat_turn = async {
                     let pending = match inbound_update_id {
                         Some(uid) => self.store.bind_inbound_reschedule(&channel, uid)?,
                         None => self
                             .store
                             .pending_reschedule(&channel, &chat_id, &user_id)?,
                     };
-                    let (input, reply) = self
+                    let (active_session_key, input, reply) = self
                         .converse_user_turn_inner(
+                            &channel,
+                            &ch_clone,
                             &session_key,
                             Some(chat_id.clone()),
                             &text,
@@ -259,29 +395,62 @@ impl MainAgent {
                     } else {
                         let id = inbound_update_id.map_or_else(
                             || format!("outbox_reply_{}", uuid::Uuid::now_v7().simple()),
-                            |id| format!("outbox_reply_{channel}_{id}"),
+                            |id| {
+                                if channel == "telegram" {
+                                    format!("outbox_reply_telegram_{id}")
+                                } else {
+                                    format!("outbox_reply_{channel}_{id}")
+                                }
+                            },
                         );
                         Some(
                             StoredChatReply {
-                                chat_id: Some(chat_id),
+                                channel: Some(channel.clone()),
+                                chat_id: Some(chat_id.clone()),
                                 text: reply.clone(),
                                 briefing: None,
                                 reschedule_prompt: false,
+                                stopped_calendar_update: None,
                             }
                             .into_outbox(id)?,
                         )
                     };
                     self.store.complete_chat_turn(
-                        &session_key,
+                        &active_session_key,
                         &input,
                         &reply,
                         &channel,
                         inbound_update_id,
                         outbox.as_ref(),
                     )?;
+                    self.store
+                        .touch_session_activity(&session_key, &active_session_key, now_ms())?;
                     Ok(outbox)
-                }
-                .await;
+                };
+                let turn_outcome: Result<Option<OutboundDeliveryRecord>> =
+                    if inbound_update_id.is_some() || ch.capabilities().typing_indicator {
+                        let stopped = async {
+                            match inbound_update_id {
+                                Some(id) => self.store.wait_for_inbound_stop(&channel, id).await,
+                                None => std::future::pending().await,
+                            }
+                        };
+                        let typing = async {
+                            if ch.capabilities().typing_indicator {
+                                match ch.keep_typing(&chat_id).await {}
+                            } else {
+                                std::future::pending::<()>().await
+                            }
+                        };
+                        tokio::select! {
+                            biased;
+                            stop = stopped => { stop?; return Ok(()); }
+                            () = typing => unreachable!("typing future never resolves"),
+                            outcome = chat_turn => outcome,
+                        }
+                    } else {
+                        chat_turn.await
+                    };
 
                 let outbox = match turn_outcome {
                     Ok(ob) => ob,
@@ -369,30 +538,88 @@ impl MainAgent {
                 }
             }
             MainEvent::OutboxReady { delivery_id } => self.deliver_outbox(&delivery_id).await?,
+            MainEvent::CalReminderDue { reminder } => {
+                let _rem_guard = self.reminder_delivery_lock.lock().await;
+                let primary = self.channels.primary();
+                let Some(chat_id) = primary
+                    .default_chat_id()
+                    .filter(|_| primary.is_enabled())
+                else {
+                    return Ok(());
+                };
+                let claim_key = if reminder.key.is_empty() {
+                    reminder.id.as_str()
+                } else {
+                    reminder.key.as_str()
+                };
+                let trigger = reminder.trigger_at_ms;
+                if self
+                    .store
+                    .is_reminder_sent(claim_key, reminder.version, trigger)?
+                {
+                    return Ok(());
+                }
+                let Some(current) = self
+                    .cal
+                    .due_reminders(0, false)
+                    .await?
+                    .into_iter()
+                    .find(|item| item.key == reminder.key && item.version == reminder.version)
+                else {
+                    return Ok(());
+                };
+                let start = format_ms_in_tz(current.start_at_ms, &self.cfg.timezone);
+                let location = current
+                    .location
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(|place| format!(" · 📍{place}"))
+                    .unwrap_or_default();
+                let message = if current.kind == "todo" {
+                    format!("⏰ 待办到期：{}\n🕒 {start}", current.title)
+                } else {
+                    let remaining =
+                        ((current.start_at_ms - now_ms() + 59_999) / 60_000).max(0);
+                    format!(
+                        "⏰ {remaining} 分钟后开始：{}\n🕒 {start}{location}",
+                        current.title
+                    )
+                };
+                primary.send_text(&chat_id, &message).await?;
+                self.store
+                    .mark_reminder_sent(claim_key, reminder.version, trigger)?;
+            }
             MainEvent::ReminderDue {
                 event,
                 trigger_at_ms,
                 lead_minutes: _,
             } => {
+                let _rem_guard = self.reminder_delivery_lock.lock().await;
+                let primary = self.channels.primary();
                 anyhow::ensure!(
-                    self.channel.is_enabled(),
+                    primary.is_enabled(),
                     "outbound channel `{}` is disabled",
-                    self.channel.name()
+                    primary.name()
                 );
+                let claim_key = if event.rrule.is_some() {
+                    format!("{}:{}", event.id, event.start_at_ms)
+                } else {
+                    event.id.clone()
+                };
                 // Re-verify delivery status right before sending so a reminder claimed twice
                 // during >45s mailbox congestion is NEVER sent a second time!
                 if self
                     .store
-                    .is_reminder_sent(&event.id, event.version, trigger_at_ms)?
+                    .is_reminder_sent(&claim_key, event.version, trigger_at_ms)?
                 {
                     return Ok(());
                 }
-                if let Some(chat_id) = self.channel.default_chat_id() {
+                if let Some(chat_id) = primary.default_chat_id() {
                     // The range endpoint expands recurrence. A by-ID lookup can
                     // return the series master for every occurrence.
                     let occurrences = self
-                        .hub
-                        .list_calendar_events(
+                        .cal
+                        .list_events(
                             event.start_at_ms.saturating_sub(1),
                             event.start_at_ms.saturating_add(1),
                             Some(&["confirmed"]),
@@ -406,7 +633,7 @@ impl MainAgent {
                     }) else {
                         return Ok(());
                     };
-                    let now = crate::store::now_ms();
+                    let now = now_ms();
                     if now < trigger_at_ms || now > current.start_at_ms + 5 * 60_000 {
                         return Ok(());
                     }
@@ -423,10 +650,10 @@ impl MainAgent {
                         "⏰ {lead_minutes} 分钟后开始：{}\n🕒 {start_str}{loc_part}",
                         event.title
                     );
-                    self.channel.send_text(&chat_id, &msg).await?;
+                    primary.send_text(&chat_id, &msg).await?;
                     // CRASH SAFETY (`P1-5`): Mark reminder `'sent'` ONLY after channel delivery succeeded!
                     self.store
-                        .mark_reminder_sent(&event.id, event.version, trigger_at_ms)?;
+                        .mark_reminder_sent(&claim_key, event.version, trigger_at_ms)?;
                 }
             }
         }
@@ -434,11 +661,7 @@ impl MainAgent {
     }
 
     async fn deliver_outbox(&self, id: &str) -> Result<()> {
-        anyhow::ensure!(
-            self.channel.is_enabled(),
-            "outbound channel `{}` is disabled",
-            self.channel.name()
-        );
+        anyhow::ensure!(self.channels.any_enabled(), "no outbound channel enabled");
         const LEASE_MS: i64 = 90_000;
         let token = uuid::Uuid::new_v4().to_string();
         let Some(record) = self.store.claim_outbox(id, &token, LEASE_MS)? else {
@@ -474,12 +697,38 @@ impl MainAgent {
                     self.store.mark_outbound_delivery_sent(id)?;
                     return Ok(());
                 }
-                let Some(chat_id) = reply.chat_id.or_else(|| self.channel.default_chat_id()) else {
+                let ch = self.channels.resolve(reply.channel.as_deref());
+                anyhow::ensure!(
+                    ch.is_enabled(),
+                    "outbound channel `{}` is disabled",
+                    ch.name()
+                );
+                let Some(chat_id) = reply.chat_id.or_else(|| ch.default_chat_id()) else {
                     anyhow::bail!("no destination configured for pending text delivery");
                 };
-                self.channel
-                    .send_outbox_text(&chat_id, &reply.text, id)
-                    .await?;
+                if let Some(update_id) = reply.stopped_calendar_update {
+                    let ch_name = reply.channel.as_deref().unwrap_or(ch.name());
+                    let reschedule = self.store.bind_inbound_reschedule(ch_name, update_id)?;
+                    let unconfirmed = self
+                        .calendar_tool_for_channel(
+                            Arc::clone(&ch),
+                            Some(chat_id.clone()),
+                            reschedule,
+                            Some((ch_name, update_id)),
+                        )
+                        .reconcile_stopped(record.created_at_ms + 60_000)
+                        .await?;
+                    if unconfirmed {
+                        ch.send_outbox_text(
+                            &chat_id,
+                            "停止前发起的日程操作未能确认结果。请查看日历里的当前状态。",
+                            id,
+                        )
+                        .await?;
+                    }
+                    return self.store.mark_outbound_delivery_sent(id);
+                }
+                ch.send_outbox_text(&chat_id, &reply.text, id).await?;
                 if let Some(receipt) = &reply.briefing {
                     self.store.finish_briefing_delivery(id, receipt)?;
                 } else {
@@ -510,12 +759,19 @@ impl MainAgent {
             }
             return Ok(());
         }
+        let (ch, target_chat) = match origin_chat_id.as_deref().and_then(|s| s.split_once(':')) {
+            Some((prefix, raw_chat)) if self.channels.get(prefix).is_some() => (
+                self.channels.resolve(Some(prefix)),
+                Some(raw_chat.to_string()),
+            ),
+            _ => (self.channels.primary().clone(), origin_chat_id),
+        };
         anyhow::ensure!(
-            self.channel.is_enabled(),
+            ch.is_enabled(),
             "outbound channel `{}` is disabled",
-            self.channel.name()
+            ch.name()
         );
-        let Some(chat_id) = origin_chat_id.or_else(|| self.channel.default_chat_id()) else {
+        let Some(chat_id) = target_chat.or_else(|| ch.default_chat_id()) else {
             warn!(
                 task_id,
                 "no chat_id configured to deliver SubagentCompleted"
@@ -523,11 +779,11 @@ impl MainAgent {
             return Ok(());
         };
         for proposal in prepared {
-            if let Some(event) = proposal.for_delivery(&self.store, &self.hub).await?
+            if let Some(event) = proposal.for_delivery(&self.store, &self.cal).await?
                 && event.status == "tentative"
             {
                 self.card_router
-                    .send_tentative_proposal_card(self.channel.as_ref(), &chat_id, &event)
+                    .send_tentative_proposal_card(ch.as_ref(), &chat_id, &event)
                     .await?;
             }
         }
@@ -553,12 +809,18 @@ impl MainAgent {
             }
         };
 
-        self.deliver_background_text(delivery_id, &chat_id, &untrusted_payload, instruction)
-            .await?;
+        self.deliver_background_text_on_channel(
+            ch.as_ref(),
+            delivery_id,
+            &chat_id,
+            &untrusted_payload,
+            instruction,
+        )
+        .await?;
 
         for proposal in &proposals {
             self.card_router
-                .send_tentative_proposal_card(self.channel.as_ref(), &chat_id, proposal)
+                .send_tentative_proposal_card(ch.as_ref(), &chat_id, proposal)
                 .await?;
         }
 
@@ -568,22 +830,126 @@ impl MainAgent {
         Ok(())
     }
 
+    pub async fn deliver_worker_handoff(
+        &self,
+        channel: Option<&str>,
+        chat_id: Option<&str>,
+        payload: WorkerHandoffPayload,
+    ) -> Result<()> {
+        let ch = self.channels.resolve(channel);
+        anyhow::ensure!(
+            ch.is_enabled(),
+            "outbound channel `{}` is disabled",
+            ch.name()
+        );
+        let Some(target_chat) = chat_id.map(str::to_owned).or_else(|| ch.default_chat_id()) else {
+            warn!(
+                hook = %payload.hook_name,
+                run_id = %payload.run_id,
+                "no chat_id configured to deliver WorkerHandoff"
+            );
+            return Ok(());
+        };
+        if payload.is_circuit_breaker_alert {
+            let msg = format!(
+                "⚠️ 监控脚本 `{}` 连续失败已触发熔断：\n{}",
+                payload.hook_name, payload.summary
+            );
+            ch.send_text(&target_chat, &msg).await?;
+            return Ok(());
+        }
+        #[derive(Serialize, Deserialize, Default)]
+        struct HandoffProgress {
+            text: String,
+            text_sent: bool,
+            #[serde(default)]
+            cards_sent: Vec<String>,
+            done: bool,
+        }
+        let progress_key = (!payload.run_id.is_empty())
+            .then(|| format!("worker_handoff_progress:{}", payload.run_id));
+        let mut progress = match progress_key
+            .as_deref()
+            .and_then(|k| self.store.get_kv(k).ok().flatten())
+            .and_then(|raw| serde_json::from_str::<HandoffProgress>(&raw).ok())
+        {
+            Some(p) if p.done => return Ok(()),
+            Some(p) => p,
+            None => {
+                let logical_key = format!("{}:{target_chat}", ch.name());
+                let session_key = self.store.current_active_session_key(&logical_key)?;
+                let untrusted = format!(
+                    "hook: {}\nrun_id: {}\nsummary:\n{}",
+                    payload.hook_name, payload.run_id, payload.summary
+                );
+                let text = self
+                    .render_background_report(
+                        &session_key,
+                        &untrusted,
+                        "请把上述后台自动探测并核实后的要点用自然简短的人话转告用户；如果有待确认日程提案，确认按钮卡会紧跟着自动发出。",
+                    )
+                    .await?;
+                let p = HandoffProgress {
+                    text,
+                    text_sent: false,
+                    cards_sent: Vec::new(),
+                    done: false,
+                };
+                if let Some(ref k) = progress_key {
+                    self.store.set_kv(k, &serde_json::to_string(&p)?)?;
+                }
+                p
+            }
+        };
+        if !progress.text_sent {
+            if !progress.text.is_empty() {
+                ch.send_text(&target_chat, &progress.text).await?;
+            }
+            progress.text_sent = true;
+            if let Some(ref k) = progress_key {
+                self.store.set_kv(k, &serde_json::to_string(&progress)?)?;
+            }
+        }
+        for proposal in &payload.created_proposals {
+            if proposal.status == "tentative" && !progress.cards_sent.contains(&proposal.id) {
+                self.card_router
+                    .send_tentative_proposal_card(ch.as_ref(), &target_chat, proposal)
+                    .await?;
+                progress.cards_sent.push(proposal.id.clone());
+                if let Some(ref k) = progress_key {
+                    self.store.set_kv(k, &serde_json::to_string(&progress)?)?;
+                }
+            }
+        }
+        progress.done = true;
+        if let Some(ref k) = progress_key {
+            self.store.set_kv(k, &serde_json::to_string(&progress)?)?;
+        }
+        if !payload.run_id.is_empty() {
+            let _ = self
+                .store
+                .update_hook_run_worker_outcome(&payload.run_id, "handed_off");
+        }
+        Ok(())
+    }
+
     async fn notify_patrol(
         &self,
         delivery_id: Option<&str>,
         report: StoredPatrolEscalation,
     ) -> Result<()> {
+        let ch = self.channels.primary();
         anyhow::ensure!(
-            self.channel.is_enabled(),
+            ch.is_enabled(),
             "outbound channel `{}` is disabled",
-            self.channel.name()
+            ch.name()
         );
         let StoredPatrolEscalation {
             run_id,
             trigger_kind,
             payload,
         } = report;
-        let Some(chat_id) = self.channel.default_chat_id() else {
+        let Some(chat_id) = ch.default_chat_id() else {
             warn!(
                 run_id,
                 "no default_chat_id configured to deliver PatrolEscalation"
@@ -593,7 +959,8 @@ impl MainAgent {
         let payload_json = serde_json::to_string_pretty(&payload)?;
         let untrusted_data = format!("trigger: {trigger_kind}\nfindings:\n{payload_json}");
 
-        self.deliver_background_text(
+        self.deliver_background_text_on_channel(
+            ch.as_ref(),
             delivery_id,
             &chat_id,
             &untrusted_data,
@@ -604,7 +971,7 @@ impl MainAgent {
         for tentative in &payload.created_tentative_events {
             if let Err(err) = self
                 .card_router
-                .send_tentative_proposal_card(self.channel.as_ref(), &chat_id, tentative)
+                .send_tentative_proposal_card(ch.as_ref(), &chat_id, tentative)
                 .await
             {
                 delivery_error.get_or_insert(err);
@@ -615,10 +982,10 @@ impl MainAgent {
             let dedup_key = format!("{run_id}:conflict:{idx}");
             if let Err(err) = self
                 .card_router
-                .send_conflict_update_card(self.channel.as_ref(), &chat_id, &dedup_key, conflict)
+                .send_conflict_update_card(ch.as_ref(), &chat_id, &dedup_key, conflict)
                 .await
             {
-                if crate::hub_client::hub_status(&err)
+                if http_status(&err)
                     .is_some_and(|s| matches!(s.as_u16(), 404 | 410))
                 {
                     warn!(event_id = %conflict.existing_event_id, "conflict target was removed before delivery");
@@ -638,20 +1005,22 @@ impl MainAgent {
         Ok(())
     }
 
-    async fn deliver_background_text(
+    async fn deliver_background_text_on_channel(
         &self,
+        ch: &dyn Channel,
         delivery_id: Option<&str>,
         chat_id: &str,
         untrusted: &str,
         instruction: &str,
     ) -> Result<()> {
-        let session_key = format!("{}:{chat_id}", self.channel.name());
+        let logical_key = format!("{}:{chat_id}", ch.name());
+        let session_key = self.store.current_active_session_key(&logical_key)?;
         let Some(id) = delivery_id else {
             let text = self
                 .render_background_report(&session_key, untrusted, instruction)
                 .await?;
             if !text.is_empty() {
-                self.channel.send_text(chat_id, &text).await?;
+                ch.send_text(chat_id, &text).await?;
             }
             return Ok(());
         };
@@ -664,7 +1033,7 @@ impl MainAgent {
             }
         };
         if !sent && !text.is_empty() {
-            self.channel.send_outbox_text(chat_id, &text, id).await?;
+            ch.send_outbox_text(chat_id, &text, id).await?;
             self.store.mark_outbox_report_text_sent(id)?;
         }
         Ok(())
@@ -677,27 +1046,63 @@ impl MainAgent {
         origin_chat_id: Option<String>,
         user_input: &str,
     ) -> Result<String> {
-        let (input, reply) = self
-            .converse_user_turn_inner(session_key, origin_chat_id, user_input, None, None)
+        let (ch_name, ch) = match session_key.split_once(':') {
+            Some((prefix, _)) if self.channels.get(prefix).is_some() => {
+                let c = self.channels.resolve(Some(prefix));
+                (prefix.to_string(), c)
+            }
+            _ => {
+                let c = Arc::clone(self.channels.primary());
+                (c.name().to_string(), c)
+            }
+        };
+        let (active_key, input, reply) = self
+            .converse_user_turn_inner(
+                &ch_name,
+                &ch,
+                session_key,
+                origin_chat_id,
+                user_input,
+                None,
+                None,
+            )
             .await?;
         self.store
-            .complete_chat_turn(session_key, &input, &reply, "", None, None)?;
+            .complete_chat_turn(&active_key, &input, &reply, "", None, None)?;
+        self.store
+            .touch_session_activity(session_key, &active_key, now_ms())?;
         Ok(reply)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn converse_user_turn_inner(
         &self,
+        channel_name: &str,
+        channel_impl: &Arc<dyn Channel>,
         session_key: &str,
         origin_chat_id: Option<String>,
         user_input: &str,
         pending_reschedule: Option<PendingReschedule>,
         inbound: Option<(&str, i64)>,
-    ) -> Result<(String, String)> {
+    ) -> Result<(String, String, String)> {
         let _turn = self.subagents.memory().begin_user_turn();
+        let idle_ms = i64::try_from(
+            self.cfg
+                .models
+                .main
+                .session_idle_rotation_secs
+                .saturating_mul(1000),
+        )
+        .unwrap_or(i64::MAX);
+        let session = self
+            .store
+            .resolve_or_rotate_session(session_key, now_ms(), idle_ms)?;
+        let active_key = session.active_session_key.clone();
+
         let history_limit = self.cfg.models.main.max_history_messages.max(4);
         let past_turns = self
             .store
-            .load_recent_chat_turns(session_key, history_limit)?;
+            .load_recent_chat_turns(&active_key, history_limit)?;
         let rig_history: Vec<Message> = past_turns
             .into_iter()
             .map(|(role, content)| {
@@ -710,6 +1115,11 @@ impl MainAgent {
             .collect();
 
         let model = self.models.main_model()?;
+        let chat_ref = origin_chat_id
+            .as_deref()
+            .unwrap_or_else(|| session_key.split_once(':').map_or(session_key, |(_, id)| id));
+        let reasoning =
+            resolve_session_reasoning(&self.store, &self.models, channel_name, chat_ref, &model)?;
         // Keep `preamble` (and registered tool schemas) 100% static across turns so provider
         // prefix KV-caching hits across `preamble + tools + prior history`!
         let mut preamble = self
@@ -722,6 +1132,7 @@ impl MainAgent {
         self.subagents
             .skills()
             .append_catalog(&mut preamble, "main");
+        preamble = preamble.replace("calendar_quick_act", "cal");
         let stamped_user_input = stamp_user_turn(&self.cfg.timezone, user_input);
 
         let max_turns = self.cfg.models.main.max_tool_turns.max(2);
@@ -731,66 +1142,111 @@ impl MainAgent {
             .dynamic_tools_for("main", user_input)
             .await;
 
-        let builder = AgentBuilder::new(model.clone())
+        let mut builder = AgentBuilder::new(model.clone())
             .name("aumn-main-assistant")
             .preamble(preamble)
             .temperature(self.cfg.models.main.temperature)
             .on_unsupported(OnUnsupported::Ignore)
             .default_max_turns(max_turns);
-        let builder = if let Some(request) = &pending_reschedule {
-            builder.context(format!(
+        if let Some(carryover) = &session.carryover_summary {
+            builder = builder.context(carryover.clone());
+        }
+        if let Some(request) = &pending_reschedule {
+            builder = builder.context(format!(
                 "应用状态。用户刚从日程卡片选择了改期，目标 ID 为 {}。仅当本轮用户亲自给出明确的新时间时，使用此 ID 执行改期。否则按本轮用户实际要求回复。",
                 serde_json::to_string(&request.event_id)?
-            ))
-        } else {
-            builder
-        };
-        let calendar = CalendarQuickActTool {
-            hub: self.hub.clone(),
-            timezone: self.cfg.timezone.clone(),
-            card_router: Arc::clone(&self.card_router),
-            channel: Arc::clone(&self.channel),
-            origin_chat_id: origin_chat_id.clone(),
-            write_lock: Arc::new(tokio::sync::Mutex::new(())),
-            inbound: inbound
-                .map(|(channel, id)| (self.store.clone(), format!("inbound:{channel}:{id}"))),
-            pending_reschedule: pending_reschedule.map(|request| (self.store.clone(), request)),
-        };
-        let agent = self
-            .with_main_reasoning(builder)
-            .tool(DispatchSubagentTool {
-                runtime: Arc::clone(&self.subagents),
-                origin_chat_id: origin_chat_id.clone(),
+            ));
+        }
+
+        let calendar = self.calendar_tool_for_channel(
+            Arc::clone(channel_impl),
+            origin_chat_id.clone(),
+            pending_reschedule,
+            inbound,
+        );
+        let unlock_handle = Arc::new(Mutex::new(None));
+        struct ClearUnlockSlot(Arc<Mutex<Option<rig_agent::tool::server::ToolServerHandle>>>);
+        impl Drop for ClearUnlockSlot {
+            fn drop(&mut self) {
+                *self.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+        }
+        let mut restored_skill_tools = Vec::new();
+        for item in &session.unlocked_tools {
+            match self
+                .subagents
+                .skills()
+                .build_dynamic_tool_for_role(&item.skill_name, &item.tool_name, "main")
+            {
+                Ok(tool) => restored_skill_tools.push(tool),
+                Err(err) => warn!(
+                    skill = %item.skill_name,
+                    tool = %item.tool_name,
+                    %err,
+                    "could not restore unlocked skill tool"
+                ),
+            }
+        }
+        let subagent_origin = origin_chat_id.as_ref().map(|cid| {
+            if cid.contains(':') {
+                cid.clone()
+            } else {
+                format!("{channel_name}:{cid}")
+            }
+        });
+
+        let agent = Self::with_reasoning(builder, reasoning)
+            // Fixed 11-tool resident order for prefix KV-caching
+            .tool(ShellTool {
+                policy: Arc::clone(&self.workspace),
+                store: Some(self.store.clone()),
             })
-            .tool(ManageSubagentsTool {
-                runtime: Arc::clone(&self.subagents),
+            .tool(ReadTool {
+                policy: Arc::clone(&self.workspace),
             })
-            .tool(calendar.clone())
-            .tool(ManageWatchRuleTool {
-                store: self.store.clone(),
-                hub: self.hub.clone(),
+            .tool(WriteTool {
+                policy: Arc::clone(&self.workspace),
+                store: Some(self.store.clone()),
+            })
+            .tool(EditTool {
+                policy: Arc::clone(&self.workspace),
+                store: Some(self.store.clone()),
+            })
+            .tool(CalTool(calendar.clone()))
+            .tool(InboxTool {
+                inbox: self.inbox.clone(),
+                consumer_id: self.cfg.hub.consumer_id.clone(),
+            })
+            .tool(MemoryTool {
+                memory: Arc::clone(self.subagents.memory()),
             })
             .tool(LoadSkillTool {
                 registry: Arc::clone(self.subagents.skills()),
                 caller_role: "main",
+                unlock_sink: Some(SkillUnlockSink {
+                    store: self.store.clone(),
+                    logical_session_key: session_key.to_string(),
+                    active_session_key: active_key.clone(),
+                    handle: Arc::clone(&unlock_handle),
+                }),
             })
-            .tool(MemorySearchTool {
-                memory: Arc::clone(self.subagents.memory()),
+            .tool(DispatchSubagentTool {
+                runtime: Arc::clone(&self.subagents),
+                origin_chat_id: subagent_origin,
             })
-            .tool(MemoryReadTool {
-                memory: Arc::clone(self.subagents.memory()),
+            .tool(ManageSubagentsTool {
+                runtime: Arc::clone(&self.subagents),
             })
-            .tool(InspectSubagentRunTool {
+            .tool(ManageHooksTool {
                 store: self.store.clone(),
-            })
-            .tool(InspectRepoStatusTool {
-                policy: Arc::clone(&self.inspect),
-            })
-            .tool(InspectFileSliceTool {
-                policy: Arc::clone(&self.inspect),
+                runner: Arc::clone(&self.hook_runner),
             })
             .dynamic_tools(mcp_tools)
+            .dynamic_tools(restored_skill_tools)
             .build();
+        *unlock_handle.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(agent.tool_server_handle().clone());
+        let _clear_unlock = ClearUnlockSlot(Arc::clone(&unlock_handle));
 
         if let Some((channel, id)) = inbound {
             calendar.reconcile_pending().await?;
@@ -809,7 +1265,7 @@ impl MainAgent {
                 }
                 reply.push_str(&receipts.join("\n"));
             }
-            return Ok((input, reply));
+            return Ok((active_key, input, reply));
         }
         let resp = agent
             .prompt(Message::user(&stamped_user_input))
@@ -817,7 +1273,26 @@ impl MainAgent {
             .run()
             .await
             .context("MainAgent Rig completion failed")?;
-        Ok((stamped_user_input, resp.output().trim().to_owned()))
+        Ok((active_key, stamped_user_input, resp.output().trim().to_owned()))
+    }
+
+    fn calendar_tool_for_channel(
+        &self,
+        channel: Arc<dyn Channel>,
+        chat_id: Option<String>,
+        pending_reschedule: Option<PendingReschedule>,
+        inbound: Option<(&str, i64)>,
+    ) -> CalendarQuickActTool {
+        CalendarQuickActTool {
+            cal: self.cal.clone(),
+            timezone: self.cfg.timezone.clone(),
+            card_router: Arc::clone(&self.card_router),
+            channel,
+            origin_chat_id: chat_id,
+            write_lock: Arc::new(tokio::sync::Mutex::new(())),
+            inbound: inbound.map(|(channel, id)| (self.store.clone(), channel.to_owned(), id)),
+            pending_reschedule: pending_reschedule.map(|request| (self.store.clone(), request)),
+        }
     }
 
     /// Untrusted background report renderer (`P1-1`):
@@ -866,7 +1341,7 @@ impl MainAgent {
             .temperature(self.cfg.models.main.temperature)
             .on_unsupported(OnUnsupported::Ignore)
             .default_max_turns(1);
-        let agent = self.with_main_reasoning(builder).build();
+        let agent = Self::with_reasoning(builder, self.models.main_reasoning()).build();
 
         let data = wrap_untrusted_background_data(untrusted_payload);
         let prompt = format!("{data}\n\n{task_instruction}");
@@ -881,8 +1356,8 @@ impl MainAgent {
         Ok(resp.output().trim().to_string())
     }
 
-    fn with_main_reasoning(&self, builder: AgentBuilder) -> AgentBuilder {
-        match self.models.main_reasoning() {
+    fn with_reasoning(builder: AgentBuilder, reasoning: Option<Reasoning>) -> AgentBuilder {
+        match reasoning {
             Some(reasoning) => builder.reasoning(reasoning),
             None => builder,
         }

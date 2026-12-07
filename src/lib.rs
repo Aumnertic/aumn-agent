@@ -1,8 +1,10 @@
+pub mod cal_client;
 pub mod channels;
 pub mod config;
 pub mod eval;
 pub mod gate;
-pub mod hub_client;
+pub mod hooks;
+pub mod inbox_client;
 pub mod mailbox;
 pub mod main_agent;
 pub mod mcp;
@@ -13,3 +15,4 @@ pub mod skills;
 pub mod store;
 pub mod subagents;
 pub mod tools;
+pub mod wakeup;

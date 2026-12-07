@@ -70,3 +70,80 @@
   - 在 `src/subagents/providers.rs` 实验基于 `rig-tungstenite` 的长连接会话及 `Effort::Low`，进一步压低前台闲聊首字延迟。
 - [ ] **与 `aumn-hub` 实机联调上线东京 `tokyo`**
   - 完成 `aumn-hub` 落地后接通本机 `/run/aumn-hub/hubd.sock` UDS 流，上线观察 72 小时真实账单与唤醒比。
+
+---
+
+## 6. 试用反馈（2026-12-06）
+
+- [x] **补齐主 Agent 的基础工具并提高工具循环上限**
+  - 给 `MainAgent` 补齐 `read`、`write`、`shell` 等基础工具，提高 `models.main.max_tool_turns`。让主 Agent 直接完成常规操作，复杂或耗时的任务再交给 workers。
+- [ ] **调整主 Agent 的系统提示词**
+  - `config/prompts/assistant.md` 的具体改法待进一步研究后确定。
+- [x] **调整 ACP 连接 Codex 时的权限模式**
+  - `acp_coder` 默认以 Full access 启动 `codex exec`，由 `auto_review` 处理审批请求。已用本机 Codex CLI 和模拟模型验证审批路径。
+- [x] **在 Telegram 显示「正在输入」状态**
+  - Agent 受理 Telegram 消息后发送 `typing` 状态，处理期间定期刷新，回复、失败或取消时停止。
+- [x] **用配对码初始化 Telegram 用户白名单**
+  - 配置 Bot Token 后，用户在 Telegram 私聊 Bot 发起配对。Bot 读取发起者的数字用户 ID（`message.from.id`），将与该 ID 关联的一次性配对码发到私聊。在本地输入并验证配对码后，自动把对应的数字 ID 写入 `channels.telegram.allowed_user_ids`。
+  - 私聊发 `/pair`，在同一配置下运行 `aumn-agent telegram pair` 输入 5 分钟内有效的配对码。运行中的 Bot 会读取更新后的白名单。
+- [x] **在 Telegram Bot 菜单添加常用命令**
+  - `/thinking` 查看或调整主 Agent 的思考强度，所选档位在后续回合生效。
+  - `/stop` 强制停止当前对话中正在运行的 Agent 循环。即使 Agent 正忙，命令也要立即生效。
+  - `/skills` 列出可用 Skill 的名称和简短说明。
+
+---
+
+## 7. v0.3 架构升级设计（Muse 事件驱动内核 + Skill-First + 三服务解耦，2026-12-07 记录）
+
+> 核心演进方向：将消息收件箱（[aumn-hub](../aumn-hub/DESIGN.md)）与统一大日历/Todo（[aumn-cal](../aumn-cal/DESIGN.md)）彻底剥离为两个完全不知晓 Agent 存在的纯数据与工具服务（取消跨进程常驻 SSE 耦合）；`aumn-agent` 升级为 **Muse 式事件驱动唤醒内核 + 二八工具分层（高频底座极薄原生工具 + 低频工作流 Skill/Shell CLI）+ 4h 空闲会话轮转**。
+
+### 7.1 三服务边界与接口三形态
+
+- [x] **解耦 `aumn-hub` 与新建独立服务 `aumn-cal`**
+  - `aumn-hub`（`~/projects/Self/aumn-hub`）：收敛为纯消息聚合网关（各路 Webhook 幂等入库 + `jieba-rs` FTS5 + 游标记录，移除原设计的日历表与 SSE 流）。
+  - `aumn-cal`（`~/projects/Self/aumn-cal`）：独立统一大日历 & 个人 Todo 服务（本地 `cal.db` 为唯一事实源，服务内后台自闭环双向同步 Google Calendar 与 Google Tasks，提供 `.ics` 订阅）。
+  - **统一接口三形态**：两个服务均暴露 **① 本机 UDS / HTTP REST**、**② 同二进制薄 CLI（`--json`）**、**③ `/mcp` 端点**。
+    - `aumn-agent` 主脑**不挂载它们的 MCP**（防止后端重启/离线造成动态 `tools/list` 变化而打穿 Prefix Cache），而是通过**极薄编译期固定原生工具**直调本机 UDS/REST；
+    - Bash Hooks 与 Codex 沙箱直接调同二进制 CLI；
+    - `/mcp` 专供桌面端 Claude Code / Antigravity 等外部客户端零配置直连。
+
+### 7.2 Muse 式事件驱动唤醒内核（替代硬编码 SSE `hub_client` + `patrol` + `gate`）
+
+- [x] **持久化事件队列（`wakeup_events`）+ 防抖与优先级调度器**
+  - 所有唤醒来源（Telegram 用户发话、定时任务、Hook 触发、后台子代理完工 Handoff）先落盘写入 SQLite `wakeup_events` 表，保证进程重启/崩溃零丢事件；
+  - 调度器对短时间窗口内的连续同类事件做合并防抖（Debounce / Coalesce），并按优先级（实时对话 / 紧急唤醒 vs 常规批处理 / 夜间静音窗）启动 Agent Turn。
+- [x] **自编写 Bash `HookRunner`（`$AUMN_HOOK_RUNTIME` 契约）**
+  - 每个 Hook 由 **`一段 Bash 轮询脚本 + poll_interval_secs + 唤醒后 prompt`**（及可选过期时间、Worker 权限档位）组成；
+  - 运行时通过环境变量注入 `source "$AUMN_HOOK_RUNTIME"`，内置专属持久化状态文件路径 `$AUMN_HOOK_STATE_FILE` 及两个终结函数：
+    - `wake "<summary>" "<json_payload>"`
+    - `silent "<reason>" "<json_meta>"`
+  - 结果经独立文件句柄回传以彻底隔离 `stdout/stderr` 杂音；**每次运行必须以 `wake` 或 `silent` 二选一结尾**，未调用、非零退出或超时均记为 Hook 故障（连续失败自动熔断/告警）；
+  - **三级唤醒漏斗**：
+    1. **Bash Hook（0 Token）**：高频探针检查条件（如调 `aumn-hub` / `aumn-cal` CLI 或外部接口），无事 `silent` 直接结束；
+    2. **后台 Codex Worker（`$0` 订阅池）**：`wake` 载荷落盘入队后，先拉起受控 Worker 按该 Hook 的 `prompt` 核实上下文与去重处理；若判定不重要/水聊则静默结束；
+    3. **前台 Gemini 主脑**：仅当 Worker 产出有效 Handoff 时才唤醒主脑，转换成自然人话或确认卡片推 Telegram。
+  - 提供 `manage_hooks` 工具，支持 Agent 按口头吩咐自行编写、注册、启停监控 Hook；将原钉钉 `@我` 破窗、25m 群聊巡检、日程临期提醒（以及博客新评论等扩展盯梢）统一迁移为 Hooks。
+
+### 7.3 二八工具分层、Skill-First 与渐进式工具披露
+
+- [x] **20% 高频核心本能 ➔ 编译期固定常驻工具（免加载 Skill，1 跳秒回）**
+  - 常驻工具集严格精简并保持固定顺序：
+    1. 基础操作：`shell`、`read`、`write` / `edit`（承接 §6.1）；
+    2. 个人高频底座极薄原生工具：`cal`（日程 + Todo 快查快改，直连 `aumn-cal` 并联动 TG 确认卡片）、`inbox`（消息检索与上下文，直连 `aumn-hub`）、`memory`（长期记忆检索）；
+    3. 编排与演进：`load_skill`、`dispatch_subagent` / `manage_subagents`、`manage_hooks`。
+  - 日常问日程/Todo/消息无需多走一轮 `load_skill`，聊天历史不掺杂说明文档，且即使后端服务重启也绝不抖动 `Tools` 前缀缓存与 `GeminiLiveWs` 会话。
+- [x] **80% 低频领域工作流 ➔ `Skill + Shell CLI` 优先**
+  - 如 Cloudflare（`cf` CLI）、服务器运维（`rex` CLI）、博客发布、代码仓排障等全部封装为 `skills/<name>/SKILL.md`；
+  - 按需 `load_skill` 读取规程后直接用 `shell` 执行对应 CLI——主脑、进程内 Worker 与 `acp_coder`（Codex 沙箱）零连接器共享同一套 CLI，且不改变 `Tools` 定义前缀。
+- [x] **渐进式工具披露扩展（只追加不卸载）+ 全局去重工具表**
+  - 针对极少数无法做成纯 CLI 的特殊结构化工具，扩展 Skill 支持附带工具定义；
+  - 运行时维护会话级全局有序工具表（按工具名去重）：`load_skill` 解锁新工具时**仅在列表末尾追加（Append-only，会话内绝不卸载）**，依托 `turn.rs` 每拍 `advertise_tools` 实现同回合原地可用，避免反复增删引发缓存抖动。
+- [x] **4h 空闲会话自动轮转（重置工具表与上下文）**
+  - 默认距上一轮对话超过 **4 小时**（此时云端大模型隐式 KV Prefix Cache 已自然过期，切换缓存损失为 0）自动开启新会话（轮转 `session_key`），将活跃工具列表重置回极简常驻基础集，并附带简短上轮衔接摘要防止跨时段追问断片。
+- [x] **`CardRouter` 泛化与清理重型 `hub_client.rs`**
+  - 将 TG 0-Token 内联按钮回调解耦为基于 `agent.db` 本地记录的受控动作执行（保留 `<10ms` 确认/改期/忽略/撤回体验），移除旧版 900 行 SSE 流式 `hub_client.rs`。
+
+### 7.4 多通道交互抽象（`Channel` 多端接入预留）
+
+- [x] **收敛通道无关的 `Channel` 抽象，后续平滑扩展 Slack / 飞书 / 微信**
+  - 将当前 `MainAgent` 中残留的 Telegram 专属控制与卡片细节进一步下沉到通道适配层，使入站统一投递持久化 `wakeup_events`（携带 `(channel, chat_id)` 路由源），出站按通道能力声明自适应降级（如 Telegram / Slack / 飞书渲染原生交互按钮卡片，无原生按钮通道如微信自动降级为编号快捷回复匹配），确保多通道并行在线时核心内核零改动。

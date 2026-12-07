@@ -1,6 +1,8 @@
 # aumn-agent 个人异步助理架构设计（DESIGN.md）
 
-> **一句话定位**：独立运行在东京主力机（`tokyo`）上的异步个人助理守护进程——作为 [aumn-hub](../aumn-hub/DESIGN.md)（收件箱与大日历底座）的下游智能客户端，采用**基于 `Rig` 的异构双脑架构（Gemini 主脑说人话派单 + 自研原生子代理运行时吃 GPT 订阅免费池干苦力）**与**双速主动感知机制（单向 SSE 秒级破窗 + 25m 心跳批巡检）**，通过可插拔 IM 通道（一期 Telegram Bot，二期 QQ/微信）协同日常。
+> **一句话定位**：独立运行在东京主力机（`tokyo`）上的异步个人助理守护进程——采用**基于 `Rig` 的异构双脑架构（Gemini 主脑说人话派单 + 自研原生子代理运行时吃 GPT 订阅免费池干苦力）**，通过可插拔 IM 通道（一期 Telegram Bot，二期 QQ/微信）协同日常。
+>
+> **v0.3 演进说明（2026-12-07 定稿，待实施）**：本文第 1~5 节记录当前已落地的 v0.2 实现；下一阶段 v0.3 将升级为 **Muse 式事件驱动唤醒内核（持久化事件队列 + `$AUMN_HOOK_RUNTIME` 自编写 Bash Hooks + Worker 核实 Handoff）+ Skill-First（二八工具分层 / 渐进式只追加工具 / 4h 空闲会话刷新）**，并将上游底座拆分为纯消息收件箱 [aumn-hub](../aumn-hub/DESIGN.md) 与独立统一大日历/Todo 服务 [aumn-cal](../aumn-cal/DESIGN.md)（取消跨进程 SSE 耦合）。完整 v0.3 改造规格见 [TODO.md §7](TODO.md)。
 
 ---
 
