@@ -1,5 +1,6 @@
 use super::*;
-use crate::hub_client::{CalendarEvent, HubClient, ProposalCalendarRequest, hub_status};
+use crate::cal_client::{CalClient, CalendarEvent, ProposalCalendarRequest};
+use crate::inbox_client::http_status;
 use crate::mailbox::SubagentOutcome;
 use crate::subagents::StoredSubagentCompletion;
 
@@ -26,15 +27,15 @@ impl WorkerProposal {
         })
     }
 
-    pub(crate) async fn resolve(self, store: &Store, hub: &HubClient) -> Result<CalendarEvent> {
+    pub(crate) async fn resolve(self, store: &Store, cal: &CalClient) -> Result<CalendarEvent> {
         if let Some(event) = self.event {
             return Ok(event);
         }
-        // Hub deduplicates proposals on (source, external_id). Both the external ID and
+        // aumn-cal deduplicates proposals on (source, external_id). Both the external ID and
         // the HTTP key come from the prepared request, including after a process restart.
-        let result = hub
+        let result = cal
             .with_write_key(&self.key)
-            .propose_calendar_event(&self.request)
+            .propose_event(&self.request)
             .await;
         if let Err(error) = &result
             && rejected_proposal(error)
@@ -50,13 +51,13 @@ impl WorkerProposal {
     pub(crate) async fn for_delivery(
         self,
         store: &Store,
-        hub: &HubClient,
+        cal: &CalClient,
     ) -> Result<Option<CalendarEvent>> {
         if self.event.is_none()
             && let Some(external_id) = self.request.external_id.as_deref()
         {
-            let events = hub
-                .list_calendar_events(
+            let events = cal
+                .list_events(
                     self.request.start_at_ms,
                     self.request.end_at_ms.saturating_add(1),
                     None,
@@ -68,10 +69,10 @@ impl WorkerProposal {
                 return self.save_event(store, event).map(Some);
             }
         }
-        match self.resolve(store, hub).await {
+        match self.resolve(store, cal).await {
             Ok(event) => Ok(Some(event)),
             Err(err) if rejected_proposal(&err) => {
-                tracing::warn!(%err, "Hub rejected a pending worker proposal");
+                tracing::warn!(%err, "aumn-cal rejected a pending worker proposal");
                 Ok(None)
             }
             Err(err) => Err(err),
@@ -90,7 +91,7 @@ impl WorkerProposal {
 
 fn rejected_proposal(error: &anyhow::Error) -> bool {
     matches!(
-        hub_status(error).map(|status| status.as_u16()),
+        http_status(error).map(|status| status.as_u16()),
         Some(400 | 413 | 422)
     )
 }

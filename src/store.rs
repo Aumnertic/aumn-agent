@@ -9,7 +9,18 @@ use uuid::Uuid;
 
 use crate::mailbox::BriefingKind;
 
+mod hooks;
+mod sessions;
+mod telegram;
+mod wakeup;
 mod worker;
+pub use hooks::{HookRecord, HookRunRecord, HookUpsert};
+pub use sessions::{ChatSessionState, UnlockedSkillTool};
+pub(crate) use telegram::{KV_TG_OFFSET, STOPPED_CALENDAR_OUTBOX_PREFIX};
+pub use wakeup::{
+    NewWakeupEvent, PRIORITY_OUTBOX, PRIORITY_ROUTINE_HOOK, PRIORITY_TIMER_TASK,
+    PRIORITY_URGENT_HOOK, PRIORITY_USER_CHAT, PRIORITY_WORKER_HANDOFF, WakeupEventRecord,
+};
 
 const MIGRATION_0001: &str = include_str!("../migrations/0001_init.sql");
 pub(crate) const MIGRATION_0002: &str = include_str!("../migrations/0002_memory_fts.sql");
@@ -18,13 +29,17 @@ const MIGRATION_0004: &str = include_str!("../migrations/0004_legacy_v3_repair.s
 const MIGRATION_0005: &str = include_str!("../migrations/0005_delivery_recovery.sql");
 const MIGRATION_0006: &str = include_str!("../migrations/0006_chat_delivery.sql");
 const MIGRATION_0007: &str = include_str!("../migrations/0007_worker_proposals.sql");
-const SCHEMA_VERSION: i64 = 7;
+const MIGRATION_0008: &str = include_str!("../migrations/0008_telegram_pairing.sql");
+const MIGRATION_0009: &str = include_str!("../migrations/0009_v03_muse_kernel.sql");
+const SCHEMA_VERSION: i64 = 9;
 
 #[derive(Clone)]
 pub struct Store {
     conn: Arc<Mutex<Connection>>,
     path: Option<Arc<PathBuf>>,
     inbound_progress: Arc<tokio::sync::Notify>,
+    telegram_stop: Arc<tokio::sync::Notify>,
+    wakeup_notify: Arc<tokio::sync::Notify>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -321,6 +336,12 @@ impl Store {
             if version < 7 {
                 tx.execute_batch(MIGRATION_0007)?;
             }
+            if version < 8 {
+                tx.execute_batch(MIGRATION_0008)?;
+            }
+            if version < 9 {
+                tx.execute_batch(MIGRATION_0009)?;
+            }
             if version < SCHEMA_VERSION {
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             }
@@ -331,6 +352,8 @@ impl Store {
             conn: Arc::new(Mutex::new(conn)),
             path: None,
             inbound_progress: Arc::new(tokio::sync::Notify::new()),
+            telegram_stop: Arc::new(tokio::sync::Notify::new()),
+            wakeup_notify: Arc::new(tokio::sync::Notify::new()),
         })
     }
 
@@ -1484,16 +1507,21 @@ impl Store {
     // ---- Inbound Updates (Crash-Safe Telegram Queue) ----
 
     pub fn enqueue_inbound_update(&self, rec: &InboundUpdateRecord) -> Result<bool> {
-        let conn = self.lock();
+        Self::insert_inbound_update(&self.lock(), rec)
+    }
+
+    fn insert_inbound_update(conn: &Connection, rec: &InboundUpdateRecord) -> Result<bool> {
+        let private_pair = rec.channel == "telegram" && rec.kind == "private_pair";
+        let kind = if private_pair { "message" } else { &rec.kind };
         let inserted = conn.execute(
             "INSERT OR IGNORE INTO inbound_updates (
                 channel, update_id, kind, chat_id, user_id, callback_id,
-                payload_text, status, claimed_at_ms, created_at_ms, updated_at_ms
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9, ?10)",
+                payload_text, status, claimed_at_ms, created_at_ms, updated_at_ms, telegram_private_pair
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9, ?10, ?11)",
             params![
                 rec.channel,
                 rec.update_id,
-                rec.kind,
+                kind,
                 rec.chat_id,
                 rec.user_id,
                 rec.callback_id,
@@ -1501,60 +1529,10 @@ impl Store {
                 rec.status,
                 rec.created_at_ms,
                 rec.updated_at_ms,
+                private_pair,
             ],
         )?;
         Ok(inserted > 0)
-    }
-
-    /// Atomically persists authorized inbound updates AND advances the channel offset KV in one
-    /// SQLite transaction so a crash can never leave an update stored without its offset (or vice versa).
-    pub fn stage_inbound_updates_with_offset(
-        &self,
-        records: &[InboundUpdateRecord],
-        offset_key: &str,
-        next_offset: i64,
-    ) -> Result<usize> {
-        let mut conn = self.lock();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut inserted_count = 0usize;
-        for rec in records {
-            let inserted = tx.execute(
-                "INSERT OR IGNORE INTO inbound_updates (
-                    channel, update_id, kind, chat_id, user_id, callback_id,
-                    payload_text, status, claimed_at_ms, created_at_ms, updated_at_ms
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9, ?10)",
-                params![
-                    rec.channel,
-                    rec.update_id,
-                    rec.kind,
-                    rec.chat_id,
-                    rec.user_id,
-                    rec.callback_id,
-                    rec.payload_text,
-                    rec.status,
-                    rec.created_at_ms,
-                    rec.updated_at_ms,
-                ],
-            )?;
-            if inserted > 0 {
-                inserted_count += 1;
-            }
-        }
-        let now = now_ms();
-        tx.execute(
-            "INSERT INTO runtime_kv (key, value_json, updated_at_ms)
-             VALUES (?1, ?2, ?3)
-             ON CONFLICT(key) DO UPDATE SET
-               value_json = CASE
-                 WHEN CAST(excluded.value_json AS INTEGER) > COALESCE(CAST(runtime_kv.value_json AS INTEGER), 0)
-                 THEN excluded.value_json
-                 ELSE runtime_kv.value_json
-               END,
-               updated_at_ms = excluded.updated_at_ms",
-            params![offset_key, next_offset.to_string(), now],
-        )?;
-        tx.commit()?;
-        Ok(inserted_count)
     }
 
     pub fn reset_inbound_update_claims(&self, channel: &str) -> Result<()> {
@@ -1575,7 +1553,8 @@ impl Store {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let pending = {
             let mut stmt = tx.prepare(
-                "SELECT channel, update_id, kind, chat_id, user_id, callback_id,
+                "SELECT channel, update_id, CASE WHEN telegram_private_pair THEN 'private_pair' ELSE kind END,
+                        chat_id, user_id, callback_id,
                         payload_text, status, created_at_ms, updated_at_ms
                  FROM inbound_updates AS i
                  WHERE channel = ?1 AND status = 'pending' AND claimed_at_ms IS NULL AND retry_after_ms <= ?2
@@ -1695,7 +1674,8 @@ impl Store {
                     SELECT 1 FROM inbound_tool_results AS receipt
                     WHERE receipt.operation_key IN (
                         substr(req.operation_key,1,length(req.operation_key)-8),
-                        substr(req.operation_key,1,length(req.operation_key)-8) || ':rejected'
+                        substr(req.operation_key,1,length(req.operation_key)-8) || ':rejected',
+                        substr(req.operation_key,1,length(req.operation_key)-8) || ':stop_unconfirmed'
                     )
                  ))",
             [format!("inbound:{channel}:{id}:calendar:*:request")],
@@ -1754,6 +1734,26 @@ impl Store {
         Ok(())
     }
 
+    pub(crate) fn prepare_inbound_calendar_write(
+        &self,
+        channel: &str,
+        update_id: i64,
+        key: &str,
+        value: &impl Serialize,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            self.lock().execute(
+                "INSERT INTO inbound_tool_results(operation_key,result_json)
+                 SELECT ?3,?4 WHERE EXISTS(
+                    SELECT 1 FROM inbound_updates WHERE channel=?1 AND update_id=?2 AND status='pending'
+                 )",
+                params![channel, update_id, key, serde_json::to_string(value)?],
+            )? == 1,
+            "inbound update is no longer pending"
+        );
+        Ok(())
+    }
+
     pub fn is_inbound_update_pending(&self, channel: &str, update_id: i64) -> Result<bool> {
         Ok(self.lock().query_row(
             "SELECT EXISTS (
@@ -1784,7 +1784,8 @@ impl Store {
     pub fn list_pending_inbound_updates(&self, channel: &str) -> Result<Vec<InboundUpdateRecord>> {
         let conn = self.lock();
         let mut stmt = conn.prepare(
-            "SELECT channel, update_id, kind, chat_id, user_id, callback_id,
+            "SELECT channel, update_id, CASE WHEN telegram_private_pair THEN 'private_pair' ELSE kind END,
+                    chat_id, user_id, callback_id,
                     payload_text, status, created_at_ms, updated_at_ms
              FROM inbound_updates
              WHERE channel = ?1 AND status = 'pending'
@@ -1960,6 +1961,41 @@ impl Store {
         .map_err(Into::into)
     }
 
+    pub fn list_recent_channel_cards_for_chat(
+        &self,
+        channel: &str,
+        chat_id: &str,
+        limit: usize,
+    ) -> Result<Vec<ChannelCard>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT card_id, channel, chat_id, message_id, card_kind,
+                    target_id, target_version, payload_json, status, created_at_ms, updated_at_ms
+             FROM channel_cards
+             WHERE channel = ?1 AND chat_id = ?2 AND message_id != ''
+               AND status IN ('open', 'confirmed', 'dismissed')
+             ORDER BY updated_at_ms DESC, rowid DESC
+             LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![channel, chat_id, limit as i64], |row| {
+            Ok(ChannelCard {
+                card_id: row.get(0)?,
+                channel: row.get(1)?,
+                chat_id: row.get(2)?,
+                message_id: row.get(3)?,
+                card_kind: row.get(4)?,
+                target_id: row.get(5)?,
+                target_version: row.get(6)?,
+                payload_json: row.get(7)?,
+                status: row.get(8)?,
+                created_at_ms: row.get(9)?,
+                updated_at_ms: row.get(10)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
     pub fn update_channel_card_status(
         &self,
         card_id: &str,
@@ -2006,6 +2042,38 @@ impl Store {
                 params![card_id, status, payload_json, now_ms()],
             )?;
         }
+        Ok(())
+    }
+
+    pub(crate) fn dismiss_calendar_card(
+        &self,
+        card_id: &str,
+        version: i64,
+        payload_json: &str,
+        source: &str,
+        title: &str,
+    ) -> Result<()> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let now = now_ms();
+        let updated = tx.execute(
+            "UPDATE channel_cards
+             SET status='dismissed', target_version=?2, payload_json=?3, updated_at_ms=?4
+             WHERE card_id=?1 AND status='open'",
+            params![card_id, version, payload_json, now],
+        )?;
+        anyhow::ensure!(updated == 1, "calendar card is no longer open");
+        tx.execute(
+            "INSERT INTO dismissed_clues (source, pattern_summary, sample_title, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                source,
+                format!("用户忽略了同类日程线索：{title}"),
+                title,
+                now
+            ],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -2490,7 +2558,30 @@ impl Store {
     }
 
     pub fn set_kv(&self, key: &str, value_json: &str) -> Result<()> {
+        Self::set_kv_in(&self.lock(), key, value_json)
+    }
+
+    pub fn delete_kv(&self, key: &str) -> Result<()> {
+        self.lock()
+            .execute("DELETE FROM runtime_kv WHERE key = ?1", params![key])?;
+        Ok(())
+    }
+
+    pub fn list_kv_prefix(&self, prefix: &str) -> Result<Vec<(String, String)>> {
         let conn = self.lock();
+        let prefix_len = prefix.chars().count() as i64;
+        let mut stmt = conn.prepare(
+            "SELECT key, value_json FROM runtime_kv WHERE SUBSTR(key, 1, ?1) = ?2 ORDER BY key ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![prefix_len, prefix], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    fn set_kv_in(conn: &Connection, key: &str, value_json: &str) -> Result<()> {
         conn.execute(
             "INSERT INTO runtime_kv (key, value_json, updated_at_ms)
              VALUES (?1, ?2, ?3)
