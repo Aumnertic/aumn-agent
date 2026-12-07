@@ -1,14 +1,85 @@
 use std::sync::Arc;
 
-use anyhow::Context;
+use anyhow::{Context, bail};
 use rig_core::tool::{Tool, ToolContext, args_schema};
 use schemars::JsonSchema;
 use serde::Deserialize;
+use serde_json::Value;
 
 use crate::memory::indexer::{SearchHit, SearchScope};
 use crate::memory::{MemoryReadResult, MemorySystem};
 
 use super::AgentToolError;
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct MemoryArgs {
+    /// Operation: "search" or "read".
+    pub op: String,
+    #[serde(default)]
+    pub query: Option<String>,
+    /// Scope for search: all, daily, people, projects or core.
+    #[serde(default)]
+    pub scope: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    /// Relative Markdown path inside the memory repo for "read".
+    #[serde(default)]
+    pub rel_path: Option<String>,
+    #[serde(default)]
+    pub start_line: Option<usize>,
+    #[serde(default)]
+    pub end_line: Option<usize>,
+}
+
+#[derive(Clone)]
+pub struct MemoryTool {
+    pub memory: Arc<MemorySystem>,
+}
+
+impl Tool for MemoryTool {
+    const NAME: &'static str = "memory";
+    type Args = MemoryArgs;
+    type Output = Value;
+    type Error = AgentToolError;
+
+    fn description(&self) -> String {
+        "Read-only long-term Markdown memory tool. Operations: search (query/scope/limit) and read (rel_path/start_line/end_line)."
+            .into()
+    }
+
+    fn parameters(&self) -> Value {
+        args_schema::<Self::Args>()
+    }
+
+    async fn call(
+        &self,
+        _context: &mut ToolContext,
+        args: Self::Args,
+    ) -> Result<Self::Output, Self::Error> {
+        let memory = Arc::clone(&self.memory);
+        Ok(tokio::task::spawn_blocking(move || match args.op.as_str() {
+            "search" => {
+                let query = args.query.as_deref().context("query is required for search")?;
+                let scope = SearchScope::parse(args.scope.as_deref().unwrap_or("all"))?;
+                let hits = memory.indexer.search(query, scope, args.limit)?;
+                Ok::<_, anyhow::Error>(serde_json::to_value(hits)?)
+            }
+            "read" => {
+                let rel_path = args
+                    .rel_path
+                    .as_deref()
+                    .context("rel_path is required for read")?;
+                let slice = memory
+                    .repo
+                    .read_lines(rel_path, args.start_line, args.end_line)?;
+                Ok(serde_json::to_value(slice)?)
+            }
+            other => bail!("unsupported memory op `{other}`"),
+        })
+        .await
+        .context("memory tool failed")??)
+    }
+}
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct MemorySearchArgs {

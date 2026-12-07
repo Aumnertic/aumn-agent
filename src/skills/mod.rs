@@ -1,20 +1,52 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
-use rig_core::tool::{Tool, ToolContext, args_schema};
+use rig_agent::tool::server::ToolServerHandle;
+use rig_core::message::ToolName;
+use rig_core::tool::{DynamicTool, Tool, ToolContext, ToolExecutionError, ToolOutput, args_schema};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use tokio::io::AsyncWriteExt;
+use tokio::process::Command;
 use tracing::warn;
 
 use crate::config::SkillsConfig;
+use crate::store::{Store, UnlockedSkillTool, now_ms};
 use crate::tools::AgentToolError;
+use crate::tools::workspace::ProcessGroupKillGuard;
 
 const FRONTMATTER_MAX_BYTES: u64 = 64 * 1024;
+const SKILL_TOOL_MAX_OUTPUT_BYTES: usize = 64 * 1024;
+const RESIDENT_TOOL_NAMES: &[&str] = &[
+    "shell",
+    "read",
+    "write",
+    "edit",
+    "cal",
+    "inbox",
+    "memory",
+    "load_skill",
+    "dispatch_subagent",
+    "manage_subagents",
+    "manage_hooks",
+];
+const STRIPPED_SKILL_ENV_KEYS: &[&str] = &[
+    "GEMINI_API_KEY",
+    "TELEGRAM_BOT_TOKEN",
+    "OPENAI_API_KEY",
+    "CODEX_API_KEY",
+    "AUMN_CAL_TOKEN",
+    "CLOUDFLARE_API_TOKEN",
+    "CF_API_TOKEN",
+    "ANTHROPIC_API_KEY",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -43,11 +75,23 @@ fn default_roles() -> Vec<SkillRole> {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct SkillToolSpec {
+    pub name: String,
+    pub description: String,
+    pub parameters: serde_json::Value,
+    pub script: String,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct SkillFrontmatter {
     pub name: String,
     pub description: String,
     #[serde(default = "default_roles")]
     pub allowed_roles: Vec<SkillRole>,
+    #[serde(default)]
+    pub tools: Vec<SkillToolSpec>,
 }
 
 impl SkillFrontmatter {
@@ -100,6 +144,9 @@ impl SkillRegistry {
                 let skill_path = file_in_skill(&dir, Path::new("SKILL.md"))?;
                 let mut file = BufReader::new(File::open(&skill_path)?);
                 let frontmatter = read_frontmatter(&mut file, name)?;
+                for tool in &frontmatter.tools {
+                    file_in_skill(&dir, Path::new(&tool.script))?;
+                }
                 Ok::<_, anyhow::Error>(Some(SkillSummary {
                     frontmatter,
                     skill_path: dir.join("SKILL.md"),
@@ -107,6 +154,23 @@ impl SkillRegistry {
             })();
             match result {
                 Ok(Some(skill)) => {
+                    let existing_tools: BTreeSet<&str> = registry
+                        .skills
+                        .values()
+                        .flat_map(|s| s.frontmatter.tools.iter().map(|t| t.name.as_str()))
+                        .collect();
+                    if skill
+                        .frontmatter
+                        .tools
+                        .iter()
+                        .any(|t| existing_tools.contains(t.name.as_str()))
+                    {
+                        warn!(
+                            skill = skill.frontmatter.name,
+                            "ignoring skill with duplicate tool name"
+                        );
+                        continue;
+                    }
                     registry
                         .skills
                         .insert(skill.frontmatter.name.clone(), skill);
@@ -125,21 +189,21 @@ impl SkillRegistry {
     }
 
     pub fn render_catalog_for_role(&self, role: &str) -> Option<String> {
-        let mut entries = String::new();
-        for skill in self.for_role(role) {
-            let _ = writeln!(
-                entries,
-                "- {}: {}",
-                skill.frontmatter.name,
-                description_summary(&skill.frontmatter.description)
-            );
-        }
+        let entries = skill_summaries(self.for_role(role));
         if entries.is_empty() {
             return None;
         }
         Some(format!(
             "<available_skills>\n需要执行匹配下列场景的任务时，先调用 `load_skill` 读取完整操作规程：\n{entries}</available_skills>"
         ))
+    }
+
+    pub fn list_available(&self) -> String {
+        skill_summaries(
+            self.skills
+                .values()
+                .filter(|skill| !skill.frontmatter.allowed_roles.is_empty()),
+        )
     }
 
     pub(crate) fn append_catalog(&self, preamble: &mut String, role: &str) {
@@ -194,7 +258,11 @@ impl SkillRegistry {
         let mut reader = BufReader::new(File::open(&skill_file)?);
         let frontmatter = read_frontmatter(&mut reader, &args.name)?;
         ensure!(frontmatter.permits(caller_role), "{}", not_permitted());
+        for tool in &frontmatter.tools {
+            file_in_skill(dir, Path::new(&tool.script))?;
+        }
 
+        let is_primary_load = args.reference_path.is_none();
         let (content, companion_files) = if let Some(reference) = &args.reference_path {
             let path = file_in_skill(dir, Path::new(reference))?;
             if path == skill_file {
@@ -211,12 +279,162 @@ impl SkillRegistry {
             companions.sort_unstable();
             (read_utf8_prefix(reader, self.max_read_bytes)?, companions)
         };
+        let unlocked_tools = if is_primary_load {
+            frontmatter
+                .tools
+                .iter()
+                .map(|tool| tool.name.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
         Ok(LoadedSkill {
             name: frontmatter.name,
             description: frontmatter.description,
             content,
             companion_files,
+            unlocked_tools,
         })
+    }
+
+    pub fn build_dynamic_tool_for_role(
+        &self,
+        skill_name: &str,
+        tool_name: &str,
+        caller_role: &str,
+    ) -> Result<DynamicTool> {
+        let skill = self
+            .skills
+            .get(skill_name)
+            .with_context(|| format!("skill `{skill_name}` is not registered"))?;
+        ensure!(
+            skill.frontmatter.permits(caller_role),
+            "skill `{skill_name}` is not allowed for role `{caller_role}`"
+        );
+        self.build_dynamic_tool(skill_name, tool_name)
+    }
+
+    pub fn build_dynamic_tool(&self, skill_name: &str, tool_name: &str) -> Result<DynamicTool> {
+        let skill = self
+            .skills
+            .get(skill_name)
+            .with_context(|| format!("skill `{skill_name}` is not registered"))?;
+        let dir = skill
+            .skill_path
+            .parent()
+            .context("missing skill directory")?
+            .to_path_buf();
+        let spec = skill
+            .frontmatter
+            .tools
+            .iter()
+            .find(|tool| tool.name == tool_name)
+            .cloned()
+            .with_context(|| format!("tool `{tool_name}` is not declared by `{skill_name}`"))?;
+        let _ = file_in_skill(&dir, Path::new(&spec.script))?;
+        let rig_name = ToolName::new(&spec.name)?;
+        let script_rel = spec.script.clone();
+        let timeout = Duration::from_secs(spec.timeout_secs.unwrap_or(30).max(1));
+        let tool_label = spec.name.clone();
+        Ok(DynamicTool::new(
+            rig_name,
+            spec.description,
+            spec.parameters,
+            move |args| {
+                let dir = dir.clone();
+                let script_rel = script_rel.clone();
+                let tool_label = tool_label.clone();
+                Box::pin(async move {
+                    if !args.is_object() && !args.is_null() {
+                        return Err(ToolExecutionError::invalid_args(
+                            "skill tool arguments must be a JSON object",
+                        ));
+                    }
+                    let script_path = file_in_skill(&dir, Path::new(&script_rel))
+                        .map_err(|err| ToolExecutionError::refused(err.to_string()))?;
+                    let args_json = serde_json::to_string(&args)
+                        .map_err(|err| ToolExecutionError::invalid_args(err.to_string()))?;
+                    let ext = script_path
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or_default()
+                        .to_ascii_lowercase();
+                    let mut cmd = match ext.as_str() {
+                        "sh" | "bash" => {
+                            let mut c = Command::new("bash");
+                            c.arg(&script_path);
+                            c
+                        }
+                        "py" => {
+                            let mut c = Command::new("python3");
+                            c.arg(&script_path);
+                            c
+                        }
+                        _ => Command::new(&script_path),
+                    };
+                    cmd.current_dir(&dir)
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped())
+                        .kill_on_drop(true)
+                        .env("SKILL_ARGS_JSON", &args_json);
+                    #[cfg(unix)]
+                    cmd.process_group(0);
+                    for key in STRIPPED_SKILL_ENV_KEYS {
+                        cmd.env_remove(key);
+                    }
+                    let mut child = cmd.spawn().map_err(|err| {
+                        ToolExecutionError::refused(format!(
+                            "failed to run skill tool `{tool_label}`: {err}"
+                        ))
+                    })?;
+                    let mut pg_guard = ProcessGroupKillGuard::new(child.id());
+                    let stdin_opt = child.stdin.take();
+                    let payload = args_json.into_bytes();
+                    let run_fut = async move {
+                        if let Some(mut stdin) = stdin_opt {
+                            let _ = stdin.write_all(&payload).await;
+                            let _ = stdin.shutdown().await;
+                        }
+                        child.wait_with_output().await
+                    };
+                    let output = tokio::time::timeout(timeout, run_fut)
+                        .await
+                        .map_err(|_| {
+                            pg_guard.kill_now();
+                            ToolExecutionError::refused(format!(
+                                "skill tool `{tool_label}` timed out after {}s",
+                                timeout.as_secs()
+                            ))
+                        })?
+                        .map_err(|err| {
+                            pg_guard.kill_now();
+                            ToolExecutionError::refused(format!(
+                                "skill tool `{tool_label}` failed: {err}"
+                            ))
+                        })?;
+                    pg_guard.disarm();
+                    if !output.status.success() {
+                        let stderr = String::from_utf8_lossy(&output.stderr);
+                        let snippet: String = stderr.trim().chars().take(500).collect();
+                        return Err(ToolExecutionError::refused(format!(
+                            "skill tool `{tool_label}` exited {}: {snippet}",
+                            output.status
+                        )));
+                    }
+                    let mut stdout_bytes = output.stdout;
+                    if stdout_bytes.len() > SKILL_TOOL_MAX_OUTPUT_BYTES {
+                        stdout_bytes.truncate(SKILL_TOOL_MAX_OUTPUT_BYTES);
+                    }
+                    let stdout_text = String::from_utf8_lossy(&stdout_bytes).trim().to_string();
+                    if let Ok(json_val) = serde_json::from_str::<serde_json::Value>(&stdout_text) {
+                        Ok(ToolOutput::json(json_val))
+                    } else {
+                        Ok(ToolOutput::text(stdout_text))
+                    }
+                })
+            },
+        ))
     }
 }
 
@@ -226,6 +444,19 @@ pub(crate) fn is_valid_slug(name: &str) -> bool {
     name.len() <= 64
         && bytes.next().is_some_and(valid_start)
         && bytes.all(|ch| valid_start(ch) || matches!(ch, b'_' | b'-'))
+}
+
+fn skill_summaries<'a>(skills: impl Iterator<Item = &'a SkillSummary>) -> String {
+    let mut entries = String::new();
+    for skill in skills {
+        let _ = writeln!(
+            entries,
+            "- {}: {}",
+            skill.frontmatter.name,
+            description_summary(&skill.frontmatter.description)
+        );
+    }
+    entries
 }
 
 fn description_summary(description: &str) -> String {
@@ -264,6 +495,34 @@ fn read_frontmatter(reader: &mut impl BufRead, expected_name: &str) -> Result<Sk
         !frontmatter.description.trim().is_empty(),
         "empty skill description: {expected_name}"
     );
+    let mut seen_tools = BTreeSet::new();
+    for tool in &frontmatter.tools {
+        ensure!(
+            is_valid_slug(&tool.name),
+            "invalid skill tool name `{}` in `{expected_name}`",
+            tool.name
+        );
+        ensure!(
+            !RESIDENT_TOOL_NAMES.contains(&tool.name.as_str()),
+            "skill tool `{}` in `{expected_name}` conflicts with a resident tool",
+            tool.name
+        );
+        ensure!(
+            seen_tools.insert(tool.name.as_str()),
+            "duplicate skill tool `{}` in `{expected_name}`",
+            tool.name
+        );
+        ensure!(
+            !tool.description.trim().is_empty(),
+            "empty description for skill tool `{}`",
+            tool.name
+        );
+        ensure!(
+            tool.parameters.is_object(),
+            "parameters for skill tool `{}` must be a JSON Schema object",
+            tool.name
+        );
+    }
     Ok(frontmatter)
 }
 
@@ -332,12 +591,23 @@ pub struct LoadedSkill {
     pub description: String,
     pub content: String,
     pub companion_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unlocked_tools: Vec<String>,
+}
+
+#[derive(Clone)]
+pub struct SkillUnlockSink {
+    pub store: Store,
+    pub logical_session_key: String,
+    pub active_session_key: String,
+    pub handle: Arc<Mutex<Option<ToolServerHandle>>>,
 }
 
 #[derive(Clone)]
 pub struct LoadSkillTool {
     pub registry: Arc<SkillRegistry>,
     pub caller_role: &'static str,
+    pub unlock_sink: Option<SkillUnlockSink>,
 }
 
 impl Tool for LoadSkillTool {
@@ -361,10 +631,70 @@ impl Tool for LoadSkillTool {
     ) -> Result<Self::Output, Self::Error> {
         let registry = Arc::clone(&self.registry);
         let role = self.caller_role;
-        Ok(
-            tokio::task::spawn_blocking(move || registry.load(role, &args))
-                .await
-                .context("skill reader failed")??,
-        )
+        let is_primary = args.reference_path.is_none();
+        let loaded = tokio::task::spawn_blocking(move || registry.load(role, &args))
+            .await
+            .context("skill reader failed")??;
+
+        if is_primary
+            && !loaded.unlocked_tools.is_empty()
+            && let Some(sink) = self.unlock_sink.clone()
+        {
+            let skill_name = loaded.name.clone();
+            let to_unlock: Vec<UnlockedSkillTool> = loaded
+                .unlocked_tools
+                .iter()
+                .map(|tool_name| UnlockedSkillTool {
+                    skill_name: skill_name.clone(),
+                    tool_name: tool_name.clone(),
+                })
+                .collect();
+            let newly_added = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<String>> {
+                let before: BTreeSet<String> = sink
+                    .store
+                    .get_chat_session(&sink.logical_session_key)?
+                    .filter(|s| s.active_session_key == sink.active_session_key)
+                    .map(|s| {
+                        s.unlocked_tools
+                            .into_iter()
+                            .map(|t| t.tool_name)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let after = sink.store.append_session_unlocked_tools(
+                    &sink.logical_session_key,
+                    &sink.active_session_key,
+                    &to_unlock,
+                )?;
+                let _ = sink.store.touch_session_activity(
+                    &sink.logical_session_key,
+                    &sink.active_session_key,
+                    now_ms(),
+                );
+                Ok(after
+                    .into_iter()
+                    .filter(|t| {
+                        t.skill_name == skill_name && !before.contains(&t.tool_name)
+                    })
+                    .map(|t| t.tool_name)
+                    .collect())
+            })
+            .await
+            .context("skill unlock persistence failed")??;
+
+            if !newly_added.is_empty()
+                && let Some(handle) = self
+                    .unlock_sink
+                    .as_ref()
+                    .and_then(|s| s.handle.lock().unwrap_or_else(|e| e.into_inner()).clone())
+            {
+                for tool_name in newly_added {
+                    let dyn_tool = self.registry.build_dynamic_tool(&loaded.name, &tool_name)?;
+                    handle.add_dynamic_tool(dyn_tool);
+                }
+            }
+        }
+
+        Ok(loaded)
     }
 }

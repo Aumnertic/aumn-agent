@@ -7,8 +7,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{AgentToolError, format_ms_in_tz, parse_flexible_time_ms};
+use crate::cal_client::{CalClient, CalendarEvent, DirectCalendarRequest, PatchCalendarRequest};
 use crate::channels::{CardRouter, Channel};
-use crate::hub_client::{CalendarEvent, DirectCalendarRequest, HubClient, PatchCalendarRequest};
+use crate::inbox_client::http_status;
 use crate::store::{PendingReschedule, Store, now_ms};
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -37,12 +38,12 @@ pub struct CalendarQuickActArgs {
 
 #[derive(Clone)]
 pub struct CalendarQuickActTool {
-    pub hub: HubClient,
+    pub cal: CalClient,
     pub timezone: String,
     pub card_router: Arc<CardRouter>,
     pub channel: Arc<dyn Channel>,
     pub origin_chat_id: Option<String>,
-    pub(crate) inbound: Option<(Store, String)>,
+    pub(crate) inbound: Option<(Store, String, i64)>,
     pub(crate) write_lock: Arc<tokio::sync::Mutex<()>>,
     pub(crate) pending_reschedule: Option<(Store, PendingReschedule)>,
 }
@@ -63,7 +64,7 @@ enum CalendarWrite {
 
 /// v5 rows contain just the wire request. New rows save the event we read and the
 /// conditional request together, before any bytes are sent to the Hub.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 enum CalendarRequestRecord {
     Prepared {
@@ -158,17 +159,17 @@ impl CalendarWrite {
         &recorded == intent
     }
 
-    async fn execute(&self, hub: &HubClient) -> Result<CalendarEvent> {
+    async fn execute(&self, cal: &CalClient) -> Result<CalendarEvent> {
         match self {
-            Self::Create(req) => hub.create_direct_calendar_event(req).await,
-            Self::Update(id, patch) => hub.patch_calendar_event(id, patch).await,
+            Self::Create(req) => cal.create_direct_event(req).await,
+            Self::Update(id, patch) => cal.patch_event(id, patch).await,
             Self::Transition {
                 id,
                 action,
                 version,
-            } => hub.transition_calendar_event(id, action, *version).await,
-            Self::Cancel(id) => hub.cancel_calendar_event(id, None).await,
-            Self::Restore(id) => hub.restore_calendar_event(id).await,
+            } => cal.transition_event(id, action, *version).await,
+            Self::Cancel(id) => cal.cancel_event(id, None).await,
+            Self::Restore(id) => cal.restore_event(id).await,
         }
     }
 
@@ -184,16 +185,16 @@ impl CalendarWrite {
 
     async fn find_applied(
         &self,
-        hub: &HubClient,
+        cal: &CalClient,
         key: &str,
         before: Option<&CalendarEvent>,
     ) -> Result<Option<CalendarEvent>> {
         match self {
             Self::Create(req) => {
-                let events = hub
-                    .list_calendar_events(req.start_at_ms, req.end_at_ms.saturating_add(1), None)
+                let events = cal
+                    .list_events(req.start_at_ms, req.end_at_ms.saturating_add(1), None)
                     .await?;
-                // The Hub's external_id uniqueness is scoped to a source. If a
+                // aumn-cal's external_id uniqueness is scoped to a source. If a
                 // feed also reused the key, let the keyed direct endpoint resolve it.
                 let mut matching = events
                     .into_iter()
@@ -216,14 +217,14 @@ impl CalendarWrite {
                 let Some(before) = before else {
                     return Ok(None);
                 };
-                let current = hub.get_calendar_event(id).await?;
+                let current = cal.get_event(id).await?;
                 Ok(patch.produced(before, &current).then_some(current))
             }
             Self::Transition { id, action, .. } if action == "cancel" => {
                 let Some(before) = before else {
                     return Ok(None);
                 };
-                let current = hub.get_calendar_event(id).await?;
+                let current = cal.get_event(id).await?;
                 let patch = PatchCalendarRequest {
                     status: Some("cancelled".into()),
                     ..Default::default()
@@ -236,15 +237,25 @@ impl CalendarWrite {
 }
 
 impl CalendarQuickActTool {
+    fn ensure_inbound_pending(&self) -> Result<()> {
+        if let Some((store, channel, id)) = &self.inbound {
+            anyhow::ensure!(
+                store.is_inbound_update_pending(channel, *id)?,
+                "inbound update is no longer pending"
+            );
+        }
+        Ok(())
+    }
+
     fn receipt<T: serde::de::DeserializeOwned>(&self, key: &str) -> Result<Option<T>> {
         match &self.inbound {
-            Some((store, _)) => store.tool_result(key),
+            Some((store, _, _)) => store.tool_result(key),
             None => Ok(None),
         }
     }
 
     fn save_receipt(&self, key: &str, value: &impl Serialize) -> Result<()> {
-        if let Some((store, _)) = &self.inbound {
+        if let Some((store, _, _)) = &self.inbound {
             store.save_tool_result(key, value)?;
         }
         Ok(())
@@ -261,7 +272,7 @@ impl CalendarQuickActTool {
                 None
             }
             CalendarWrite::Update(id, patch) => {
-                let current = self.hub.get_calendar_event(id).await?;
+                let current = self.cal.get_event(id).await?;
                 if (patch.start_at_ms.is_some() || patch.end_at_ms.is_some())
                     && let Some((_, request)) = &self.pending_reschedule
                 {
@@ -298,7 +309,7 @@ impl CalendarQuickActTool {
                 Some(Box::new(current))
             }
             CalendarWrite::Transition { id, version, .. } => {
-                let current = self.hub.get_calendar_event(id).await?;
+                let current = self.cal.get_event(id).await?;
                 *version = Some(current.version);
                 Some(Box::new(current))
             }
@@ -310,12 +321,39 @@ impl CalendarQuickActTool {
     }
 
     pub(crate) async fn reconcile_pending(&self) -> Result<Vec<String>> {
-        let Some((store, scope)) = &self.inbound else {
+        let Some((store, channel, id)) = &self.inbound else {
             return Ok(Vec::new());
         };
         let _guard = self.write_lock.lock().await;
         let mut corrections = Vec::new();
-        for (key, record) in store.calendar_requests::<CalendarRequestRecord>(scope)? {
+        let scope = format!("inbound:{channel}:{id}");
+        for (kv_key, raw) in store.list_kv_prefix(&format!("pending_todo_card:{scope}:"))? {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+                && let (Some(chat), Ok(todo)) = (
+                    val["chat_id"].as_str(),
+                    serde_json::from_value::<crate::cal_client::CalTodo>(val["todo"].clone()),
+                )
+            {
+                let op_key = kv_key
+                    .strip_prefix("pending_todo_card:")
+                    .unwrap_or(&kv_key);
+                if self.receipt::<serde_json::Value>(op_key)?.is_none() {
+                    let card = if todo.status == "tentative" {
+                        Some(
+                            self.card_router
+                                .send_tentative_todo_card(self.channel.as_ref(), chat, &todo)
+                                .await?,
+                        )
+                    } else {
+                        None
+                    };
+                    let out = serde_json::json!({"todo": todo, "confirmation_card_id": card});
+                    self.save_receipt(op_key, &out)?;
+                }
+                let _ = store.delete_kv(&kv_key);
+            }
+        }
+        for (key, record) in store.calendar_requests::<CalendarRequestRecord>(&scope)? {
             let rejected = format!("{key}:rejected");
             if self.receipt::<String>(&rejected)?.is_some() {
                 continue;
@@ -368,6 +406,60 @@ impl CalendarQuickActTool {
         Ok(corrections)
     }
 
+    /// Only read Hub state for a stopped turn. Keep uncertainty distinct from
+    /// a verified rejection when the Hub provides no matching receipt.
+    pub(crate) async fn reconcile_stopped(&self, wait_until_ms: i64) -> Result<bool> {
+        let Some((store, channel, id)) = &self.inbound else {
+            return Ok(false);
+        };
+        let scope = format!("inbound:{channel}:{id}");
+        let mut awaiting_result = false;
+        let mut unconfirmed = false;
+        for (key, record) in store.calendar_requests::<CalendarRequestRecord>(&scope)? {
+            let rejected = format!("{key}:rejected");
+            if self.receipt::<serde_json::Value>(&key)?.is_some()
+                || self.receipt::<String>(&rejected)?.is_some()
+            {
+                continue;
+            }
+            let unconfirmed_key = format!("{key}:stop_unconfirmed");
+            if self.receipt::<bool>(&unconfirmed_key)?.is_some() {
+                unconfirmed = true;
+                continue;
+            }
+            let event_key = format!("{key}:event");
+            let event = match self.receipt::<CalendarEvent>(&event_key)? {
+                Some(event) => Some(event),
+                None => {
+                    let (write, before) = record.parts();
+                    match write.find_applied(&self.cal, &key, before).await {
+                        Err(err)
+                            if http_status(&err)
+                                .is_some_and(|status| matches!(status.as_u16(), 404 | 410)) =>
+                        {
+                            None
+                        }
+                        result => result?,
+                    }
+                }
+            };
+            if let Some(event) = event {
+                self.save_receipt(&event_key, &event)?;
+                self.finish_applied_write(&key, &record, event).await?;
+            } else if now_ms() < wait_until_ms {
+                awaiting_result = true;
+            } else {
+                self.save_receipt(&unconfirmed_key, &true)?;
+                unconfirmed = true;
+            }
+        }
+        anyhow::ensure!(
+            !awaiting_result,
+            "waiting to verify calendar write after /stop"
+        );
+        Ok(unconfirmed)
+    }
+
     async fn resolve_event(
         &self,
         key: &str,
@@ -380,10 +472,10 @@ impl CalendarQuickActTool {
         }
         let (write, before) = record.parts();
         let recovered = if replay {
-            match write.find_applied(&self.hub, key, before).await {
+            match write.find_applied(&self.cal, key, before).await {
                 Err(err)
                     if !matches!(write, CalendarWrite::Create(_))
-                        && crate::hub_client::hub_status(&err)
+                        && http_status(&err)
                             .is_some_and(|s| matches!(s.as_u16(), 404 | 410)) =>
                 {
                     self.save_receipt(&format!("{key}:rejected"), &err.to_string())?;
@@ -394,34 +486,67 @@ impl CalendarQuickActTool {
         } else {
             None
         };
-        let event = match recovered {
-            Some(event) => event,
-            None => match write.execute(&self.hub.with_write_key(key)).await {
-                Ok(event) => event,
-                Err(err) => {
-                    let status = crate::hub_client::hub_status(&err);
-                    let ambiguous_conflict = matches!(write, CalendarWrite::Create(_))
-                        && status.is_some_and(|s| s.as_u16() == 409);
-                    if !ambiguous_conflict
-                        && status.is_some_and(|s| {
-                            s.is_client_error() && !matches!(s.as_u16(), 408 | 425 | 429)
-                        })
-                    {
-                        self.save_receipt(&format!("{key}:rejected"), &err.to_string())?;
-                        return Err(err);
-                    }
-                    let Some(event) = write.find_applied(&self.hub, key, before).await? else {
-                        return Err(err);
-                    };
-                    event
+        if let Some(event) = recovered {
+            self.save_receipt(&event_key, &event)?;
+            return Ok(event);
+        }
+        self.submit_write(key, record).await
+    }
+
+    async fn submit_write(
+        &self,
+        key: &str,
+        record: &CalendarRequestRecord,
+    ) -> Result<CalendarEvent> {
+        self.ensure_inbound_pending()?;
+        let (write, before) = record.parts();
+        let event = match write.execute(&self.cal.with_write_key(key)).await {
+            Ok(event) => event,
+            Err(err) => {
+                let status = http_status(&err);
+                let ambiguous_conflict = matches!(write, CalendarWrite::Create(_))
+                    && status.is_some_and(|s| s.as_u16() == 409);
+                if !ambiguous_conflict
+                    && status.is_some_and(|s| {
+                        s.is_client_error() && !matches!(s.as_u16(), 408 | 425 | 429)
+                    })
+                {
+                    self.save_receipt(&format!("{key}:rejected"), &err.to_string())?;
+                    return Err(err);
                 }
-            },
+                let Some(event) = write.find_applied(&self.cal, key, before).await? else {
+                    return Err(err);
+                };
+                event
+            }
         };
-        self.save_receipt(&event_key, &event)?;
+        self.save_receipt(&format!("{key}:event"), &event)?;
         Ok(event)
     }
 
     async fn finish_write(
+        &self,
+        key: &str,
+        record: &CalendarRequestRecord,
+        replay: bool,
+    ) -> Result<serde_json::Value> {
+        self.ensure_inbound_pending()?;
+        if self.inbound.is_some() {
+            // Once submitted, a calendar write and its undo-card receipt finish
+            // independently of the cancellable model loop.
+            let tool = self.clone();
+            let key = key.to_owned();
+            let record = record.clone();
+            return tokio::spawn(
+                async move { tool.finish_started_write(&key, &record, replay).await },
+            )
+            .await
+            .context("calendar write task exited")?;
+        }
+        self.finish_started_write(key, record, replay).await
+    }
+
+    async fn finish_started_write(
         &self,
         key: &str,
         record: &CalendarRequestRecord,
@@ -434,6 +559,15 @@ impl CalendarQuickActTool {
             bail!("{reason}");
         }
         let event = self.resolve_event(key, record, replay).await?;
+        self.finish_applied_write(key, record, event).await
+    }
+
+    async fn finish_applied_write(
+        &self,
+        key: &str,
+        record: &CalendarRequestRecord,
+        event: CalendarEvent,
+    ) -> Result<serde_json::Value> {
         let (write, _) = record.parts();
         let chat = self
             .origin_chat_id
@@ -504,8 +638,8 @@ impl Tool for CalendarQuickActTool {
                 None => from_ms + 7 * 86_400_000,
             };
             let events = self
-                .hub
-                .list_calendar_events(from_ms, to_ms, Some(&["confirmed", "tentative"]))
+                .cal
+                .list_events(from_ms, to_ms, Some(&["confirmed", "tentative"]))
                 .await?;
             return Ok(serde_json::json!({ "events": events }));
         }
@@ -513,20 +647,21 @@ impl Tool for CalendarQuickActTool {
         let _guard = self.write_lock.lock().await;
         let intent = CalendarWrite::from_args(args, &self.timezone)?;
         let mut key = match &self.inbound {
-            Some((_, scope)) => {
+            Some((_, channel, id)) => {
                 let fingerprint =
                     Sha256::digest(serde_json::to_vec(&intent).map_err(anyhow::Error::from)?);
-                format!("{scope}:calendar:{fingerprint:x}")
+                format!("inbound:{channel}:{id}:calendar:{fingerprint:x}")
             }
             None => format!("calendar:{}", uuid::Uuid::new_v4()),
         };
         let mut saved = self.receipt::<CalendarRequestRecord>(&format!("{key}:request"))?;
         if saved.is_none()
-            && let Some((store, scope)) = &self.inbound
+            && let Some((store, channel, id)) = &self.inbound
         {
             // Look up pre-upgrade requests by their persisted wire arguments.
             // Changing the timestamp spelling must not create a new external_id.
-            for (old_key, write) in store.calendar_requests::<CalendarRequestRecord>(scope)? {
+            let scope = format!("inbound:{channel}:{id}");
+            for (old_key, write) in store.calendar_requests::<CalendarRequestRecord>(&scope)? {
                 if let CalendarRequestRecord::Legacy(old_write) = &write
                     && old_write.matches_legacy_intent(&intent)
                 {
@@ -541,7 +676,14 @@ impl Tool for CalendarQuickActTool {
             Some(write) => write,
             None => {
                 let write = self.plan_write(intent, &key).await?;
-                self.save_receipt(&format!("{key}:request"), &write)?;
+                if let Some((store, channel, id)) = &self.inbound {
+                    store.prepare_inbound_calendar_write(
+                        channel,
+                        *id,
+                        &format!("{key}:request"),
+                        &write,
+                    )?;
+                }
                 write
             }
         };

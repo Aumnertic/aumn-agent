@@ -1,11 +1,19 @@
 use std::sync::Arc;
 
+mod cal;
+pub use cal::CalTool;
 mod calendar;
 pub use calendar::{CalendarQuickActArgs, CalendarQuickActTool};
 
+pub mod hooks;
+pub use hooks::ManageHooksTool;
+pub mod inbox;
+pub use inbox::InboxTool;
 pub mod inspect;
 mod memory;
-pub use memory::{MemoryReadArgs, MemoryReadTool, MemorySearchArgs, MemorySearchTool};
+pub use memory::{MemoryReadArgs, MemoryReadTool, MemorySearchArgs, MemorySearchTool, MemoryTool};
+pub mod workspace;
+pub use workspace::{EditTool, ReadTool, ShellTool, WorkspacePolicy, WriteTool};
 
 use anyhow::{Context, Result, bail};
 use rig_core::tool::{Tool, ToolContext, args_schema};
@@ -13,7 +21,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::hub_client::{HubClient, ProposalCalendarRequest};
+use crate::cal_client::{CalClient, ProposalCalendarRequest};
+use crate::inbox_client::InboxClient;
 use crate::store::{Store, now_ms};
 use crate::subagents::SubagentRuntime;
 
@@ -170,9 +179,9 @@ impl Tool for DispatchSubagentTool {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ManageSubagentsArgs {
-    /// Action: "list_running", "list_recent", or "cancel".
+    /// Action: "list_running", "list_recent", "inspect", or "cancel".
     pub action: String,
-    /// Required when action == "cancel".
+    /// Required when action is "cancel" or "inspect".
     #[serde(default)]
     pub task_id: Option<String>,
 }
@@ -189,7 +198,7 @@ impl Tool for ManageSubagentsTool {
     type Error = AgentToolError;
 
     fn description(&self) -> String {
-        "Inspect running/recent background subagent tasks or cancel a running subagent immediately by `task_id`."
+        "Inspect running/recent background subagent tasks, inspect a single run record, or cancel a running subagent immediately by `task_id`."
             .to_string()
     }
 
@@ -203,6 +212,14 @@ impl Tool for ManageSubagentsTool {
         args: Self::Args,
     ) -> std::result::Result<Self::Output, Self::Error> {
         match args.action.as_str() {
+            "inspect" => {
+                let tid = args
+                    .task_id
+                    .as_deref()
+                    .ok_or_else(|| AgentToolError("task_id is required for inspect".into()))?;
+                let inspected = self.runtime.inspect_task(tid)?;
+                Ok(serde_json::to_value(inspected).map_err(anyhow::Error::from)?)
+            }
             "cancel" => {
                 let tid = args
                     .task_id
@@ -250,7 +267,7 @@ pub struct ManageWatchRuleArgs {
 #[derive(Clone)]
 pub struct ManageWatchRuleTool {
     pub store: Store,
-    pub hub: HubClient,
+    pub inbox: InboxClient,
 }
 
 impl Tool for ManageWatchRuleTool {
@@ -316,10 +333,10 @@ impl Tool for ManageWatchRuleTool {
                 let cid = args.conversation_id.as_deref().ok_or_else(|| {
                     AgentToolError("conversation_id is required for set_policy".into())
                 })?;
-                let hub = operation
+                let inbox = operation
                     .as_deref()
-                    .map_or_else(|| self.hub.clone(), |key| self.hub.with_write_key(key));
-                let updated = hub
+                    .map_or_else(|| self.inbox.clone(), |key| self.inbox.with_write_key(key));
+                let updated = inbox
                     .patch_conversation_policy(src, cid, args.policy.as_deref(), None)
                     .await?;
                 Ok(serde_json::json!({ "updated_conversation": updated }))
@@ -349,7 +366,7 @@ pub struct InboxSearchArgs {
 
 #[derive(Clone)]
 pub struct InboxSearchTool {
-    pub hub: HubClient,
+    pub inbox: InboxClient,
 }
 
 impl Tool for InboxSearchTool {
@@ -374,11 +391,12 @@ impl Tool for InboxSearchTool {
     ) -> std::result::Result<Self::Output, Self::Error> {
         let limit = args.limit.unwrap_or(30).clamp(1, 100);
         let events = self
-            .hub
+            .inbox
             .search_inbox(
                 args.query.as_deref(),
                 args.source.as_deref(),
                 args.conversation_id.as_deref(),
+                None,
                 None,
                 None,
                 limit,
@@ -400,7 +418,7 @@ pub struct InboxContextArgs {
 
 #[derive(Clone)]
 pub struct InboxContextTool {
-    pub hub: HubClient,
+    pub inbox: InboxClient,
 }
 
 impl Tool for InboxContextTool {
@@ -425,7 +443,7 @@ impl Tool for InboxContextTool {
     ) -> std::result::Result<Self::Output, Self::Error> {
         let limit = args.limit.unwrap_or(25).clamp(1, 80);
         let events = self
-            .hub
+            .inbox
             .inbox_context(&args.source, &args.conversation_id, args.around_id, limit)
             .await?;
         Ok(serde_json::json!({ "count": events.len(), "events": events }))
@@ -440,7 +458,7 @@ pub struct CalendarQueryArgs {
 
 #[derive(Clone)]
 pub struct CalendarQueryTool {
-    pub hub: HubClient,
+    pub cal: CalClient,
     pub timezone: String,
 }
 
@@ -467,8 +485,8 @@ impl Tool for CalendarQueryTool {
         let from_ms = parse_flexible_time_ms(&args.from_time, &self.timezone)?;
         let to_ms = parse_flexible_time_ms(&args.to_time, &self.timezone)?;
         let events = self
-            .hub
-            .list_calendar_events(from_ms, to_ms, Some(&["confirmed", "tentative"]))
+            .cal
+            .list_events(from_ms, to_ms, Some(&["confirmed", "tentative"]))
             .await?;
         Ok(serde_json::json!({ "count": events.len(), "events": events }))
     }
@@ -497,7 +515,7 @@ pub struct CalendarProposeArgs {
 
 #[derive(Clone)]
 pub struct CalendarProposeTool {
-    pub hub: HubClient,
+    pub cal: CalClient,
     pub timezone: String,
     pub store: Store,
     pub task_id: String,
@@ -510,8 +528,8 @@ impl Tool for CalendarProposeTool {
     type Error = AgentToolError;
 
     fn description(&self) -> String {
-        "Create a `tentative` calendar proposal in aumn-hub (never overwrites `confirmed` events; \
-         the system automatically attaches an interactive TG approval card when your worker finishes)."
+        "Create a `tentative` calendar proposal in aumn-cal (never overwrites `confirmed` events; \
+         the system automatically attaches an interactive approval card when your worker finishes)."
             .to_string()
     }
 
@@ -551,7 +569,7 @@ impl Tool for CalendarProposeTool {
         let prepared = self
             .store
             .prepare_worker_proposal(&self.task_id, &key, &request)?;
-        let ev = prepared.resolve(&self.store, &self.hub).await?;
+        let ev = prepared.resolve(&self.store, &self.cal).await?;
         Ok(serde_json::json!({ "proposed_event": ev }))
     }
 }
