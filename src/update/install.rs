@@ -44,8 +44,12 @@ pub(super) struct Transaction<'a> {
 }
 
 pub(super) struct StagedFile<'a> {
-    dir: &'a File,
     file: File,
+    entry: StagedEntry<'a>,
+}
+
+struct StagedEntry<'a> {
+    dir: &'a File,
     name: String,
     moved: bool,
 }
@@ -135,8 +139,8 @@ impl Installation {
             Err(Errno::NOENT) => {
                 // Publish the lock with its final owner and mode even under a strict umask.
                 let mut staged = StagedFile::new(&self.dir, self.owner)?;
-                match staged.publish(LOCK) {
-                    Ok(()) => staged.file.try_clone()?,
+                match staged.entry.publish(LOCK) {
+                    Ok(()) => staged.file,
                     Err(Errno::EXIST) => open_entry(&self.dir, LOCK)?,
                     Err(error) => return Err(error.into()),
                 }
@@ -210,6 +214,9 @@ impl<'a> Transaction<'a> {
             .file
             .sync_all()
             .context("sync staged executable")?;
+        let StagedFile { file, mut entry } = candidate;
+        // Closing the writable descriptor before rename allows immediate execve of the new file.
+        drop(file);
 
         let backup = self.save_backup().context("save rollback backup")?;
         installation.verify_directory()?;
@@ -218,12 +225,12 @@ impl<'a> Transaction<'a> {
             .context("recheck executable before replacement")?;
         fs::renameat(
             &installation.dir,
-            candidate.name.as_str(),
+            entry.name.as_str(),
             &installation.dir,
             TARGET,
         )
         .context("atomically replace installed executable")?;
-        candidate.moved = true;
+        entry.moved = true;
         installation.sync_after_replace().with_context(|| {
             format!(
                 "已替换 {}，持久性未确认。备份 {}，SHA-256 {}",
@@ -243,7 +250,7 @@ impl<'a> Transaction<'a> {
             copy_and_hash(&mut self.old, &mut staged.file).context("copy old executable")?;
         let name = format!(".aumn-agent.previous.{digest}");
         staged.file.sync_all().context("sync rollback bytes")?;
-        match staged.publish(&name) {
+        match staged.entry.publish(&name) {
             Ok(()) => {}
             Err(Errno::EXIST) => {
                 let mut existing = open_entry(dir, &name).context("open existing backup")?;
@@ -280,10 +287,12 @@ impl<'a> StagedFile<'a> {
             Mode::from_raw_mode(PRIVATE_MODE),
         )?;
         let staged = Self {
-            dir,
             file: file.into(),
-            name,
-            moved: false,
+            entry: StagedEntry {
+                dir,
+                name,
+                moved: false,
+            },
         };
         owner.set(&staged.file, PRIVATE_MODE)?;
         Ok(staged)
@@ -312,7 +321,9 @@ impl<'a> StagedFile<'a> {
             .context("read complete ELF header")?;
         verify_elf_header(&header)
     }
+}
 
+impl StagedEntry<'_> {
     fn publish(&mut self, name: &str) -> rustix::io::Result<()> {
         fs::renameat_with(
             self.dir,
@@ -326,7 +337,7 @@ impl<'a> StagedFile<'a> {
     }
 }
 
-impl Drop for StagedFile<'_> {
+impl Drop for StagedEntry<'_> {
     fn drop(&mut self) {
         if !self.moved {
             let _ = fs::unlinkat(self.dir, self.name.as_str(), AtFlags::empty());
