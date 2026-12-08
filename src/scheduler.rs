@@ -74,8 +74,11 @@ impl Scheduler {
         let sched = Arc::clone(self);
         tokio::spawn(async move {
             // Immediate startup pass with `stale_after_ms = 0` so any `pending` reminder interrupted
-            // by a restart is immediately re-dispatched!
-            if let Err(err) = sched.check_due_reminders_with_stale(now_ms(), 0).await {
+            // by a restart is immediately re-dispatched! When hooks are enabled, startup reminder
+            // recovery is gated on `cal-reminders.enabled`.
+            if !sched.cfg.hooks.enabled
+                && let Err(err) = sched.check_due_reminders_with_stale(now_ms(), 0).await
+            {
                 warn!(?err, "initial startup reminder recovery error");
             }
 
@@ -109,7 +112,23 @@ impl Scheduler {
                 }
             });
         }
-        self.check_due_reminders(now_ms()).await?;
+        let now = now_ms();
+        if !self.cfg.hooks.enabled {
+            self.check_due_reminders(now).await?;
+        } else if self
+            .store
+            .get_hook("cal-reminders")?
+            .is_some_and(|hook| hook.enabled)
+        {
+            let cutoff = now - REMINDER_RETRY_STALE_MS;
+            if self.store.has_stale_reminder_claim(cutoff)? {
+                self.collect_due_reminders(now, |key, version, trigger| {
+                    self.store
+                        .reclaim_reminder(key, version, trigger, now, cutoff)
+                })
+                .await?;
+            }
+        }
         self.check_daily_briefings().await?;
         Ok(())
     }
@@ -124,6 +143,18 @@ impl Scheduler {
         current_ms: i64,
         stale_after_ms: i64,
     ) -> Result<usize> {
+        self.collect_due_reminders(current_ms, |key, version, trigger| {
+            self.store
+                .try_claim_reminder(key, version, trigger, current_ms, stale_after_ms)
+        })
+        .await
+    }
+
+    async fn collect_due_reminders(
+        &self,
+        current_ms: i64,
+        claim: impl Fn(&str, i64, i64) -> Result<bool>,
+    ) -> Result<usize> {
         let mut fired = 0usize;
         let mut only_default_leads = false;
         match self.cal.due_reminders(0, true).await {
@@ -136,13 +167,7 @@ impl Scheduler {
                         reminder.key.as_str()
                     };
                     if reminder.trigger_at_ms <= current_ms
-                        && self.store.try_claim_reminder(
-                            claim_key,
-                            reminder.version,
-                            reminder.trigger_at_ms,
-                            current_ms,
-                            stale_after_ms,
-                        )?
+                        && claim(claim_key, reminder.version, reminder.trigger_at_ms)?
                     {
                         self.mailbox_tx
                             .send(MainEvent::CalReminderDue { reminder })
@@ -188,13 +213,7 @@ impl Scheduler {
             for lead_min in leads {
                 let trigger_at_ms = ev.start_at_ms - lead_min * 60_000;
                 if current_ms >= trigger_at_ms && current_ms <= ev.start_at_ms + 5 * 60_000 {
-                    let claimed = self.store.try_claim_reminder(
-                        &claim_key,
-                        ev.version,
-                        trigger_at_ms,
-                        current_ms,
-                        stale_after_ms,
-                    )?;
+                    let claimed = claim(&claim_key, ev.version, trigger_at_ms)?;
                     if claimed {
                         let remaining_mins = ((ev.start_at_ms - current_ms) / 60_000).max(0);
                         self.mailbox_tx

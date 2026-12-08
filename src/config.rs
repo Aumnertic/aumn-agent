@@ -6,9 +6,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::mcp::policy::{McpApprovalMode, McpApprovalRule};
 
+pub mod home;
+use home::agent_home;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AgentConfig {
+    #[serde(skip)]
+    pub settings_path: Option<PathBuf>,
     pub timezone: String,
     pub db_path: PathBuf,
     pub prompts_dir: PathBuf,
@@ -31,10 +36,11 @@ pub struct AgentConfig {
 impl Default for AgentConfig {
     fn default() -> Self {
         Self {
+            settings_path: None,
             timezone: "Asia/Shanghai".to_string(),
-            db_path: PathBuf::from("./data/agent.db"),
-            prompts_dir: PathBuf::from("./config/prompts"),
-            style_guide_path: Some(PathBuf::from("../AUMNERTIC_STYLE.md")),
+            db_path: agent_home().join("data/agent.db"),
+            prompts_dir: agent_home().join("prompts"),
+            style_guide_path: Some(agent_home().join("AUMNERTIC_STYLE.md")),
             identity: IdentityConfig::default(),
             hub: HubConfig::default(),
             cal: CalConfig::default(),
@@ -64,7 +70,7 @@ impl Default for SkillsConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            dir: PathBuf::from("./skills"),
+            dir: agent_home().join("skills"),
             max_read_bytes: 64 * 1024,
         }
     }
@@ -86,7 +92,7 @@ impl Default for MemoryConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            repo_path: PathBuf::from("../aumn-memory"),
+            repo_path: agent_home().join("memory"),
             auto_git_commit: true,
             preamble_max_bytes: 6144,
             archivist_idle_secs: 600,
@@ -103,7 +109,24 @@ pub struct WorkspaceToolsConfig {
     pub shell_timeout_secs: u64,
     pub max_shell_timeout_secs: u64,
     pub max_output_bytes: usize,
-    pub allow_unrestricted_shell: bool,
+    pub main_mode: MainMode,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MainMode {
+    WorkspaceWrite,
+    #[default]
+    FullAccess,
+}
+
+impl MainMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::WorkspaceWrite => "workspace-write",
+            Self::FullAccess => "full-access",
+        }
+    }
 }
 
 impl Default for WorkspaceToolsConfig {
@@ -113,7 +136,7 @@ impl Default for WorkspaceToolsConfig {
             shell_timeout_secs: 30,
             max_shell_timeout_secs: 120,
             max_output_bytes: 32 * 1024,
-            allow_unrestricted_shell: false,
+            main_mode: MainMode::default(),
         }
     }
 }
@@ -132,7 +155,7 @@ impl Default for HooksConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            state_dir: PathBuf::from("./data/hooks"),
+            state_dir: agent_home().join("data/hooks"),
             script_timeout_secs: 15,
             max_consecutive_failures: 3,
             seed_builtins: true,
@@ -317,6 +340,7 @@ impl Default for CalConfig {
 #[serde(default)]
 pub struct ModelsConfig {
     pub main: ModelRouteConfig,
+    pub main_fallback: Option<ModelRouteConfig>,
     pub worker: WorkerModelConfig,
     pub patrol: PatrolModelConfig,
     pub acp_coder: AcpCoderConfig,
@@ -375,7 +399,7 @@ impl Default for WorkerModelConfig {
             provider: "codex_oauth".to_string(),
             model: "gpt-6.2-sol".to_string(),
             // Isolated from interactive ~/.codex/auth.json so single-use refresh tokens never race!
-            codex_auth_path: PathBuf::from("./data/codex_auth.json"),
+            codex_auth_path: agent_home().join("codex_auth.json"),
             codex_endpoint: "https://chatgpt.com/backend-api/codex/responses".to_string(),
             oauth_token_url: "https://auth.openai.com/oauth/token".to_string(),
             oauth_client_id: "app_EMoamEEZ73f0CkXaXp7hrann".to_string(),
@@ -406,9 +430,15 @@ impl Default for PatrolModelConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AcpCoderConfig {
+    pub backend: AcpCoderBackend,
     pub codex_bin: String,
+    pub agy_bin: String,
+    pub model: String,
+    pub service_tier: Option<String>,
+    pub reasoning_effort: String,
     pub default_workspace: PathBuf,
     pub allowed_roots: Vec<PathBuf>,
+    pub allow_outside_workspace: bool,
     pub sandbox_mode: String,
     pub use_worktree: bool,
     pub timeout_secs: u64,
@@ -417,14 +447,78 @@ pub struct AcpCoderConfig {
 impl Default for AcpCoderConfig {
     fn default() -> Self {
         Self {
+            backend: AcpCoderBackend::Codex,
             codex_bin: "codex".to_string(),
-            default_workspace: PathBuf::from("."),
+            agy_bin: "agy".to_string(),
+            model: "gpt-6.2-sol".to_string(),
+            service_tier: None,
+            reasoning_effort: "max".to_string(),
+            default_workspace: agent_home().join("workspace"),
             allowed_roots: Vec::new(),
+            allow_outside_workspace: false,
             sandbox_mode: "danger-full-access".to_string(),
             use_worktree: true,
             timeout_secs: 900,
         }
     }
+}
+
+impl AcpCoderConfig {
+    pub(crate) fn allows_workspace(&self, canonical: &Path) -> bool {
+        let roots = if self.allowed_roots.is_empty() {
+            std::slice::from_ref(&self.default_workspace)
+        } else {
+            &self.allowed_roots
+        };
+        self.allow_outside_workspace
+            || roots.iter().any(|root| {
+                expand_tilde(root)
+                    .canonicalize()
+                    .is_ok_and(|root| canonical.starts_with(root))
+            })
+    }
+
+    pub(crate) fn codex_service_tier(&self) -> Option<&str> {
+        match (self.service_tier.as_deref(), self.model.as_str()) {
+            (Some("standard"), _) => Some("default"),
+            (Some(tier), _) => Some(tier),
+            (None, "gpt-6.2-sol") => Some("ultrafast"),
+            (None, "gpt-6.2-astra") => Some("fast"),
+            (None, _) => None,
+        }
+    }
+
+    pub(crate) fn validate_backend(&self) -> Result<()> {
+        match (self.backend, self.sandbox_mode.as_str()) {
+            (AcpCoderBackend::Codex, "danger-full-access" | "workspace-write" | "read-only") => {
+                anyhow::ensure!(
+                    !self.model.trim().is_empty()
+                        && !self.reasoning_effort.trim().is_empty()
+                        && self
+                            .service_tier
+                            .as_deref()
+                            .is_none_or(|tier| !tier.trim().is_empty()),
+                    "Codex model, reasoning_effort and an explicit service_tier must be nonempty"
+                );
+                Ok(())
+            }
+            (AcpCoderBackend::Agy, "danger-full-access" | "workspace-write") => Ok(()),
+            (AcpCoderBackend::Agy, _) => anyhow::bail!(
+                "agy uses its own terminal sandbox; models.acp_coder.sandbox_mode must be workspace-write or danger-full-access"
+            ),
+            (AcpCoderBackend::Codex, _) => anyhow::bail!(
+                "models.acp_coder.sandbox_mode must be danger-full-access, workspace-write or read-only"
+            ),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AcpCoderBackend {
+    #[default]
+    Codex,
+    Agy,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -526,33 +620,43 @@ impl Default for OneBotConfig {
 
 impl AgentConfig {
     pub fn config_path(explicit: Option<&Path>) -> PathBuf {
-        let local = Path::new("./config/agent.toml");
-        let system = Path::new("/etc/aumn-agent/agent.toml");
-        explicit.map_or_else(
-            || {
-                if local.exists() || !system.exists() {
-                    local.to_path_buf()
-                } else {
-                    system.to_path_buf()
-                }
-            },
-            expand_tilde,
-        )
+        explicit.map_or_else(|| agent_home().join("agent.toml"), expand_tilde)
     }
 
     pub fn load(config_path: Option<&Path>) -> Result<Self> {
         let path = Self::config_path(config_path);
-        let mut cfg = match std::fs::read_to_string(&path) {
-            Ok(raw) => toml::from_str::<AgentConfig>(&raw)
-                .with_context(|| format!("failed to parse TOML {}", path.display()))?,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Self::default(),
-            Err(err) => {
-                return Err(err).with_context(|| format!("failed to read {}", path.display()));
+        let mut settings = read_settings::<toml::Table>(&path)?.unwrap_or_default();
+        let standard = home::is_profile_config(&path);
+        if !standard {
+            external_path_defaults(&mut settings);
+        }
+        anyhow::ensure!(
+            settings
+                .get("workspace")
+                .and_then(|w| w.get("allow_unrestricted_shell"))
+                .is_none(),
+            "workspace.allow_unrestricted_shell 已废弃，请运行 aumn-agent config migrate（自定义配置请带 --config）"
+        );
+        let mut cfg: Self = settings
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("invalid settings in {}", path.display()))?;
+        cfg.settings_path = Some(std::path::absolute(&path)?);
+        if standard {
+            let mcp_dir = agent_home().join("mcp");
+            if let Some(mut mcp) = read_settings::<McpConfig>(&mcp_dir.join("config.toml"))? {
+                for server in &mut mcp.servers {
+                    if matches!(server.transport, McpTransport::Stdio) {
+                        server.cwd = Some(match &server.cwd {
+                            Some(cwd) => mcp_dir.join(expand_tilde(cwd)),
+                            None => mcp_dir.clone(),
+                        });
+                    }
+                }
+                cfg.mcp = mcp;
             }
-        };
-
+        }
         cfg.apply_env_overrides();
-        cfg.expand_paths();
+        cfg.resolve_paths(standard.then(agent_home).as_deref());
         Ok(cfg)
     }
 
@@ -573,8 +677,7 @@ impl AgentConfig {
         {
             self.hub.http_base_url = url;
         }
-        if let Ok(uds) = std::env::var("AUMN_HUB_UDS")
-            .or_else(|_| std::env::var("AUMN_HUB_SOCKET"))
+        if let Ok(uds) = std::env::var("AUMN_HUB_UDS").or_else(|_| std::env::var("AUMN_HUB_SOCKET"))
             && !uds.trim().is_empty()
         {
             self.hub.uds_path = Some(PathBuf::from(uds));
@@ -605,6 +708,12 @@ impl AgentConfig {
         {
             self.models.main.api_base_url = gemini_base;
         }
+        if let Some(fallback) = &mut self.models.main_fallback
+            && let Ok(key) = std::env::var("AUMN_MAIN_FALLBACK_API_KEY")
+            && !key.trim().is_empty()
+        {
+            fallback.api_key = Some(key);
+        }
         if let Ok(tg_token) = std::env::var("TELEGRAM_BOT_TOKEN")
             && !tg_token.trim().is_empty()
         {
@@ -626,32 +735,39 @@ impl AgentConfig {
     }
 
     pub fn expand_paths(&mut self) {
-        self.db_path = expand_tilde(&self.db_path);
-        self.skills.dir = expand_tilde(&self.skills.dir);
-        self.memory.repo_path = expand_tilde(&self.memory.repo_path);
+        self.resolve_paths(None);
+    }
+
+    fn resolve_paths(&mut self, base: Option<&Path>) {
+        self.map_paths(|p| base.unwrap_or(Path::new("")).join(expand_tilde(p)));
+    }
+
+    fn map_paths(&mut self, resolve: impl Fn(&Path) -> PathBuf + Copy) {
+        self.db_path = resolve(&self.db_path);
+        self.skills.dir = resolve(&self.skills.dir);
+        self.memory.repo_path = resolve(&self.memory.repo_path);
         for root in &mut self.inspect.allowed_roots {
-            *root = expand_tilde(root);
+            *root = resolve(root);
         }
         for root in &mut self.workspace.allowed_roots {
-            *root = expand_tilde(root);
+            *root = resolve(root);
         }
-        self.hooks.state_dir = expand_tilde(&self.hooks.state_dir);
+        self.hooks.state_dir = resolve(&self.hooks.state_dir);
         for server in &mut self.mcp.servers {
-            server.cwd = server.cwd.as_deref().map(expand_tilde);
+            server.cwd = server.cwd.as_deref().map(resolve);
         }
-        self.prompts_dir = expand_tilde(&self.prompts_dir);
-        self.style_guide_path = self.style_guide_path.as_ref().map(|p| expand_tilde(p));
-        self.models.worker.codex_auth_path = expand_tilde(&self.models.worker.codex_auth_path);
-        self.models.acp_coder.default_workspace =
-            expand_tilde(&self.models.acp_coder.default_workspace);
+        self.prompts_dir = resolve(&self.prompts_dir);
+        self.style_guide_path = self.style_guide_path.as_deref().map(resolve);
+        self.models.worker.codex_auth_path = resolve(&self.models.worker.codex_auth_path);
+        self.models.acp_coder.default_workspace = resolve(&self.models.acp_coder.default_workspace);
         for root in &mut self.models.acp_coder.allowed_roots {
-            *root = expand_tilde(root);
+            *root = resolve(root);
         }
         if let Some(uds) = &self.hub.uds_path {
-            self.hub.uds_path = Some(expand_tilde(uds));
+            self.hub.uds_path = Some(resolve(uds));
         }
-        self.cal.uds_path = self.cal.uds_path.as_deref().map(expand_tilde);
-        self.cal.reminder_hook = self.cal.reminder_hook.as_deref().map(expand_tilde);
+        self.cal.uds_path = self.cal.uds_path.as_deref().map(resolve);
+        self.cal.reminder_hook = self.cal.reminder_hook.as_deref().map(resolve);
     }
 
     /// Hot-reload prompt file from `prompts_dir`, falling back to built-in default so missing
@@ -665,6 +781,40 @@ impl AgentConfig {
     }
 }
 
+// External configs have historically resolved their implicit paths from the launch directory.
+fn external_path_defaults(settings: &mut toml::Table) {
+    let paths: &[(&[&str], &str, &str)] = &[
+        (&[], "db_path", "./data/agent.db"),
+        (&[], "prompts_dir", "./config/prompts"),
+        (&[], "style_guide_path", "../AUMNERTIC_STYLE.md"),
+        (&["skills"], "dir", "./skills"),
+        (&["memory"], "repo_path", "../aumn-memory"),
+        (&["hooks"], "state_dir", "./data/hooks"),
+        (
+            &["models", "worker"],
+            "codex_auth_path",
+            "./data/codex_auth.json",
+        ),
+        (&["models", "acp_coder"], "default_workspace", "."),
+    ];
+    'paths: for &(sections, key, path) in paths {
+        let mut table = &mut *settings;
+        for &section in sections {
+            let Some(child) = table
+                .entry(section)
+                .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+                .as_table_mut()
+            else {
+                continue 'paths;
+            };
+            table = child;
+        }
+        table
+            .entry(key)
+            .or_insert_with(|| toml::Value::String(path.into()));
+    }
+}
+
 pub(crate) fn telegram_allowed_user_ids_from_env() -> Vec<i64> {
     std::env::var("TELEGRAM_ALLOWED_USER_IDS")
         .unwrap_or_default()
@@ -674,16 +824,29 @@ pub(crate) fn telegram_allowed_user_ids_from_env() -> Vec<i64> {
 }
 
 pub fn expand_tilde(path: &Path) -> PathBuf {
-    let raw = path.to_string_lossy();
-    if let Some(rest) = raw.strip_prefix("~/")
-        && let Ok(home) = std::env::var("HOME")
+    if let Ok(rest) = path.strip_prefix("~")
+        && let Some(home) = std::env::home_dir().filter(|p| p.is_absolute())
     {
-        return PathBuf::from(home).join(rest);
-    }
-    if raw == "~"
-        && let Ok(home) = std::env::var("HOME")
-    {
-        return PathBuf::from(home);
+        return home.join(rest);
     }
     path.to_path_buf()
+}
+
+fn read_settings<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err).with_context(|| format!("read {}", path.display())),
+    };
+    // TOML's normal error display can quote a line containing a credential.
+    toml::from_str(&raw).map(Some).map_err(|err| {
+        let line = err.span().map_or(1, |s| {
+            raw.as_bytes()[..s.start.min(raw.len())]
+                .iter()
+                .filter(|&&b| b == b'\n')
+                .count()
+                + 1
+        });
+        anyhow::anyhow!("invalid settings in {} at line {line}", path.display())
+    })
 }

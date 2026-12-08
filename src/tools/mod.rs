@@ -1,8 +1,10 @@
 use std::sync::Arc;
 
+pub(crate) mod approval;
 mod cal;
 pub use cal::CalTool;
 mod calendar;
+pub(crate) use calendar::LegacyTodoPosition;
 pub use calendar::{CalendarQuickActArgs, CalendarQuickActTool};
 
 pub mod hooks;
@@ -103,7 +105,7 @@ pub fn format_ms_in_tz(epoch_ms: i64, tz_name: &str) -> String {
 // PART 1: MAIN AGENT INSTANT TOOLS (<10ms, ONLY BOUND ON AUTHENTICATED USER TURNS)
 // ============================================================================
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
 pub struct DispatchSubagentArgs {
     /// Subagent role: "assistant_worker" (multi-step inbox search and calendar scheduling)
     /// or "acp_coder" (sandbox repository coding/UI changes via Codex worktree).

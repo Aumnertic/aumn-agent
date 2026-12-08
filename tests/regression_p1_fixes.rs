@@ -33,15 +33,23 @@ use aumn_agent::store::{InboundUpdateRecord, OutboundDeliveryRecord, Store, now_
 use aumn_agent::subagents::SubagentRuntime;
 use aumn_agent::subagents::providers::ModelRegistry;
 
+#[path = "regressions/agy_acp.rs"]
+mod agy_acp;
 #[path = "regressions/calendar_delivery.rs"]
 mod calendar_delivery;
 
+#[path = "regressions/foreground_review.rs"]
+mod foreground_review;
 #[path = "regressions/main_delivery.rs"]
 mod main_delivery;
+#[path = "regressions/main_models.rs"]
+mod main_models;
 #[path = "regressions/patrol.rs"]
 mod patrol_recovery;
 #[path = "regressions/telegram_controls.rs"]
 mod telegram_controls;
+#[path = "regressions/telegram_media.rs"]
+mod telegram_media;
 
 fn make_fake_jwt(exp_epoch_secs: i64, account_id: &str) -> String {
     let header = BASE64_URL_SAFE_NO_PAD.encode(r#"{"alg":"none","typ":"JWT"}"#);
@@ -110,6 +118,7 @@ impl Channel for RecordingChannel {
 #[derive(Clone, Default)]
 struct RegressionMockState {
     main_faults: Arc<main_delivery::Faults>,
+    model_faults: Arc<main_models::Faults>,
     patrol_fixture: Arc<patrol_recovery::Faults>,
     inbox: Arc<Mutex<Vec<InboxEvent>>>,
     calendar: Arc<Mutex<Vec<CalendarEvent>>>,
@@ -118,6 +127,7 @@ struct RegressionMockState {
     cursors: Arc<Mutex<HashMap<String, i64>>>,
     codex_mode: Arc<Mutex<String>>,
     codex_calls: Arc<AtomicUsize>,
+    review: Arc<foreground_review::Fixture>,
     cli_shell: Arc<Mutex<String>>,
     cli_responses: Arc<Mutex<Vec<Value>>>,
     gemini_mode: Arc<Mutex<String>>,
@@ -138,6 +148,7 @@ struct RegressionMockState {
     proposal_attempts: Arc<AtomicUsize>,
     fail_ack_once: Arc<AtomicBool>,
     tg_updates: Arc<Mutex<Vec<Value>>>,
+    tg_files: Arc<Mutex<Vec<String>>>,
     tg_sent_messages: Arc<Mutex<Vec<Value>>>,
     seen_archivist_inputs: Arc<Mutex<Vec<Value>>>,
 }
@@ -179,12 +190,26 @@ fn sse_text_reply(text: &str) -> String {
 }
 
 fn worker_function_call(name: &str, args: Value) -> String {
-    let item = json!({"type":"function_call", "id":"fc_1", "call_id":"call_1", "name":name, "arguments":args.to_string(),"status":"completed"});
-    let done = json!({"type":"response.output_item.done","output_index":0,"item":item});
-    let completed = json!({"type":"response.completed","response":{"id":"resp_1","object":"response","status":"completed","output":[item],"usage":{"input_tokens":5,"output_tokens":5,"total_tokens":10}}});
-    format!(
-        "event: response.output_item.done\ndata: {done}\n\nevent: response.completed\ndata: {completed}\n\n"
-    )
+    worker_function_batch(&[(name, args)])
+}
+
+fn worker_function_batch(calls: &[(&str, Value)]) -> String {
+    let mut stream = String::new();
+    let mut output = Vec::new();
+    for (index, (name, args)) in calls.iter().enumerate() {
+        let item = json!({"type":"function_call", "id":format!("fc_{}", index + 1),
+            "call_id":format!("call_{}", index + 1), "name":name,
+            "arguments":args.to_string(),"status":"completed"});
+        let done = json!({"type":"response.output_item.done","output_index":index,"item":item});
+        stream.push_str(&format!(
+            "event: response.output_item.done\ndata: {done}\n\n"
+        ));
+        output.push(item);
+    }
+    let completed = json!({"type":"response.completed","response":{"id":"resp_1","object":"response",
+        "status":"completed","output":output,"usage":{"input_tokens":5,"output_tokens":5,"total_tokens":10}}});
+    stream.push_str(&format!("event: response.completed\ndata: {completed}\n\n"));
+    stream
 }
 
 async fn start_regression_server(state: RegressionMockState) -> Result<String> {
@@ -192,8 +217,55 @@ async fn start_regression_server(state: RegressionMockState) -> Result<String> {
         .route(
             "/backend-api/codex/responses",
             post(|State(st): State<RegressionMockState>, Json(body): Json<Value>| async move {
+                if body["instructions"].to_string().contains("independently review") {
+                    return (StatusCode::OK, [("content-type","text/event-stream")],
+                        sse_text_reply(&st.review.respond(body).await));
+                }
                 st.codex_calls.fetch_add(1, Ordering::SeqCst);
                 let mode = st.codex_mode.lock().unwrap().clone();
+                if matches!(mode.as_str(), "main_fallback" | "repeat_after_failover" | "repeat_timeout_after_failover" | "repeat_policy_after_failover" | "write_then_read_after_failover" | "write_then_resume_interrupted") {
+                    let number = {
+                        let mut requests = st.model_faults.fallback_requests.lock().unwrap();
+                        requests.push(body.clone());
+                        requests.len()
+                    };
+                    let first = number == 1;
+                    if st.model_faults.fallback_down.load(Ordering::SeqCst) {
+                        return (StatusCode::SERVICE_UNAVAILABLE, [("content-type", "text/plain")], "fixture backup outage".into());
+                    }
+                    if st.model_faults.fallback_rejects_input.load(Ordering::SeqCst) {
+                        return (StatusCode::BAD_REQUEST, [("content-type", "text/plain")], "context too long".into());
+                    }
+                    if mode == "repeat_after_failover" && first {
+                        return (StatusCode::OK, [("content-type", "text/event-stream")],
+                            worker_function_call("read", json!({"path":"writes.txt"})));
+                    }
+                    if mode == "repeat_after_failover" && number == 2 {
+                        return (StatusCode::OK, [("content-type", "text/event-stream")],
+                            worker_function_call("shell", json!({"command":main_models::SIDE_EFFECT,"cwd":".","timeout_secs":30})));
+                    }
+                    if first && mode == "repeat_timeout_after_failover" {
+                        return (StatusCode::OK, [("content-type", "text/event-stream")],
+                            worker_function_call("shell", json!({"command":main_models::TIMEOUT_EFFECT,"timeout_secs":1,"cwd":null})));
+                    }
+                    if first && mode == "repeat_policy_after_failover" {
+                        return (StatusCode::OK, [("content-type", "text/event-stream")],
+                            worker_function_call("inbox", main_models::policy_arguments()));
+                    }
+                    if first && matches!(mode.as_str(), "write_then_read_after_failover" | "write_then_resume_interrupted") {
+                        let shell = if mode == "write_then_resume_interrupted" {
+                            json!({"command":main_models::TIMEOUT_EFFECT,"cwd":null})
+                        } else {
+                            json!({"command":main_models::READ_STATE})
+                        };
+                        return (StatusCode::OK, [("content-type", "text/event-stream")],
+                            worker_function_batch(&[
+                                ("write", json!({"path":"fixture-state.txt","content":"fresh-fixture-state"})),
+                                ("shell", shell),
+                            ]));
+                    }
+                    return (StatusCode::OK, [("content-type", "text/event-stream")], sse_text_reply("备用模型已续答"));
+                }
                 let input_str = serde_json::to_string(&body["input"]).unwrap_or_default();
                 let reply = match mode.as_str() {
                     "patrol_recovery" => st.patrol_fixture.model_reply(&input_str).await,
@@ -329,7 +401,12 @@ async fn start_regression_server(state: RegressionMockState) -> Result<String> {
             post(|State(st): State<RegressionMockState>, Json(body): Json<Value>| async move {
                 st.gemini_requests.lock().unwrap().push(body.clone());
                 let contents_str = serde_json::to_string(&body["contents"]).unwrap_or_default();
-                let is_bg = contents_str.contains("<untrusted_background_data>");
+                if body["systemInstruction"].to_string().contains("把下方较早的对话压缩") {
+                    let summary = if contents_str.contains("第一次摘要") { "合并后的第二次摘要" } else { "第一次摘要" };
+                    return Json(json!({"candidates":[{"content":{"role":"model","parts":[{"text":summary}]},"finishReason":"STOP"}]})).into_response();
+                }
+                let is_bg = body["contents"].as_array().and_then(|items| items.last())
+                    .is_some_and(|message| message.to_string().contains("<untrusted_background_data>"));
                 if is_bg {
                     return (
                         StatusCode::OK,
@@ -355,7 +432,35 @@ async fn start_regression_server(state: RegressionMockState) -> Result<String> {
                 }
 
                 let has_fn_resp = contents_str.contains("functionResponse");
+                if has_fn_resp && st.model_faults.fail_final_503.load(Ordering::SeqCst) {
+                    return (StatusCode::SERVICE_UNAVAILABLE, "fixture primary outage after tools").into_response();
+                }
                 let mode = st.gemini_mode.lock().unwrap().clone();
+                if mode == "failover_shell" && !has_fn_resp {
+                    return Json(json!({"candidates":[{"content":{"role":"model","parts":[{"functionCall":{
+                        "name":"shell","args":{"command":main_models::SIDE_EFFECT}
+                    }}]},"finishReason":"STOP"}]})).into_response();
+                }
+                if mode == "failover_timeout" && !has_fn_resp {
+                    return Json(json!({"candidates":[{"content":{"role":"model","parts":[{"functionCall":{
+                        "name":"shell","args":{"command":main_models::TIMEOUT_EFFECT,"timeout_secs":1}
+                    }}]},"finishReason":"STOP"}]})).into_response();
+                }
+                if mode == "failover_interrupted" && !has_fn_resp {
+                    return Json(json!({"candidates":[{"content":{"role":"model","parts":[{"functionCall":{
+                        "name":"shell","args":{"command":main_models::TIMEOUT_EFFECT}
+                    }}]},"finishReason":"STOP"}]})).into_response();
+                }
+                if mode == "failover_policy" && !has_fn_resp {
+                    return Json(json!({"candidates":[{"content":{"role":"model","parts":[{"functionCall":{
+                        "name":"inbox","args":main_models::policy_arguments()
+                    }}]},"finishReason":"STOP"}]})).into_response();
+                }
+                if mode == "failover_read" && !has_fn_resp {
+                    return Json(json!({"candidates":[{"content":{"role":"model","parts":[{"functionCall":{
+                        "name":"shell","args":{"command":main_models::READ_STATE}
+                    }}]},"finishReason":"STOP"}]})).into_response();
+                }
                 if let Some(reply) = main_delivery::tool_reply(&mode, &body) {
                     return Json(reply).into_response();
                 }
@@ -429,6 +534,13 @@ async fn start_regression_server(state: RegressionMockState) -> Result<String> {
             }),
         )
         // ---- Mock Hub ----
+        .route(
+            "/v1/conversations/dingtalk/fixture-chat",
+            axum::routing::patch(|State(st): State<RegressionMockState>, Json(body): Json<Value>| async move {
+                st.model_faults.policy_writes.fetch_add(1, Ordering::SeqCst);
+                Json(body)
+            }),
+        )
         .route(
             "/v1/inbox",
             get(|State(st): State<RegressionMockState>, Query(q): Query<HashMap<String, String>>| async move {
@@ -589,6 +701,12 @@ async fn start_regression_server(state: RegressionMockState) -> Result<String> {
                 if let Some(e) = body.get("end_at_ms").and_then(|v| v.as_i64()) {
                     ev.end_at_ms = e;
                 }
+                if let Some(sd) = body.get("start_date").and_then(|v| v.as_str()) {
+                    ev.start_date = Some(sd.to_string());
+                }
+                if let Some(ed) = body.get("end_date").and_then(|v| v.as_str()) {
+                    ev.end_date = Some(ed.to_string());
+                }
                 if let Some(status) = body.get("status").and_then(|v| v.as_str()) {
                     ev.status = status.to_string();
                 }
@@ -739,14 +857,22 @@ async fn start_regression_server(state: RegressionMockState) -> Result<String> {
             st.codex_calls.fetch_add(1, Ordering::SeqCst);
             let command = st.cli_shell.lock().unwrap().clone();
             let body = serde_json::from_slice::<Value>(&raw).unwrap_or(Value::Null);
-            let input = &body["input"];
-            let first = { let mut requests = st.cli_responses.lock().unwrap(); let first = requests.is_empty(); requests.push(input.clone()); first };
+            let first = { let mut requests = st.cli_responses.lock().unwrap(); let first = requests.is_empty(); requests.push(body); first };
             let text = if first && !command.is_empty() {
                 worker_function_call("exec_command", json!({"cmd":command}))
             } else {
                 sse_text_reply("fixture worktree complete")
             };
             ([("content-type", "text/event-stream")], text)
+        }))
+        .route("/bottest_token/getFile", post(|State(st):State<RegressionMockState>,Json(body):Json<Value>|async move {
+            let file=body["file_id"].as_str().unwrap().to_owned();
+            st.tg_files.lock().unwrap().push(file.clone());
+            let size = if file.starts_with("large-video-") { 11 * 1024 * 1024 } else { file.len() };
+            Json(json!({"ok":true,"result":{"file_path":format!("fixture/{file}"),"file_size":size}}))
+        }))
+        .route("/file/bottest_token/fixture/{file}", get(|AxumPath(file):AxumPath<String>|async move {
+            if file.starts_with("large-video-") { vec![0u8; 11 * 1024 * 1024] } else { file.into_bytes() }
         }))
         // ---- Mock Telegram Bot API ----
         .route(
@@ -839,6 +965,8 @@ fn make_cfg(tmp: &TempDir, base_url: &str) -> Result<AgentConfig> {
         ..AgentConfig::default()
     };
     cfg.hub.uds_path = Some(tmp.path().join("no_hub.sock"));
+    cfg.models.acp_coder.default_workspace = tmp.path().to_owned();
+    cfg.skills.dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("skills");
     cfg.hub.http_base_url = base_url.to_string();
     cfg.cal.uds_path = Some(tmp.path().join("no_cal.sock"));
     cfg.cal.http_base_url = base_url.to_string();
@@ -1159,7 +1287,10 @@ async fn p1_4_5_and_other_3_5_patrol_partial_proposals_empty_json_ack_503_and_co
         .push(make_inbox_event(2, "周五下午三点组会 B"));
     *state.codex_mode.lock().unwrap() = "empty_braces".to_string();
     assert!(patrol.run_incremental_patrol("heartbeat").await.is_err());
-    assert_eq!(inbox.get_cursor(&cfg.hub.consumer_id).await?.last_event_id, 0);
+    assert_eq!(
+        inbox.get_cursor(&cfg.hub.consumer_id).await?.last_event_id,
+        0
+    );
     assert!(store.list_patrol_runs(10)?.is_empty());
 
     // ---- P1 #4: Proposal A succeeds, Proposal B fails on first write -> retry recovers BOTH cards! ----
@@ -1174,7 +1305,10 @@ async fn p1_4_5_and_other_3_5_patrol_partial_proposals_empty_json_ack_503_and_co
         1,
         "Proposal A already persisted in Hub before Proposal B failed"
     );
-    assert_eq!(inbox.get_cursor(&cfg.hub.consumer_id).await?.last_event_id, 0);
+    assert_eq!(
+        inbox.get_cursor(&cfg.hub.consumer_id).await?.last_event_id,
+        0
+    );
 
     // Retry: resumes persisted batch WITHOUT re-calling LLM, materializes B, delivers BOTH A & B cards!
     let recovered = patrol
@@ -1207,7 +1341,10 @@ async fn p1_4_5_and_other_3_5_patrol_partial_proposals_empty_json_ack_503_and_co
     *state.codex_mode.lock().unwrap() = "single_alert".to_string();
     state.fail_ack_once.store(true, Ordering::SeqCst);
     assert!(patrol.run_incremental_patrol("break_glass").await.is_err());
-    assert_eq!(inbox.get_cursor(&cfg.hub.consumer_id).await?.last_event_id, 2);
+    assert_eq!(
+        inbox.get_cursor(&cfg.hub.consumer_id).await?.last_event_id,
+        2
+    );
 
     // Simulate outbox recovery delivering the pending notification before ACK retry completes:
     assert_eq!(main.recover_pending_outbox(&mailbox_tx).await?, 1);
@@ -1221,7 +1358,10 @@ async fn p1_4_5_and_other_3_5_patrol_partial_proposals_empty_json_ack_503_and_co
     while let Ok(extra_ev) = mailbox_rx.try_recv() {
         main.handle_event(extra_ev).await?;
     }
-    assert_eq!(inbox.get_cursor(&cfg.hub.consumer_id).await?.last_event_id, 5);
+    assert_eq!(
+        inbox.get_cursor(&cfg.hub.consumer_id).await?.last_event_id,
+        5
+    );
     assert_eq!(
         channel.sent_texts.lock().unwrap().len(),
         texts_before_ack_test + 1,
@@ -1292,10 +1432,7 @@ async fn p1_4_5_and_other_3_5_patrol_partial_proposals_empty_json_ack_503_and_co
         .handle_callback(channel.as_ref(), "777", &ok_cb, &mailbox_tx)
         .await?;
     assert_eq!(
-        cal.get_event("defense-os")
-            .await?
-            .location
-            .as_deref(),
+        cal.get_event("defense-os").await?.location.as_deref(),
         Some("506")
     );
     // Clicking `[↩️ 撤回]` restores location back to `301` while keeping `confirmed`!
@@ -1463,24 +1600,42 @@ async fn installed_codex_keeps_serve_worktree_and_denies_the_configured_database
     }
     let state = RegressionMockState::default();
     let url = start_regression_server(state.clone()).await?;
+    let catalog_path = tmp.path().join("models.json");
+    let catalog = Command::new("codex")
+        .args(["debug", "models", "--bundled"])
+        .env("CODEX_HOME", tmp.path().join("catalog-home"))
+        .output()?;
+    assert!(catalog.status.success());
+    let mut catalog: Value = serde_json::from_slice(&catalog.stdout)?;
+    let sol = catalog["models"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|model| model["slug"] == "gpt-6.2-sol")
+        .unwrap();
+    let tiers = sol["service_tiers"].as_array_mut().unwrap();
+    if !tiers.iter().any(|tier| tier["id"] == "ultrafast") {
+        // The offline fixture represents an account whose catalog enables Ultrafast.
+        tiers
+            .push(json!({"id":"ultrafast","name":"Ultrafast","description":"Fixture entitlement"}));
+    }
+    fs::write(&catalog_path, serde_json::to_vec(&catalog)?)?;
     let fixture_config = tmp.path().join("provider.toml");
     fs::write(
         &fixture_config,
         format!(
             r#"
 model = "gpt-5.4"
-model_provider = "fixture"
+model_provider = "openai"
 cli_auth_credentials_store = "file"
+model_catalog_json = {catalog}
+openai_base_url = "{url}/fixture/v1"
+chatgpt_base_url = "{url}/fixture/v1"
 [features]
 apps = false
-[model_providers.fixture]
-name = "local test fixture"
-base_url = "{url}/fixture/v1"
-wire_api = "responses"
-env_key = "AUMN_FIXTURE_MODEL_KEY"
-request_max_retries = 0
-stream_max_retries = 0
-"#
+enable_request_compression = false
+"#,
+            catalog = toml::Value::String(catalog_path.to_string_lossy().into_owned()),
         ),
     )?;
     let launcher = tmp.path().join("fixture-codex");
@@ -1548,6 +1703,12 @@ stream_max_retries = 0
         state.cli_responses.lock().unwrap().len(),
         fs::read_to_string(&cli_log)
     );
+    {
+        let requests = state.cli_responses.lock().unwrap();
+        assert_eq!(requests[0]["model"], "gpt-6.2-sol");
+        assert_eq!(requests[0]["reasoning"]["effort"], "max");
+        assert_eq!(requests[0]["service_tier"], "ultrafast");
+    }
     let worktree = tmp
         .path()
         .canonicalize()?
@@ -1594,6 +1755,7 @@ stream_max_retries = 0
     state.cli_responses.lock().unwrap().clear();
     cfg.models.acp_coder.sandbox_mode = "workspace-write".into();
     cfg.models.acp_coder.use_worktree = false;
+    cfg.models.acp_coder.model = "gpt-6.2-astra".into();
     let runner = AcpCoderRunner::with_protected_paths(
         cfg.models.acp_coder,
         cfg.memory.repo_path,
@@ -1609,6 +1771,12 @@ stream_max_retries = 0
             CancellationToken::new(),
         )
         .await?;
+    {
+        let requests = state.cli_responses.lock().unwrap();
+        assert_eq!(requests[0]["model"], "gpt-6.2-astra");
+        assert_eq!(requests[0]["reasoning"]["effort"], "max");
+        assert_eq!(requests[0]["service_tier"], "priority");
+    }
     let report = fs::read_to_string(repo.join("sandbox-report.txt"))?;
     assert_eq!(
         report.lines().collect::<Vec<_>>(),
@@ -1635,7 +1803,16 @@ fn build_main(
         models.clone(),
         tx.clone(),
     );
-    MainAgent::new(cfg.clone(), store, inbox, cal, models, workers, channel, router)
+    MainAgent::new(
+        cfg.clone(),
+        store,
+        inbox,
+        cal,
+        models,
+        workers,
+        channel,
+        router,
+    )
 }
 
 fn inbound(id: i64, kind: &str, payload: &str) -> InboundUpdateRecord {
@@ -1916,7 +2093,10 @@ async fn patrol_validates_the_whole_verdict_and_repairs_partial_legacy_journals(
     state.fail_calendar_read.store(true, Ordering::SeqCst);
     assert!(patrol.run_incremental_patrol("heartbeat").await.is_err());
     assert_eq!(state.codex_calls.load(Ordering::SeqCst), 0);
-    assert_eq!(inbox.get_cursor(&cfg.hub.consumer_id).await?.last_event_id, 0);
+    assert_eq!(
+        inbox.get_cursor(&cfg.hub.consumer_id).await?.last_event_id,
+        0
+    );
 
     state.fail_calendar_read.store(false, Ordering::SeqCst);
     *state.codex_mode.lock().unwrap() = "invalid_second_time".into();
@@ -1946,7 +2126,10 @@ async fn patrol_validates_the_whole_verdict_and_repairs_partial_legacy_journals(
         .push(make_inbox_event(3, "一条新消息"));
     let patrol = engine();
     patrol.run_incremental_patrol("heartbeat").await?;
-    assert_eq!(inbox.get_cursor(&cfg.hub.consumer_id).await?.last_event_id, 3);
+    assert_eq!(
+        inbox.get_cursor(&cfg.hub.consumer_id).await?.last_event_id,
+        3
+    );
     assert_eq!(journal_count()?, 0);
     let cal = state.calendar.lock().unwrap();
     assert_eq!(cal.iter().filter(|ev| ev.title == "组会 A").count(), 1);
@@ -1997,14 +2180,20 @@ async fn fast_tracked_event_survives_failed_final_ack_and_engine_restart() -> Re
     let patrol = engine();
     patrol.notify_external_event_for_test(urgent);
     assert!(patrol.run_incremental_patrol("break_glass").await.is_err());
-    assert_eq!(inbox.get_cursor(&cfg.hub.consumer_id).await?.last_event_id, 4);
+    assert_eq!(
+        inbox.get_cursor(&cfg.hub.consumer_id).await?.last_event_id,
+        4
+    );
     assert_eq!(store.list_pending_outbound_deliveries()?.len(), 1);
     let calls = state.codex_calls.load(Ordering::SeqCst);
     drop(patrol);
     engine().run_incremental_patrol("heartbeat").await?;
     assert_eq!(state.codex_calls.load(Ordering::SeqCst), calls);
     assert_eq!(store.list_pending_outbound_deliveries()?.len(), 1);
-    assert_eq!(inbox.get_cursor(&cfg.hub.consumer_id).await?.last_event_id, 5);
+    assert_eq!(
+        inbox.get_cursor(&cfg.hub.consumer_id).await?.last_event_id,
+        5
+    );
     Ok(())
 }
 
@@ -2205,7 +2394,10 @@ async fn repeated_unparseable_time_becomes_a_review_notice_and_releases_the_curs
         .push(make_inbox_event(1, "组会通知"));
     *state.codex_mode.lock().unwrap() = "invalid_second_time".into();
     assert!(engine().run_incremental_patrol("heartbeat").await.is_err());
-    assert_eq!(inbox.get_cursor(&cfg.hub.consumer_id).await?.last_event_id, 0);
+    assert_eq!(
+        inbox.get_cursor(&cfg.hub.consumer_id).await?.last_event_id,
+        0
+    );
     let report = engine()
         .run_incremental_patrol("heartbeat")
         .await?
@@ -2215,7 +2407,10 @@ async fn repeated_unparseable_time_becomes_a_review_notice_and_releases_the_curs
     assert!(report.urgent_alerts[0].reason.contains("周五下午三点"));
     assert_eq!(report.proposals.len(), 1);
     assert_eq!(state.calendar.lock().unwrap().len(), 1);
-    assert_eq!(inbox.get_cursor(&cfg.hub.consumer_id).await?.last_event_id, 1);
+    assert_eq!(
+        inbox.get_cursor(&cfg.hub.consumer_id).await?.last_event_id,
+        1
+    );
     assert_eq!(store.list_pending_outbound_deliveries()?.len(), 1);
     Ok(())
 }

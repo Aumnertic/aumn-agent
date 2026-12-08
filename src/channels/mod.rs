@@ -1,3 +1,4 @@
+pub mod attachments;
 mod cal_todo;
 pub mod controls;
 pub mod onebot;
@@ -120,6 +121,13 @@ pub trait Channel: Send + Sync {
     async fn keep_typing(&self, _chat_id: &str) -> Infallible {
         std::future::pending().await
     }
+    async fn attachments(
+        &self,
+        _id: i64,
+        _workspace: &crate::tools::WorkspacePolicy,
+    ) -> Result<Vec<attachments::Attachment>> {
+        Ok(Vec::new())
+    }
     async fn send_text(&self, chat_id: &str, text: &str) -> Result<String>;
     async fn send_outbox_text(&self, chat_id: &str, text: &str, _delivery_id: &str) -> Result<()> {
         self.send_text(chat_id, text).await?;
@@ -235,7 +243,10 @@ fn parse_quick_reply_command(raw: &str) -> Option<ParsedQuickReplyCmd<'_>> {
             && let Ok(num) = num_str.parse::<usize>()
             && num > 0
         {
-            return Some(ParsedQuickReplyCmd { tag: Some(tag), num });
+            return Some(ParsedQuickReplyCmd {
+                tag: Some(tag),
+                num,
+            });
         }
     }
     let digits = trimmed.strip_prefix('#').unwrap_or(trimmed).trim();
@@ -414,14 +425,17 @@ impl CardRouter {
 
         let current = self.cal.get_event(&conflict.existing_event_id).await?;
         let card_id = generate_short_card_id();
-        let (patch, invalid_interval) =
-            match build_conflict_patch(conflict, &current, &self.timezone) {
-                Ok(patch) => (patch, false),
-                Err(err) => {
-                    tracing::warn!(event_id = %current.id, %err, "invalid conflict interval at delivery");
-                    (None, true)
-                }
-            };
+        let (patch, invalid_interval) = match build_conflict_patch(
+            conflict,
+            &current,
+            &self.timezone,
+        ) {
+            Ok(patch) => (patch, false),
+            Err(err) => {
+                tracing::warn!(event_id = %current.id, %err, "invalid conflict interval at delivery");
+                (None, true)
+            }
+        };
         let mut outbound =
             conflict_card(&card_id, conflict, &current, patch.as_ref(), &self.timezone);
         if invalid_interval {
@@ -698,11 +712,7 @@ impl CardRouter {
         status: &str,
         version: i64,
         edit: OutboundCard,
-    ) -> Result<()> {
-        if !channel.capabilities().native_buttons {
-            let (_, options) = render_degraded_card(&edit);
-            meta["quick_replies"] = serde_json::to_value(options)?;
-        }
+    ) -> Result<bool> {
         meta["pending_edit"] = serde_json::to_value(edit)?;
         self.store.update_channel_card_state(
             &card.card_id,
@@ -715,8 +725,7 @@ impl CardRouter {
             target_version: version,
             ..card.clone()
         };
-        let _ = self.deliver_pending_edit(channel, &updated, meta).await?;
-        Ok(())
+        self.deliver_pending_edit(channel, &updated, meta).await
     }
 
     async fn confirm_card(
@@ -724,8 +733,9 @@ impl CardRouter {
         channel: &dyn Channel,
         card: &ChannelCard,
         meta: &mut serde_json::Value,
-    ) -> Result<String> {
+    ) -> Result<(String, bool)> {
         if card.status == "confirmed" {
+            let mut sent = false;
             if meta["displayed_status"] != "confirmed"
                 && matches!(
                     card.card_kind.as_str(),
@@ -734,15 +744,16 @@ impl CardRouter {
             {
                 let event = self.cal.get_event(&card.target_id).await?;
                 if event.version != card.target_version {
-                    return Ok("日程已变更，这张卡片已过期".into());
+                    return Ok(("日程已变更，这张卡片已过期".into(), false));
                 }
-                self.publish_confirmation(channel, card, meta, &event)
+                sent = self
+                    .publish_confirmation(channel, card, meta, &event)
                     .await?;
             }
-            return Ok("这张卡片已确认处理".into());
+            return Ok(("这张卡片已确认处理".into(), sent));
         }
         if card.status != "open" {
-            return Ok("这张卡片已失效".into());
+            return Ok(("这张卡片已失效".into(), false));
         }
         let cal = self
             .cal
@@ -752,7 +763,7 @@ impl CardRouter {
         let patch = if conflict {
             let Some(stored) = meta.get("patch") else {
                 if current.version != card.target_version || current.status != "confirmed" {
-                    return Ok("日程已变更，这张卡片已过期".into());
+                    return Ok(("日程已变更，这张卡片已过期".into(), false));
                 }
                 let change = serde_json::from_value(meta["conflict"].clone())?;
                 self.send_conflict_update_card(
@@ -766,14 +777,15 @@ impl CardRouter {
                     text: format!("「{}」的变更已重新发卡，请核对新卡。", current.title),
                     rows: vec![],
                 };
-                self.commit_card_edit(channel, card, meta, "superseded", card.target_version, edit)
+                let sent = self
+                    .commit_card_edit(channel, card, meta, "superseded", card.target_version, edit)
                     .await?;
-                return Ok("请核对新卡上的变更".into());
+                return Ok(("请核对新卡上的变更".into(), sent));
             };
             let Some(patch) =
                 serde_json::from_value::<Option<PatchCalendarRequest>>(stored.clone())?
             else {
-                return Ok("没有可确认的日程变更".into());
+                return Ok(("没有可确认的日程变更".into(), false));
             };
             patch
         } else {
@@ -788,7 +800,7 @@ impl CardRouter {
             None => {
                 let required = if conflict { "confirmed" } else { "tentative" };
                 if current.version != card.target_version || current.status != required {
-                    return Ok("日程已变更，这张卡片已过期".into());
+                    return Ok(("日程已变更，这张卡片已过期".into(), false));
                 }
                 meta["confirm_before"] = serde_json::to_value(&current)?;
                 self.store.update_channel_card_state(
@@ -806,7 +818,7 @@ impl CardRouter {
             if current.version != card.target_version {
                 self.store
                     .update_channel_card_status(&card.card_id, "superseded", None)?;
-                return Ok("日程已变更，这张卡片已过期".into());
+                return Ok(("日程已变更，这张卡片已过期".into(), false));
             }
             let result = if conflict {
                 cal.patch_event(&card.target_id, &patch).await
@@ -816,25 +828,27 @@ impl CardRouter {
             };
             match result {
                 Ok(event) => event,
-                Err(err)
-                    if http_status(&err).is_some_and(|s| matches!(s.as_u16(), 409 | 412)) =>
-                {
+                Err(err) if http_status(&err).is_some_and(|s| matches!(s.as_u16(), 409 | 412)) => {
                     self.store
                         .update_channel_card_status(&card.card_id, "superseded", None)?;
-                    return Ok("日程已变更，这张卡片已过期".into());
+                    return Ok(("日程已变更，这张卡片已过期".into(), false));
                 }
                 Err(err) => return Err(err),
             }
         };
         meta.as_object_mut().unwrap().remove("confirm_before");
-        self.publish_confirmation(channel, card, meta, &updated)
+        let sent = self
+            .publish_confirmation(channel, card, meta, &updated)
             .await?;
-        Ok(if conflict {
-            "已应用日程变更"
-        } else {
-            "已确认加入日历"
-        }
-        .into())
+        Ok((
+            if conflict {
+                "已应用日程变更"
+            } else {
+                "已确认加入日历"
+            }
+            .into(),
+            sent,
+        ))
     }
 
     async fn publish_confirmation(
@@ -843,7 +857,7 @@ impl CardRouter {
         card: &ChannelCard,
         meta: &mut serde_json::Value,
         event: &CalendarEvent,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let badge = match (card.card_kind.as_str(), event.status.as_str()) {
             ("conflict_update", "cancelled") => "已确认取消日程 ✅",
             ("conflict_update", _) => "已确认更新日程 ✅",
@@ -866,16 +880,24 @@ impl CardRouter {
         card: &ChannelCard,
         meta: &mut serde_json::Value,
         op: &str,
-    ) -> Result<String> {
+    ) -> Result<(String, bool)> {
         let spec: ControlledCardSpec = serde_json::from_value(meta["spec"].clone())?;
         let cal = self.cal.with_write_key(&format!(
             "card:{}:{op}:{}",
             card.card_id, card.target_version
         ));
         match (op, &spec.action) {
-            ("ok", ControlledCardAction::CalEventTransition { event_id, confirm_action, undo_action, .. }) => {
+            (
+                "ok",
+                ControlledCardAction::CalEventTransition {
+                    event_id,
+                    confirm_action,
+                    undo_action,
+                    ..
+                },
+            ) => {
                 if card.status != "open" {
-                    return Ok("这张卡片已处理".into());
+                    return Ok(("这张卡片已处理".into(), false));
                 }
                 let updated = cal
                     .transition_event(event_id, confirm_action, Some(card.target_version))
@@ -888,23 +910,31 @@ impl CardRouter {
                 } else {
                     vec![]
                 };
-                self.commit_card_edit(
-                    channel,
-                    card,
-                    meta,
-                    "confirmed",
-                    updated.version,
-                    OutboundCard {
-                        text: format!("✅ 已执行：{}", spec.title),
-                        rows,
-                    },
-                )
-                .await?;
-                Ok("操作已确认".into())
+                let sent = self
+                    .commit_card_edit(
+                        channel,
+                        card,
+                        meta,
+                        "confirmed",
+                        updated.version,
+                        OutboundCard {
+                            text: format!("✅ 已执行：{}", spec.title),
+                            rows,
+                        },
+                    )
+                    .await?;
+                Ok(("操作已确认".into(), sent))
             }
-            ("ig", ControlledCardAction::CalEventTransition { event_id, dismiss_action, .. }) => {
+            (
+                "ig",
+                ControlledCardAction::CalEventTransition {
+                    event_id,
+                    dismiss_action,
+                    ..
+                },
+            ) => {
                 if card.status != "open" {
-                    return Ok("该卡片已处理".into());
+                    return Ok(("该卡片已处理".into(), false));
                 }
                 let next_ver = if let Some(action) = dismiss_action {
                     cal.transition_event(event_id, action, Some(card.target_version))
@@ -913,65 +943,89 @@ impl CardRouter {
                 } else {
                     card.target_version
                 };
-                self.commit_card_edit(
-                    channel,
-                    card,
-                    meta,
-                    "dismissed",
-                    next_ver,
-                    OutboundCard {
-                        text: format!("🗑 已忽略：{}", spec.title),
-                        rows: vec![],
-                    },
-                )
-                .await?;
-                Ok("已忽略".into())
+                let sent = self
+                    .commit_card_edit(
+                        channel,
+                        card,
+                        meta,
+                        "dismissed",
+                        next_ver,
+                        OutboundCard {
+                            text: format!("🗑 已忽略：{}", spec.title),
+                            rows: vec![],
+                        },
+                    )
+                    .await?;
+                Ok(("已忽略".into(), sent))
             }
-            ("un", ControlledCardAction::CalEventTransition { event_id, undo_action: Some(undo), .. }) => {
+            (
+                "un",
+                ControlledCardAction::CalEventTransition {
+                    event_id,
+                    undo_action: Some(undo),
+                    ..
+                },
+            ) => {
                 if card.status != "confirmed" {
-                    return Ok("这张卡片没有可撤回的操作".into());
+                    return Ok(("这张卡片没有可撤回的操作".into(), false));
                 }
                 let restored = cal
                     .transition_event(event_id, undo, Some(card.target_version))
                     .await?;
-                self.commit_card_edit(
-                    channel,
-                    card,
-                    meta,
-                    "restored",
-                    restored.version,
-                    OutboundCard {
-                        text: format!("↩️ 已撤回：{}", spec.title),
-                        rows: vec![],
-                    },
-                )
-                .await?;
-                Ok("已撤回刚才的操作".into())
+                let sent = self
+                    .commit_card_edit(
+                        channel,
+                        card,
+                        meta,
+                        "restored",
+                        restored.version,
+                        OutboundCard {
+                            text: format!("↩️ 已撤回：{}", spec.title),
+                            rows: vec![],
+                        },
+                    )
+                    .await?;
+                Ok(("已撤回刚才的操作".into(), sent))
             }
-            ("ok", ControlledCardAction::CalTodoTransition { todo_id, confirm_action, .. }) => {
+            (
+                "ok",
+                ControlledCardAction::CalTodoTransition {
+                    todo_id,
+                    confirm_action,
+                    ..
+                },
+            ) => {
                 if card.status != "open" {
-                    return Ok("这张卡片已处理".into());
+                    return Ok(("这张卡片已处理".into(), false));
                 }
                 let updated = cal
                     .transition_todo(todo_id, confirm_action, Some(card.target_version))
                     .await?;
-                self.commit_card_edit(
-                    channel,
-                    card,
-                    meta,
-                    "confirmed",
-                    updated.version,
-                    OutboundCard {
-                        text: format!("✅ 已确认待办：{}", updated.title),
-                        rows: vec![],
-                    },
-                )
-                .await?;
-                Ok("已确认待办".into())
+                let sent = self
+                    .commit_card_edit(
+                        channel,
+                        card,
+                        meta,
+                        "confirmed",
+                        updated.version,
+                        OutboundCard {
+                            text: format!("✅ 已确认待办：{}", updated.title),
+                            rows: vec![],
+                        },
+                    )
+                    .await?;
+                Ok(("已确认待办".into(), sent))
             }
-            ("ig", ControlledCardAction::CalTodoTransition { todo_id, dismiss_action, .. }) => {
+            (
+                "ig",
+                ControlledCardAction::CalTodoTransition {
+                    todo_id,
+                    dismiss_action,
+                    ..
+                },
+            ) => {
                 if card.status != "open" {
-                    return Ok("该卡片已处理".into());
+                    return Ok(("该卡片已处理".into(), false));
                 }
                 let next_ver = if let Some(action) = dismiss_action {
                     cal.transition_todo(todo_id, action, Some(card.target_version))
@@ -980,59 +1034,72 @@ impl CardRouter {
                 } else {
                     card.target_version
                 };
-                self.commit_card_edit(
-                    channel,
-                    card,
-                    meta,
-                    "dismissed",
-                    next_ver,
-                    OutboundCard {
-                        text: format!("🗑 已忽略待办：{}", spec.title),
-                        rows: vec![],
-                    },
-                )
-                .await?;
-                Ok("已忽略待办".into())
+                let sent = self
+                    .commit_card_edit(
+                        channel,
+                        card,
+                        meta,
+                        "dismissed",
+                        next_ver,
+                        OutboundCard {
+                            text: format!("🗑 已忽略待办：{}", spec.title),
+                            rows: vec![],
+                        },
+                    )
+                    .await?;
+                Ok(("已忽略待办".into(), sent))
             }
-            ("ok", ControlledCardAction::HookToggle { hook_name, enable_on_confirm }) => {
+            (
+                "ok",
+                ControlledCardAction::HookToggle {
+                    hook_name,
+                    enable_on_confirm,
+                },
+            ) => {
                 if card.status != "open" {
-                    return Ok("该卡片已处理".into());
+                    return Ok(("该卡片已处理".into(), false));
                 }
                 let key = format!("card:{}:ok:{}", card.card_id, card.target_version);
                 self.store
                     .set_hook_enabled_once(Some(&key), hook_name, *enable_on_confirm)?;
-                let label = if *enable_on_confirm { "已启用 Hook" } else { "已停用 Hook" };
-                self.commit_card_edit(
-                    channel,
-                    card,
-                    meta,
-                    "confirmed",
-                    card.target_version + 1,
-                    OutboundCard {
-                        text: format!("✅ {label}：{hook_name}"),
-                        rows: vec![],
-                    },
-                )
-                .await?;
-                Ok(label.into())
+                let label = if *enable_on_confirm {
+                    "已启用 Hook"
+                } else {
+                    "已停用 Hook"
+                };
+                let sent = self
+                    .commit_card_edit(
+                        channel,
+                        card,
+                        meta,
+                        "confirmed",
+                        card.target_version + 1,
+                        OutboundCard {
+                            text: format!("✅ {label}：{hook_name}"),
+                            rows: vec![],
+                        },
+                    )
+                    .await?;
+                Ok((label.into(), sent))
             }
             ("ig", ControlledCardAction::HookToggle { .. }) => {
                 if card.status != "open" {
-                    return Ok("该卡片已处理".into());
+                    return Ok(("该卡片已处理".into(), false));
                 }
-                self.commit_card_edit(
-                    channel,
-                    card,
-                    meta,
-                    "dismissed",
-                    card.target_version,
-                    OutboundCard {
-                        text: format!("🗑 已忽略：{}", spec.title),
-                        rows: vec![],
-                    },
-                )
-                .await?;
-                Ok("已忽略".into())
+                let sent = self
+                    .commit_card_edit(
+                        channel,
+                        card,
+                        meta,
+                        "dismissed",
+                        card.target_version,
+                        OutboundCard {
+                            text: format!("🗑 已忽略：{}", spec.title),
+                            rows: vec![],
+                        },
+                    )
+                    .await?;
+                Ok(("已忽略".into(), sent))
             }
             _ => bail!("unsupported controlled card action `{op}`"),
         }
@@ -1045,86 +1112,121 @@ impl CardRouter {
         user_id: &str,
         text: &str,
         mailbox_tx: Option<&MailboxSender>,
+        inbound_update_id: Option<i64>,
     ) -> Result<Option<QuickReplyOutcome>> {
-        let Some(cmd) = parse_quick_reply_command(text) else {
-            return Ok(None);
-        };
-        let cards = self
-            .store
-            .list_recent_channel_cards_for_chat(channel.name(), chat_id, 10)?;
-        let mut active: Vec<(ChannelCard, Vec<serde_json::Value>)> = Vec::new();
-        for card in cards {
-            let meta: serde_json::Value = serde_json::from_str(&card.payload_json)?;
-            let Some(options) = meta.get("quick_replies").and_then(|v| v.as_array()) else {
-                continue;
-            };
-            if options.is_empty() {
-                continue;
-            }
-            active.push((card, options.clone()));
-        }
-        if active.is_empty() {
-            return Ok(None);
+        #[derive(Serialize, Deserialize)]
+        struct BoundQuickReply {
+            card_id: String,
+            callback: String,
         }
 
-        let target = if let Some(tag) = cmd.tag {
-            let tag_lower = tag.to_ascii_lowercase();
-            let matching: Vec<(ChannelCard, String)> = active
-                .into_iter()
-                .filter(|(card, _)| card.card_id.to_ascii_lowercase().ends_with(&tag_lower))
-                .filter_map(|(card, options)| {
-                    options
-                        .iter()
-                        .find(|opt| opt["num"].as_u64() == Some(cmd.num as u64))
-                        .and_then(|opt| opt["callback"].as_str().map(str::to_owned))
-                        .map(|cb| (card, cb))
-                })
-                .collect();
-            if matching.len() > 1 {
+        let binding_key =
+            inbound_update_id.map(|uid| format!("inbound:{}:{uid}:quick_reply", channel.name()));
+        let bound = match binding_key.as_deref() {
+            Some(key) => self.store.tool_result::<BoundQuickReply>(key)?,
+            None => None,
+        };
+
+        let (card, callback) = if let Some(bound) = bound {
+            let Some(card) = self.store.get_channel_card(&bound.card_id)? else {
                 return Ok(Some(QuickReplyOutcome {
-                    card_id: String::new(),
-                    op: "ambiguous".into(),
-                    toast: format!("匹配到多张以 `{tag}` 结尾的卡片，请提供更完整的卡片短码"),
+                    card_id: bound.card_id,
+                    op: String::new(),
+                    toast: "卡片记录不存在或已过期".into(),
                     card_message_sent: false,
                     reschedule_delivery_id: None,
                 }));
-            }
-            matching.into_iter().next()
-        } else if active.len() > 1 {
-            let sample_tag = short_card_tag(&active[0].0.card_id);
-            return Ok(Some(QuickReplyOutcome {
-                card_id: String::new(),
-                op: "ambiguous".into(),
-                toast: format!(
-                    "当前有 {} 张待操作卡片，请带短码回复（例如 #{sample_tag}.{}）",
-                    active.len(),
-                    cmd.num
-                ),
-                card_message_sent: false,
-                reschedule_delivery_id: None,
-            }));
+            };
+            (card, bound.callback)
         } else {
-            let (card, options) = active.into_iter().next().unwrap();
-            options
-                .iter()
-                .find(|opt| opt["num"].as_u64() == Some(cmd.num as u64))
-                .and_then(|opt| opt["callback"].as_str().map(str::to_owned))
-                .map(|cb| (card, cb))
+            let Some(cmd) = parse_quick_reply_command(text) else {
+                return Ok(None);
+            };
+            let cards =
+                self.store
+                    .list_recent_channel_cards_for_chat(channel.name(), chat_id, 10)?;
+            let mut active: Vec<(ChannelCard, Vec<serde_json::Value>)> = Vec::new();
+            for card in cards {
+                let meta: serde_json::Value = serde_json::from_str(&card.payload_json)?;
+                let Some(options) = meta.get("quick_replies").and_then(|v| v.as_array()) else {
+                    continue;
+                };
+                if options.is_empty() {
+                    continue;
+                }
+                active.push((card, options.clone()));
+            }
+            if active.is_empty() {
+                return Ok(None);
+            }
+
+            let target = if let Some(tag) = cmd.tag {
+                let tag_lower = tag.to_ascii_lowercase();
+                let matching: Vec<(ChannelCard, String)> = active
+                    .into_iter()
+                    .filter(|(card, _)| card.card_id.to_ascii_lowercase().ends_with(&tag_lower))
+                    .filter_map(|(card, options)| {
+                        options
+                            .iter()
+                            .find(|opt| opt["num"].as_u64() == Some(cmd.num as u64))
+                            .and_then(|opt| opt["callback"].as_str().map(str::to_owned))
+                            .map(|cb| (card, cb))
+                    })
+                    .collect();
+                if matching.len() > 1 {
+                    return Ok(Some(QuickReplyOutcome {
+                        card_id: String::new(),
+                        op: "ambiguous".into(),
+                        toast: format!("匹配到多张以 `{tag}` 结尾的卡片，请提供更完整的卡片短码"),
+                        card_message_sent: false,
+                        reschedule_delivery_id: None,
+                    }));
+                }
+                matching.into_iter().next()
+            } else if active.len() > 1 {
+                let sample_tag = short_card_tag(&active[0].0.card_id);
+                return Ok(Some(QuickReplyOutcome {
+                    card_id: String::new(),
+                    op: "ambiguous".into(),
+                    toast: format!(
+                        "当前有 {} 张待操作卡片，请带短码回复（例如 #{sample_tag}.{}）",
+                        active.len(),
+                        cmd.num
+                    ),
+                    card_message_sent: false,
+                    reschedule_delivery_id: None,
+                }));
+            } else {
+                let (card, options) = active.into_iter().next().unwrap();
+                options
+                    .iter()
+                    .find(|opt| opt["num"].as_u64() == Some(cmd.num as u64))
+                    .and_then(|opt| opt["callback"].as_str().map(str::to_owned))
+                    .map(|cb| (card, cb))
+            };
+
+            let Some((card, callback)) = target else {
+                return Ok(None);
+            };
+            if let Some(key) = binding_key.as_deref() {
+                self.store.save_tool_result(
+                    key,
+                    &BoundQuickReply {
+                        card_id: card.card_id.clone(),
+                        callback: callback.clone(),
+                    },
+                )?;
+            }
+            (card, callback)
         };
 
-        let Some((card, callback)) = target else {
-            return Ok(None);
-        };
         let op = parse_card_callback(&callback)
             .map(|p| p.op)
             .unwrap_or_default();
-        let before_updated = card.updated_at_ms;
-        let (toast, reschedule_delivery_id) = self
+        let (toast, reschedule_delivery_id, sent_edit) = self
             .handle_callback_inner(channel, user_id, &callback, mailbox_tx)
             .await?;
-        let after = self.store.get_channel_card(&card.card_id)?;
-        let card_message_sent = !channel.capabilities().editable_cards
-            && after.is_some_and(|c| c.updated_at_ms > before_updated && c.status != "open");
+        let card_message_sent = !channel.capabilities().editable_cards && sent_edit;
         Ok(Some(QuickReplyOutcome {
             card_id: card.card_id,
             op,
@@ -1141,7 +1243,7 @@ impl CardRouter {
         callback_data: &str,
         mailbox_tx: &MailboxSender,
     ) -> Result<String> {
-        let (toast, _) = self
+        let (toast, _, _) = self
             .handle_callback_inner(channel, user_id, callback_data, Some(mailbox_tx))
             .await?;
         Ok(toast)
@@ -1153,7 +1255,7 @@ impl CardRouter {
         user_id: &str,
         callback_data: &str,
         mailbox_tx: Option<&MailboxSender>,
-    ) -> Result<(String, Option<String>)> {
+    ) -> Result<(String, Option<String>, bool)> {
         let Some(parsed) = parse_card_callback(callback_data) else {
             bail!("unrecognized callback_data: {callback_data}");
         };
@@ -1162,35 +1264,36 @@ impl CardRouter {
         let _guard = lock.lock().await;
 
         let Some(mut card) = self.store.get_channel_card(&parsed.card_id)? else {
-            return Ok(("卡片记录不存在或已过期".to_string(), None));
+            return Ok(("卡片记录不存在或已过期".to_string(), None, false));
         };
 
         let mut meta: serde_json::Value = serde_json::from_str(&card.payload_json)?;
-        self.deliver_pending_edit(channel, &card, &mut meta).await?;
+        let mut sent_pending = self.deliver_pending_edit(channel, &card, &mut meta).await?;
         if card.card_kind == "controlled_action" {
-            let toast = self
+            let (toast, sent_edit) = self
                 .handle_controlled_card(channel, &card, &mut meta, &parsed.op)
                 .await?;
-            return Ok((toast, None));
+            return Ok((toast, None, sent_pending || sent_edit));
         }
         if Self::is_todo_card(&card) {
-            let toast = self
+            let (toast, sent_edit) = self
                 .handle_todo_card(channel, &card, &mut meta, &parsed.op)
                 .await?;
-            return Ok((toast, None));
+            return Ok((toast, None, sent_pending || sent_edit));
         }
         if parsed.op == "ok" {
-            let toast = self.confirm_card(channel, &card, &mut meta).await?;
-            return Ok((toast, None));
+            let (toast, sent_edit) = self.confirm_card(channel, &card, &mut meta).await?;
+            return Ok((toast, None, sent_pending || sent_edit));
         }
         if card.status == "open" && meta.get("confirm_before").is_some() {
-            self.confirm_card(channel, &card, &mut meta).await?;
+            let (_, sent_edit) = self.confirm_card(channel, &card, &mut meta).await?;
+            sent_pending |= sent_edit;
             let Some(updated) = self.store.get_channel_card(&parsed.card_id)? else {
-                return Ok(("卡片记录不存在或已过期".into(), None));
+                return Ok(("卡片记录不存在或已过期".into(), None, sent_pending));
             };
             card = updated;
             if card.status == "open" {
-                return Ok(("日程已变更，这张卡片已过期".into(), None));
+                return Ok(("日程已变更，这张卡片已过期".into(), None, sent_pending));
             }
         }
         let title = meta
@@ -1206,7 +1309,7 @@ impl CardRouter {
         match parsed.op.as_str() {
             "ig" => {
                 if card.status != "open" {
-                    return Ok(("该卡片已处理".to_string(), None));
+                    return Ok(("该卡片已处理".to_string(), None, sent_pending));
                 }
                 if card.card_kind == "conflict_update" {
                     let proposed_change = meta
@@ -1224,21 +1327,26 @@ impl CardRouter {
                         text: format!("🗑 已忽略变更建议：{title}（原确认日程保持不变）"),
                         rows: vec![],
                     };
-                    self.commit_card_edit(
-                        channel,
-                        &card,
-                        &mut meta,
-                        "dismissed",
-                        card.target_version,
-                        refreshed,
-                    )
-                    .await?;
+                    let sent_edit = self
+                        .commit_card_edit(
+                            channel,
+                            &card,
+                            &mut meta,
+                            "dismissed",
+                            card.target_version,
+                            refreshed,
+                        )
+                        .await?;
                     info!(
                         card_id = %card.card_id,
                         event_id = %card.target_id,
                         "0-token conflict update card dismissed without altering confirmed event"
                     );
-                    return Ok(("已忽略该变更建议，原日程保持不变".to_string(), None));
+                    return Ok((
+                        "已忽略该变更建议，原日程保持不变".to_string(),
+                        None,
+                        sent_pending || sent_edit,
+                    ));
                 }
                 let result = cal
                     .dismiss_event(&card.target_id, Some(card.target_version))
@@ -1246,7 +1354,7 @@ impl CardRouter {
                 let updated = match result {
                     Ok(event) => event,
                     Err(error) if http_status(&error).is_some_and(|s| s.as_u16() == 409) => {
-                        return Ok(("日程已变更，这张卡片已过期".into(), None));
+                        return Ok(("日程已变更，这张卡片已过期".into(), None, sent_pending));
                     }
                     Err(error) => return Err(error),
                 };
@@ -1257,10 +1365,6 @@ impl CardRouter {
                         callback_data: encode_card_callback(&card.card_id, "un"),
                     }]],
                 };
-                if !channel.capabilities().native_buttons {
-                    let (_, options) = render_degraded_card(&refreshed);
-                    meta["quick_replies"] = serde_json::to_value(options)?;
-                }
                 meta["pending_edit"] = serde_json::to_value(refreshed)?;
                 self.store.dismiss_calendar_card(
                     &card.card_id,
@@ -1274,29 +1378,37 @@ impl CardRouter {
                     target_version: updated.version,
                     ..card
                 };
-                self.deliver_pending_edit(channel, &dismissed, &mut meta)
+                let sent_edit = self
+                    .deliver_pending_edit(channel, &dismissed, &mut meta)
                     .await?;
                 info!(card_id = %dismissed.card_id, event_id = %dismissed.target_id, "0-token card dismissed");
-                Ok(("已忽略并记入防打扰样本".to_string(), None))
+                Ok((
+                    "已忽略并记入防打扰样本".to_string(),
+                    None,
+                    sent_pending || sent_edit,
+                ))
             }
             "un" => {
                 if card.status == "restored" {
-                    return Ok(("已撤回，无需重复点击".to_string(), None));
+                    return Ok(("已撤回，无需重复点击".to_string(), None, sent_pending));
                 }
                 if card.status != "confirmed"
                     && !(card.status == "dismissed" && card.card_kind == "tentative_proposal")
                 {
-                    return Ok(("这张卡片没有可撤回的操作".into(), None));
+                    return Ok(("这张卡片没有可撤回的操作".into(), None, sent_pending));
                 }
                 let version = Some(card.target_version);
                 let result = match card.card_kind.as_str() {
                     "confirmed_direct" => cal.cancel_event(&card.target_id, version).await,
-                    _ => cal.transition_event(&card.target_id, "restore", version).await,
+                    _ => {
+                        cal.transition_event(&card.target_id, "restore", version)
+                            .await
+                    }
                 };
                 let restored = match result {
                     Ok(event) => event,
                     Err(error) if http_status(&error).is_some_and(|s| s.as_u16() == 409) => {
-                        return Ok(("日程已变更，这张撤回卡已过期".into(), None));
+                        return Ok(("日程已变更，这张撤回卡已过期".into(), None, sent_pending));
                     }
                     Err(error) => return Err(error),
                 };
@@ -1304,17 +1416,22 @@ impl CardRouter {
                     text: format!("↩️ 已撤回变更：{title}（撤回后状态：{}）", restored.status),
                     rows: vec![],
                 };
-                self.commit_card_edit(
-                    channel,
-                    &card,
-                    &mut meta,
-                    "restored",
-                    restored.version,
-                    refreshed,
-                )
-                .await?;
+                let sent_edit = self
+                    .commit_card_edit(
+                        channel,
+                        &card,
+                        &mut meta,
+                        "restored",
+                        restored.version,
+                        refreshed,
+                    )
+                    .await?;
                 info!(card_id = %card.card_id, event_id = %card.target_id, "0-token card restored");
-                Ok(("已撤回刚才的操作".to_string(), None))
+                Ok((
+                    "已撤回刚才的操作".to_string(),
+                    None,
+                    sent_pending || sent_edit,
+                ))
             }
             "rs" => {
                 if card.channel != channel.name()
@@ -1324,7 +1441,7 @@ impl CardRouter {
                     )
                     || card.status != "open"
                 {
-                    return Ok(("这张待确认卡片已失效".to_string(), None));
+                    return Ok(("这张待确认卡片已失效".to_string(), None, sent_pending));
                 }
                 let prompt = StoredChatReply {
                     channel: Some(channel.name().to_owned()),
@@ -1352,7 +1469,11 @@ impl CardRouter {
                         delivery_id: delivery_id.clone(),
                     });
                 }
-                Ok(("直接在聊天框发新时间给我即可".to_string(), Some(delivery_id)))
+                Ok((
+                    "直接在聊天框发新时间给我即可".to_string(),
+                    Some(delivery_id),
+                    sent_pending,
+                ))
             }
             other => bail!("unsupported card action `{other}`"),
         }
@@ -1360,12 +1481,16 @@ impl CardRouter {
 }
 
 pub fn render_calendar_card_text(ev: &CalendarEvent, tz: &str, badge: &str) -> String {
-    let start_str = format_ms_in_tz(ev.start_at_ms, tz);
-    let end_str = format_ms_in_tz(ev.end_at_ms, tz);
-    let mut lines = vec![
-        format!("📅 {} · {}", ev.title, badge),
-        format!("🕒 {start_str} — {end_str}"),
-    ];
+    let time_line = if ev.all_day
+        && let Ok((start_date, end_date)) = all_day_event_dates(ev, tz)
+    {
+        format!("🕒 {start_date} — {end_date}（全天）")
+    } else {
+        let start_str = format_ms_in_tz(ev.start_at_ms, tz);
+        let end_str = format_ms_in_tz(ev.end_at_ms, tz);
+        format!("🕒 {start_str} — {end_str}")
+    };
+    let mut lines = vec![format!("📅 {} · {}", ev.title, badge), time_line];
     if let Some(loc) = ev.location.as_deref().filter(|s| !s.trim().is_empty()) {
         lines.push(format!("📍 {loc}"));
     }
@@ -1438,7 +1563,19 @@ fn conflict_preview(
                 current.location.as_deref().unwrap_or("未设置地点")
             ));
         }
-        if patch.start_at_ms.is_some() || patch.end_at_ms.is_some() {
+        if patch.start_date.is_some() || patch.end_date.is_some() {
+            if let Ok((cur_start, cur_end)) = all_day_event_dates(current, tz) {
+                lines.push(format!("原日期 {cur_start} — {cur_end}"));
+                lines.push(format!(
+                    "新日期 {} — {}",
+                    patch
+                        .start_date
+                        .as_deref()
+                        .unwrap_or(&cur_start.to_string()),
+                    patch.end_date.as_deref().unwrap_or(&cur_end.to_string())
+                ));
+            }
+        } else if patch.start_at_ms.is_some() || patch.end_at_ms.is_some() {
             lines.push(format!(
                 "原时间 {} — {}",
                 format_ms_in_tz(current.start_at_ms, tz),
@@ -1460,6 +1597,76 @@ fn conflict_preview(
     lines.join("\n")
 }
 
+fn extract_all_day_date(raw: &str, assistant_tz: &str) -> Result<jiff::civil::Date> {
+    let s = raw.trim();
+    if let Ok(zoned) = s.parse::<jiff::Zoned>() {
+        return Ok(zoned.date());
+    }
+    if let Ok(ts) = s.parse::<jiff::Timestamp>() {
+        let tz = jiff::tz::TimeZone::get(assistant_tz).unwrap_or(jiff::tz::TimeZone::UTC);
+        return Ok(ts.to_zoned(tz).date());
+    }
+    if let Ok(date) = s.parse::<jiff::civil::Date>() {
+        return Ok(date);
+    }
+    if let Ok(dt) = s.replace(' ', "T").parse::<jiff::civil::DateTime>() {
+        return Ok(dt.date());
+    }
+    bail!("invalid date/time for all-day event: {s}")
+}
+
+#[cfg(test)]
+#[test]
+fn all_day_dates_normalize_equivalent_numeric_and_utc_offsets() -> Result<()> {
+    for value in [
+        "2026-05-11T16:00:00Z",
+        "2026-05-11T16:00:00+00:00",
+        "2026-05-12T01:00:00+09:00",
+    ] {
+        assert_eq!(
+            extract_all_day_date(value, "Asia/Shanghai")?,
+            jiff::civil::date(2026, 5, 12),
+            "{value}"
+        );
+    }
+    assert_eq!(
+        extract_all_day_date("2026-05-11", "Asia/Shanghai")?,
+        jiff::civil::date(2026, 5, 11)
+    );
+    Ok(())
+}
+
+fn all_day_event_dates(
+    current: &CalendarEvent,
+    fallback_tz: &str,
+) -> Result<(jiff::civil::Date, jiff::civil::Date)> {
+    let ev_tz = jiff::tz::TimeZone::get(&current.timezone)
+        .or_else(|_| jiff::tz::TimeZone::get(fallback_tz))
+        .unwrap_or(jiff::tz::TimeZone::UTC);
+    let cur_start = match current
+        .start_date
+        .as_deref()
+        .and_then(|s| s.parse::<jiff::civil::Date>().ok())
+    {
+        Some(d) => d,
+        None => jiff::Timestamp::from_millisecond(current.start_at_ms)?
+            .to_zoned(ev_tz.clone())
+            .date(),
+    };
+    let cur_end = match current
+        .end_date
+        .as_deref()
+        .and_then(|s| s.parse::<jiff::civil::Date>().ok())
+    {
+        Some(d) => d,
+        None => jiff::Timestamp::from_millisecond(current.end_at_ms)?
+            .to_zoned(ev_tz)
+            .date()
+            .max(cur_start.tomorrow()?),
+    };
+    Ok((cur_start, cur_end))
+}
+
 fn build_conflict_patch(
     conflict: &ConflictUpdateItem,
     current: &CalendarEvent,
@@ -1475,26 +1682,6 @@ fn build_conflict_patch(
             ..Default::default()
         }));
     }
-    let (mut start, mut end) = crate::patrol::resolved_conflict_times(conflict, current, tz)?;
-    if current.all_day && (start.is_some() || end.is_some()) {
-        let parsed_tz = jiff::tz::TimeZone::get(tz)?;
-        let normalize = |ms: i64| -> Result<i64> {
-            let date = jiff::Timestamp::from_millisecond(ms)?
-                .to_zoned(parsed_tz.clone())
-                .date();
-            Ok(date
-                .at(0, 0, 0, 0)
-                .to_zoned(parsed_tz.clone())?
-                .timestamp()
-                .as_millisecond())
-        };
-        if let Some(ms) = start {
-            start = Some(normalize(ms)?);
-        }
-        if let Some(ms) = end {
-            end = Some(normalize(ms)?);
-        }
-    }
     let clean = |s: &Option<String>| {
         s.as_deref()
             .map(str::trim)
@@ -1503,6 +1690,67 @@ fn build_conflict_patch(
     };
     let title = clean(&conflict.new_title);
     let location = clean(&conflict.new_location).map(Some);
+
+    if current.all_day {
+        let new_start = clean(&conflict.new_start_at_rfc3339)
+            .map(|s| extract_all_day_date(&s, tz))
+            .transpose()?;
+        let new_end = clean(&conflict.new_end_at_rfc3339)
+            .map(|s| extract_all_day_date(&s, tz))
+            .transpose()?;
+        let (start_date, end_date, start_at_ms, end_at_ms) =
+            if new_start.is_some() || new_end.is_some() {
+                let (cur_start, cur_end) = all_day_event_dates(current, tz)?;
+                let span_days = cur_start.until(cur_end)?.get_days().max(1);
+                let final_start = new_start.unwrap_or(cur_start);
+                let mut final_end = match (new_start, new_end) {
+                    (Some(s), None) => s.checked_add(jiff::ToSpan::days(span_days))?,
+                    (_, Some(e)) => e,
+                    (None, None) => cur_end,
+                };
+                anyhow::ensure!(final_end >= final_start, "结束日期早于开始日期");
+                if final_end == final_start {
+                    final_end = final_start.tomorrow()?;
+                }
+                let ev_tz = jiff::tz::TimeZone::get(&current.timezone)
+                    .or_else(|_| jiff::tz::TimeZone::get(tz))
+                    .unwrap_or(jiff::tz::TimeZone::UTC);
+                let s_ms = final_start
+                    .at(0, 0, 0, 0)
+                    .to_zoned(ev_tz.clone())?
+                    .timestamp()
+                    .as_millisecond();
+                let e_ms = final_end
+                    .at(0, 0, 0, 0)
+                    .to_zoned(ev_tz)?
+                    .timestamp()
+                    .as_millisecond();
+                (
+                    Some(final_start.to_string()),
+                    Some(final_end.to_string()),
+                    Some(s_ms),
+                    Some(e_ms),
+                )
+            } else {
+                (None, None, None, None)
+            };
+        if start_date.is_none() && end_date.is_none() && title.is_none() && location.is_none() {
+            return Ok(None);
+        }
+        return Ok(Some(PatchCalendarRequest {
+            version: Some(current.version),
+            title,
+            location,
+            start_at_ms,
+            end_at_ms,
+            start_date,
+            end_date,
+            status: None,
+            ..Default::default()
+        }));
+    }
+
+    let (start, end) = crate::patrol::resolved_conflict_times(conflict, current, tz)?;
     if start.is_none() && end.is_none() && title.is_none() && location.is_none() {
         return Ok(None);
     }

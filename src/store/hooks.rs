@@ -22,11 +22,27 @@ pub struct HookRecord {
     pub last_run_at_ms: Option<i64>,
     pub last_outcome: Option<String>,
     pub last_error: Option<String>,
+    pub builtin: bool,
+    pub target_channel: Option<String>,
+    pub target_chat_id: Option<String>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+impl HookRecord {
+    pub(crate) fn trusted_builtin(&self) -> bool {
+        self.builtin && crate::hooks::builtin_script(&self.name) == Some(self.script.as_str())
+    }
+
+    pub(crate) fn review_config(&self) -> serde_json::Value {
+        serde_json::json!({"name":self.name,"script":self.script,"poll_interval_secs":self.poll_interval_secs,
+            "wake_prompt":self.wake_prompt,"worker_profile":self.worker_profile,"priority":self.priority,
+            "debounce_ms":self.debounce_ms,"expires_at_ms":self.expires_at_ms,"builtin":self.builtin,
+            "target_channel":self.target_channel,"target_chat_id":self.target_chat_id})
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HookUpsert {
     pub name: String,
     pub description: String,
@@ -38,6 +54,10 @@ pub struct HookUpsert {
     pub worker_profile: String,
     pub expires_at_ms: Option<i64>,
     pub max_consecutive_failures: i64,
+    #[serde(default)]
+    pub target_channel: Option<String>,
+    #[serde(default)]
+    pub target_chat_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -58,7 +78,7 @@ pub struct HookRunRecord {
 const HOOK_COLS: &str = "name, description, script, poll_interval_secs, wake_prompt, priority,
     debounce_ms, worker_profile, expires_at_ms, enabled, consecutive_failures,
     max_consecutive_failures, circuit_state, last_run_at_ms, last_outcome, last_error,
-    created_at_ms, updated_at_ms";
+    builtin, target_channel, target_chat_id, created_at_ms, updated_at_ms";
 
 fn read_hook(row: &Row<'_>) -> rusqlite::Result<HookRecord> {
     Ok(HookRecord {
@@ -78,8 +98,11 @@ fn read_hook(row: &Row<'_>) -> rusqlite::Result<HookRecord> {
         last_run_at_ms: row.get(13)?,
         last_outcome: row.get(14)?,
         last_error: row.get(15)?,
-        created_at_ms: row.get(16)?,
-        updated_at_ms: row.get(17)?,
+        builtin: row.get::<_, i64>(16)? != 0,
+        target_channel: row.get(17)?,
+        target_chat_id: row.get(18)?,
+        created_at_ms: row.get(19)?,
+        updated_at_ms: row.get(20)?,
     })
 }
 
@@ -101,15 +124,24 @@ fn read_hook_run(row: &Row<'_>) -> rusqlite::Result<HookRunRecord> {
 
 impl Store {
     pub fn upsert_hook_once(&self, key: Option<&str>, hook: &HookUpsert) -> Result<HookRecord> {
-        self.local_tool_write(key, |tx| {
+        self.upsert_reviewed_hook(key, hook, None)
+    }
+
+    pub(crate) fn upsert_reviewed_hook(
+        &self,
+        key: Option<&str>,
+        hook: &HookUpsert,
+        permit: Option<&crate::tools::approval::Permit>,
+    ) -> Result<HookRecord> {
+        self.local_tool_write_reviewed(key,permit, |tx| {
             let now = now_ms();
-            tx.execute(
+            let changed = tx.execute(
                 "INSERT INTO hooks (
                     name, description, script, poll_interval_secs, wake_prompt, priority,
                     debounce_ms, worker_profile, expires_at_ms, enabled,
                     consecutive_failures, max_consecutive_failures, circuit_state,
-                    created_at_ms, updated_at_ms
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, 0, ?10, 'closed', ?11, ?11)
+                    builtin, target_channel, target_chat_id, created_at_ms, updated_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, 0, ?10, 'closed', 0, ?11, ?12, ?13, ?13)
                  ON CONFLICT(name) DO UPDATE SET
                     description = excluded.description,
                     script = excluded.script,
@@ -124,7 +156,9 @@ impl Store {
                     max_consecutive_failures = excluded.max_consecutive_failures,
                     circuit_state = 'closed',
                     last_error = NULL,
-                    updated_at_ms = excluded.updated_at_ms",
+                    target_channel = COALESCE(excluded.target_channel, hooks.target_channel),
+                    target_chat_id = COALESCE(excluded.target_chat_id, hooks.target_chat_id),
+                    updated_at_ms = excluded.updated_at_ms WHERE hooks.builtin=0",
                 params![
                     hook.name,
                     hook.description,
@@ -136,9 +170,12 @@ impl Store {
                     hook.worker_profile,
                     hook.expires_at_ms,
                     hook.max_consecutive_failures.max(1),
+                    hook.target_channel,
+                    hook.target_chat_id,
                     now,
                 ],
             )?;
+            anyhow::ensure!(changed == 1, "cannot overwrite builtin hook");
             Ok(tx.query_row(
                 &format!("SELECT {HOOK_COLS} FROM hooks WHERE name = ?1"),
                 [&hook.name],
@@ -148,14 +185,18 @@ impl Store {
     }
 
     pub fn seed_builtin_hook(&self, hook: &HookUpsert) -> Result<bool> {
+        anyhow::ensure!(
+            crate::hooks::builtin_script(&hook.name) == Some(hook.script.as_str()),
+            "builtin hook script must match the bundled probe"
+        );
         let now = now_ms();
         let rows = self.lock().execute(
             "INSERT INTO hooks (
                 name, description, script, poll_interval_secs, wake_prompt, priority,
                 debounce_ms, worker_profile, expires_at_ms, enabled,
                 consecutive_failures, max_consecutive_failures, circuit_state,
-                created_at_ms, updated_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, 0, ?10, 'closed', ?11, ?11)
+                builtin, target_channel, target_chat_id, created_at_ms, updated_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, 0, ?10, 'closed', 1, NULL, NULL, ?11, ?11)
              ON CONFLICT(name) DO NOTHING",
             params![
                 hook.name,
@@ -174,13 +215,65 @@ impl Store {
         Ok(rows > 0)
     }
 
+    pub(crate) fn refresh_migrated_builtin_hooks(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+        let mut stmt = tx.prepare(
+            "SELECT name, script FROM hooks
+             WHERE builtin=1 OR name IN ('hub-urgent', 'hub-digest', 'cal-reminders')",
+        )?;
+        let hooks = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
+        for (name, script) in hooks {
+            match crate::hooks::builtin_script(&name) {
+                Some(current) if crate::hooks::is_recognized_builtin_script(&name, &script) => {
+                    tx.execute(
+                        "UPDATE hooks SET script=?2, builtin=1 WHERE name=?1",
+                        params![name, current],
+                    )?;
+                }
+                _ => {
+                    tx.execute(
+                        "UPDATE hooks SET builtin=0 WHERE name=?1 AND builtin=1",
+                        [&name],
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn set_hook_enabled_once(
         &self,
         key: Option<&str>,
         name: &str,
         enabled: bool,
     ) -> Result<Option<HookRecord>> {
-        self.local_tool_write(key, |tx| {
+        self.set_hook_enabled_after_review(key, name, enabled, None, None)
+    }
+
+    pub(crate) fn set_hook_enabled_after_review(
+        &self,
+        key: Option<&str>,
+        name: &str,
+        enabled: bool,
+        expected: Option<&HookRecord>,
+        permit: Option<&crate::tools::approval::Permit>,
+    ) -> Result<Option<HookRecord>> {
+        self.local_tool_write_reviewed(key, permit, |tx| {
+            if let Some(expected) = expected {
+                let current = tx.query_row(
+                    &format!("SELECT {HOOK_COLS} FROM hooks WHERE name=?1"),
+                    [name],
+                    read_hook,
+                )?;
+                anyhow::ensure!(
+                    current.review_config() == expected.review_config(),
+                    "Hook 配置已变更，请重新审批"
+                );
+            }
             let now = now_ms();
             let updated = if enabled {
                 tx.execute(
@@ -293,8 +386,7 @@ impl Store {
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()?;
-        let (prev_fail, max_fail, prev_circuit) =
-            existing.unwrap_or((0, 3, "closed".to_string()));
+        let (prev_fail, max_fail, prev_circuit) = existing.unwrap_or((0, 3, "closed".to_string()));
 
         let (failures, tripped, next_circuit, next_enabled) = if run.outcome == "fault" {
             let next = prev_fail.saturating_add(1);

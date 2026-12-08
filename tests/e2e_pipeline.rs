@@ -841,6 +841,7 @@ fn make_test_config(tmp: &TempDir, base_url: &str) -> AgentConfig {
         style_guide_path: Some(style_path),
         ..AgentConfig::default()
     };
+    cfg.models.acp_coder.default_workspace = tmp.path().to_owned();
     cfg.hub.uds_path = Some(tmp.path().join("nonexistent_hubd.sock"));
     cfg.memory.repo_path = tmp.path().join("memory-repo");
     cfg.hub.http_base_url = base_url.to_string();
@@ -1363,6 +1364,7 @@ async fn test_phase2_utf8_sse_multipage_drain_outbox_ack_and_isolated_replay() -
         hook_models,
         hook_skills,
         hook_mem,
+        Arc::new(aumn_agent::tools::workspace::WorkspacePolicy::new(&hook_cfg)),
     )?;
     let body_quoted = format!("'{}'", urgent_event.body.replace('\'', "'\"'\"'"));
     let payload_quoted = format!(
@@ -1384,6 +1386,8 @@ async fn test_phase2_utf8_sse_multipage_drain_outbox_ack_and_isolated_replay() -
             worker_profile: "readonly".into(),
             expires_at_ms: None,
             max_consecutive_failures: 3,
+            target_channel: None,
+            target_chat_id: None,
         },
     )?;
     let hook_res = hook_runner.run_hook_once("utf8-noise-test", false).await?;
@@ -1604,6 +1608,7 @@ echo "已完成 Worktree 沙箱代码修改并通过单测" > "$out"
         sandbox_mode: "workspace-write".to_string(),
         use_worktree: true,
         timeout_secs: 30,
+        ..AcpCoderConfig::default()
     };
     let runner = AcpCoderRunner::new(restricted.clone());
     let coder_out = runner

@@ -32,7 +32,6 @@
 ├── DESIGN.md                    # 本设计文档
 ├── PLAN.md                      # Agent 独立落地计划
 ├── config/
-│   ├── agent.example.toml       # hub 连接地址、模型路由、心跳间隔、夜间静音窗、TG 白名单
 │   └── prompts/                 # 100% 白盒可热改提示词（零框架私货，改完下一轮即生效）
 │       ├── assistant.md         # 前台主脑（Gemini）自然人设与 Spec 扩写派单守则
 │       ├── patrol.md            # 后台巡检员（GPT）心跳攒批与破窗研判规范
@@ -260,5 +259,28 @@ CREATE TABLE outbound_deliveries (
 
 ## 6. 东京 `tokyo` 独立部署约定
 
-- 配置：`/etc/aumn-agent/{agent.toml, secrets.env, prompts/}`；数据与独立订阅凭据：`/var/lib/aumn-agent/{agent.db, codex_auth.json}`（通过 `aumn-agent auth login` 独立签发 OAuth 会话并加 `flock` 跨进程文件锁，与交互式 `~/.codex/auth.json` 完全隔离）。
-- 服务：`aumn-agent.service` 设置 `After=aumn-hub.service` 与 `Wants=aumn-hub.service`（不使用 `BindsTo`），两边任意重启互不牵连，SSE 客户端自动重连自愈。
+- 在 Mac 上运行 `./publish.sh` 即可构建当前工作树并发布 CLI。本机需要 Cargo、`x86_64-unknown-linux-musl` Rust 目标、Zig、jq 和 Rex。首次可用 `rustup target add x86_64-unknown-linux-musl` 安装 Rust 目标。脚本可从 PATH 或 Rex.app 找到 Rex，也可用 `REX_BIN` 指定路径。
+- 发布通过 Rex 的 `gcp` 主机和 `tokyo` 会话传输。服务器校验 SHA-256，在 `~/releases/aumn-agent/<SHA-256 前 16 位>/aumn-agent` 归档，通过 `sudo -n` 原子安装到 `/usr/local/bin/aumn-agent`，然后验证已安装的命令。服务启停由 systemd 单独管理。
+- `aumn-agent init` 在当前账号的 `~/.aumn/agent/` 生成私有目录。首次使用默认配置的命令也会初始化。重复执行 init 会补齐缺失的内置 Skill 和提示词，并保留已编辑的文件。
+- `agent.toml` 保存主配置，里面的相对路径以该目录为基准。`secrets.env` 由 CLI 和 systemd 服务使用同一套加载逻辑读取，已导出的环境变量优先。可在此配置 `GEMINI_API_KEY`、`TELEGRAM_BOT_TOKEN`、`AUMN_CAL_AGENT_TOKEN`、`AUMN_HUB_TOKEN` 或 MCP 需要的密钥。带字面量美元符的值请用单引号。`aumn-agent auth login` 将此账号的独立订阅凭据写入 `codex_auth.json`，旁边的锁协调跨进程刷新。
+- `data/agent.db` 保存会话、配对、待发通知、任务与调度记录。`data/hooks/` 保存探针状态。`memory/` 是记忆 Git 仓，`workspace/` 是默认工作目录，持久化任务工作树位于 `data/coder-worktrees/`。
+- `skills/<名称>/SKILL.md` 和 `prompts/` 可直接编辑。`mcp/config.toml` 的顶层包含 `enabled`、`approval_mode`、`[[servers]]` 和 `[[rules]]`，其中 stdio 的相对工作目录以 `mcp/` 为基准。该文件存在时提供完整的 MCP 设置。旧的内联 `[mcp]` 可以通过 init 导出到单独的文件。
+- `--config /path/to/agent.toml` 仍可显式选择其他配置。独立配置保留原有的内联 MCP、进程环境与相对路径行为。
+- 用运行 `serve` 的账号执行 `aumn-agent doctor`，检查当前进程的 PATH、配置、目录权限和依赖。Hub 与 Cal 使用只读 API 验证访问权限。报告只显示凭据状态，有失败项时返回非零退出码。
+- `[models.main_fallback]` 可配置备用模型。例如设置 `provider = "codex_oauth"` 和 `model = "gpt-6.2-sol"`，使用 Agent 专用 Codex 登录。备用 Gemini 接入使用自己的 `api_base_url` 和 `AUMN_MAIN_FALLBACK_API_KEY`。当主模型暂时不可用，同一回合续用工具结果，冷却 30 秒后用真实请求检查恢复。Telegram 会话实际切到备用或切回主路时，发件队列会发送一条包含模型名的通知。
+- 达到 `models.main.max_history_messages` 时，会话将较早消息合并为一条摘要并保留近期原文。摘要和覆盖位置保存在 `agent.db`，原始消息仍供检索和归档。
+- `[models.acp_coder]` 默认使用 Codex。默认 `model = "gpt-6.2-sol"`、`reasoning_effort = "max"`。省略 `service_tier` 时，6.2 Sol 用 `ultrafast`，6.2 Astra 用 `fast`。可显式配置 `service_tier` 和 `reasoning_effort`，档位由 Codex 按登录账号的可用权限处理。[Codex 配置参考](https://learn.chatgpt.com/docs/config-file/config-reference)
+- `models.acp_coder.allow_outside_workspace` 默认关闭。启用后，派单可指定默认工作目录或 `allowed_roots` 之外的仓库，仍会检查保护路径、Git 工作区和后端权限模式。
+- `models.acp_coder.backend = "agy"` 使用 `agy acp --sandbox`。可用 `agy_bin` 指定可执行文件，并以服务账号运行 `agy acp --login`。工作区内的操作按 Antigravity 自身的权限规则执行，发给宿主的授权请求会自动拒绝。需使用 `workspace-write` 或沿用现有的 `danger-full-access` 配置值，两种情况均启用 Antigravity 的终端沙箱。[Antigravity ACP](https://antigravity.google/docs/ide/extensions/acp/)
+- 从旧安装迁移时，先退出旧进程，将 SQLite 库连同尚存的 WAL、记忆仓的 `.git`、OAuth 文件及其锁一并迁入对应位置。旧主配置中的路径按新目录调整。运行 `aumn-agent init` 可从已有主配置提取内联 MCP 设置，再用 `aumn-agent stats` 验证数据库。
+- `aumn-agent.service` 设置 `After=aumn-hub.service` 与 `Wants=aumn-hub.service`。收件箱通过本机 UDS REST 按需调用。
+
+Codex 使用 6.2 Astra，且允许派单到工作区外时的配置如下。
+
+```toml
+[models.acp_coder]
+model = "gpt-6.2-astra"
+service_tier = "fast"
+reasoning_effort = "max"
+allow_outside_workspace = true
+```

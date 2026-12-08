@@ -3,7 +3,7 @@
 > **目标执行器**：Codex（自动化仓库级编码与验证）
 > **基线仓库**：`/Users/a1234/projects/Self/aumn-agent`（Rust `edition = "2024"`，`rustc >= 1.97`，当前 `cargo test` 4/4 全绿）
 > **上游依据**：[DESIGN.md](DESIGN.md) · [PLAN.md](PLAN.md) · [TODO.md](TODO.md)
-> **配套记忆仓**：`/Users/a1234/projects/Self/aumn-memory`（本机骨架已初始化 Git 仓库；生产路径 `/var/lib/aumn-agent/memory`）
+> 默认记忆 Git 仓位于 `~/.aumn/agent/memory/`。
 
 ---
 
@@ -24,7 +24,7 @@
    - 前台 `MainAgent` 对记忆仓**纯只读（0 写入工具、0 聊天阻塞）**。
    - **代码级硬门禁（`WriteGate`）**：严禁仅靠提示词防污染！Rust 代码必须校验——只有引用了真实认证用户对话（`chat_messages.role = 'user'`）证据 ID 的操作才允许修改顶层 `MEMORY.md` 与 `USER_CONTEXT.md`；来自群聊巡检（`digest_buffer` / `patrol_runs`）的被动线索仅允许写入 `memory/YYYY-MM-DD.md`（或人物/项目的待核实小节），且由 Rust 强制冠以 `[待核实/群聊线索]` 标记。
 4. **独立订阅凭据隔离铁律**
-   - 严禁读取或污染本机交互式 `~/.codex/auth.json`；所有后台工兵（含新增 `memory_archivist`）统一复用 `ModelRegistry` 的独立 `./data/codex_auth.json` + 跨进程 `flock`。
+   - 严禁读取或污染本机交互式 `~/.codex/auth.json`；所有后台工兵（含新增 `memory_archivist`）统一复用 `ModelRegistry` 的独立 `~/.aumn/agent/codex_auth.json` + 跨进程 `flock`。
 5. **平滑向后兼容与零回归**
    - 所有新增配置段均须标注 `#[serde(default)]` 并提供合理 `Default` 实现，保证旧版 `agent.toml` 或空配置下守护进程与全部既有 `tests/e2e_pipeline.rs` 用例 100% 正常通过。
 6. **范围排除声明（Out of Scope）**
@@ -60,8 +60,7 @@ serde_yaml_ng = "0.10"
 ├── SPEC.md                          # 本工程规格说明书
 ├── Cargo.toml
 ├── config/
-│   ├── agent.example.toml           # 补充 [skills], [mcp], [[mcp.servers]], [memory], [inspect], reasoning_effort/transport
-│   └── prompts/
+│   └── prompts/                     # 随二进制分发，init 安装到用户目录
 │       ├── assistant.md             # [M4] 四层结构化重构（含 Bad vs Good 负样本对、认知诚实边界、决策树）
 │       ├── patrol.md                # [M4] 强化中途改口消歧、防注入与边界样本对照
 │       ├── worker_calendar.md       # [M4] 补充技能按需加载与记忆检索协同规范
@@ -168,7 +167,7 @@ serde_yaml_ng = "0.10"
 
 ### Milestone 2（M2）：MCP 原生接入与可插拔自动审批架构
 
-#### 2.2.1 配置结构（`src/config.rs` & `config/agent.example.toml`）
+#### 2.2.1 配置结构（`src/config.rs` 与 `~/.aumn/agent/agent.toml`）
 ```toml
 [mcp]
 enabled = true
@@ -510,7 +509,7 @@ exclude_tools = []
 Codex 完成 M1 ~ M5 编码后，须同步完成以下收尾检查方可结束任务：
 
 1. **配置模板与状态文档同步更新**：
-   - 更新 `config/agent.example.toml`，完整补充 `[skills]`、`[mcp]`、`[[mcp.servers]]`、`[memory]`、`[inspect]` 以及 `[models.main]` 的 `reasoning_effort = "low"` / `transport = "rest"` 注释说明；
+   - 由 `aumn-agent init` 生成主配置及 `mcp/config.toml`；
    - 更新 `TODO.md`：将本次已完成的条目（§1 全部、§2 全部、§3 全部、§4 全部、§5 除最后一项东京实机 72h 联调外的全部）勾选为 `[x]`，保留 `5.4` 实机联调项为 `[ ]`。
 2. **全量自动化验证命令必须一次全绿**：
    ```bash
@@ -522,6 +521,6 @@ Codex 完成 M1 ~ M5 编码后，须同步完成以下收尾检查方可结束�
    ```bash
    cargo run -- --help
    cargo run -- memory init --path /tmp/aumn-memory-smoke
-   cargo run -- memory sync --rebuild --config ./config/agent.example.toml
-   cargo run -- mcp list --config ./config/agent.example.toml
+   cargo run -- memory sync --rebuild
+   cargo run -- mcp list
    ```

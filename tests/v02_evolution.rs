@@ -79,7 +79,10 @@ mod gemini {
         let (url, requests) = rest_fixture().await?;
         let temp = TempDir::new()?;
         let mut cfg = model_config(url);
+        cfg.skills.dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("skills");
         cfg.memory.repo_path = temp.path().to_path_buf();
+        cfg.prompts_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("config/prompts");
+        cfg.hooks.state_dir = temp.path().join("hooks");
         fs::write(temp.path().join("USER_CONTEXT.md"), "用户上下文标记")?;
         fs::write(temp.path().join("MEMORY.md"), "长期记忆标记")?;
         let models = ModelRegistry::new(cfg.clone());
@@ -104,7 +107,16 @@ mod gemini {
             cal.clone(),
             cfg.timezone.clone(),
         ));
-        let main = MainAgent::new(cfg, store.clone(), inbox, cal, models, runtime, channel, cards);
+        let main = MainAgent::new(
+            cfg,
+            store.clone(),
+            inbox,
+            cal,
+            models,
+            runtime,
+            channel,
+            cards,
+        );
 
         main.converse_user_turn("test:prefix", None, "第一问")
             .await?;
@@ -395,9 +407,9 @@ mod gemini {
         let cfg: AgentConfig = toml::from_str("[models.main]\nmodel='gemini-3.8-flash'\n")?;
         assert_eq!(cfg.models.main.reasoning_effort.as_deref(), Some("low"));
         assert_eq!(cfg.models.main.transport, "rest");
-        let template: AgentConfig = toml::from_str(include_str!("../config/agent.example.toml"))?;
-        assert!(template.mcp.servers.iter().all(|server| !server.enabled));
-        assert!(template.memory.enabled && template.skills.enabled);
+        let defaults = AgentConfig::default();
+        assert!(defaults.mcp.servers.is_empty());
+        assert!(defaults.memory.enabled && defaults.skills.enabled);
         Ok(())
     }
 }

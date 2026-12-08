@@ -128,8 +128,7 @@ impl Drop for CrossProcessLockGuard {
     }
 }
 
-/// Dedicated OAuth credential manager for `aumn-agent` (`./data/codex_auth.json` or
-/// `/var/lib/aumn-agent/codex_auth.json` — strictly separated from interactive `~/.codex/auth.json`).
+/// Dedicated OAuth credential manager for `aumn-agent` (default `~/.aumn/agent/codex_auth.json`).
 ///
 /// Coordinates refreshes across BOTH async tasks (`tokio::sync::Mutex`) AND OS processes
 /// (`flock(LOCK_EX)` on `<auth_path>.lock`), ensuring a single refresher at all times.
@@ -171,6 +170,24 @@ impl CodexAuthManager {
 
     pub fn auth_path(&self) -> &Path {
         &self.auth_path
+    }
+
+    pub(crate) fn credentials_configured(&self) -> bool {
+        let is_current = |access: &str| {
+            extract_jwt_exp(access).is_none_or(|expiry| jiff::Timestamp::now().as_second() < expiry)
+        };
+        if let Ok(access) =
+            std::env::var("CHATGPT_ACCESS_TOKEN").or_else(|_| std::env::var("CODEX_ACCESS_TOKEN"))
+            && !access.trim().is_empty()
+        {
+            return is_current(&access);
+        }
+        let Ok(doc) = self.read_auth_json() else {
+            return false;
+        };
+        let token = |name| json_str(&doc, &["tokens", name]).or_else(|| json_str(&doc, &[name]));
+        token("access_token").as_deref().is_some_and(is_current)
+            || (self.allow_refresh && token("refresh_token").is_some())
     }
 
     pub fn invalidate(&self) {
@@ -909,8 +926,39 @@ impl ModelRegistry {
         self.route_model(&self.cfg.models.main)
     }
 
+    pub(crate) fn main_fallback_model(&self) -> Option<Result<DynModel<Completion>>> {
+        let route = self.cfg.models.main_fallback.as_ref()?;
+        Some(match route.provider.as_str() {
+            "codex_oauth" | "chatgpt" | "codex" => self.route_model(route),
+            "gemini" | "ai_studio" | "ai_studio_gemini"
+                if route
+                    .api_key
+                    .as_deref()
+                    .is_some_and(|key| !key.trim().is_empty()) =>
+            {
+                self.route_model(route)
+            }
+            "gemini" | "ai_studio" | "ai_studio_gemini" => Err(anyhow!(
+                "missing fallback API key: set AUMN_MAIN_FALLBACK_API_KEY"
+            )),
+            _ => Err(anyhow!("unknown models.main_fallback.provider")),
+        })
+    }
+
     pub fn main_reasoning(&self) -> Option<Reasoning> {
         self.main_reasoning
+    }
+
+    pub(crate) fn main_fallback_generation(&self) -> Option<(f64, Option<Reasoning>)> {
+        let route = self.cfg.models.main_fallback.as_ref()?;
+        let reasoning = route.reasoning_effort.as_deref().and_then(|effort| {
+            let reasoning = parse_reasoning_effort(effort);
+            if reasoning.is_none() {
+                warn!("unrecognized models.main_fallback.reasoning_effort, using provider default");
+            }
+            reasoning
+        });
+        Some((route.temperature, reasoning))
     }
 
     pub fn worker_model(&self) -> Result<DynModel<Completion>> {

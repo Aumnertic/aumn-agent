@@ -38,9 +38,7 @@ use aumn_agent::store::{
 use aumn_agent::subagents::SubagentRuntime;
 use aumn_agent::subagents::providers::ModelRegistry;
 use aumn_agent::tools::workspace::{EditArgs, ReadArgs, ShellArgs, WriteArgs};
-use aumn_agent::tools::{
-    EditTool, ManageHooksTool, ReadTool, ShellTool, WorkspacePolicy, WriteTool,
-};
+use aumn_agent::tools::{EditTool, ReadTool, ShellTool, WorkspacePolicy, WriteTool};
 use aumn_agent::wakeup::{WakeupDispatcher, WakeupUserChatPayload};
 
 fn make_fake_jwt(exp_epoch_secs: i64, account_id: &str) -> String {
@@ -187,6 +185,7 @@ async fn start_v03_mock_server(state: V03MockState) -> Result<String> {
                 let mode = st.codex_mode.lock().unwrap().clone();
                 let input_str = serde_json::to_string(&body["input"]).unwrap_or_default();
                 let sse = match mode.as_str() {
+                    _ if body["instructions"].to_string().contains("independently review") => sse_text_reply(r#"{"allow":true,"reason":"fixture skill authorized"}"#),
                     "drop_silent" => {
                         if !input_str.contains("function_call_output") {
                             sse_function_call(
@@ -360,6 +359,8 @@ fn make_v03_cfg(tmp: &TempDir, base_url: &str) -> Result<AgentConfig> {
         prompts_dir: std::path::PathBuf::from("./config/prompts"),
         ..AgentConfig::default()
     };
+    cfg.models.acp_coder.default_workspace = tmp.path().to_owned();
+    cfg.skills.dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("skills");
     cfg.hub.uds_path = Some(tmp.path().join("no_hub.sock"));
     cfg.hub.http_base_url = base_url.to_string();
     cfg.cal.uds_path = Some(tmp.path().join("no_cal.sock"));
@@ -467,7 +468,10 @@ async fn base_tools_enforce_workspace_roots_secret_stripping_and_memory_readonly
     fs::create_dir_all(&workspace)?;
     fs::create_dir_all(&memory_dir)?;
     fs::create_dir_all(&outside)?;
-    fs::write(memory_dir.join("MEMORY.md"), "# User Facts\n- prefers tea\n")?;
+    fs::write(
+        memory_dir.join("MEMORY.md"),
+        "# User Facts\n- prefers tea\n",
+    )?;
     fs::write(outside.join("secret.txt"), "top secret")?;
     fs::write(workspace.join(".env"), "GEMINI_API_KEY=leak")?;
 
@@ -584,7 +588,12 @@ async fn base_tools_enforce_workspace_roots_secret_stripping_and_memory_readonly
             },
         )
         .await?;
-    assert!(mem_slice["content"].as_str().unwrap().contains("prefers tea"));
+    assert!(
+        mem_slice["content"]
+            .as_str()
+            .unwrap()
+            .contains("prefers tea")
+    );
     assert!(
         write
             .call(
@@ -836,10 +845,7 @@ async fn wakeup_events_persist_across_restart_coalesce_bursts_and_respect_priori
         1,
     )?;
     assert_eq!(
-        store
-            .get_wakeup_event("outbox:rearm-1")?
-            .unwrap()
-            .status,
+        store.get_wakeup_event("outbox:rearm-1")?.unwrap().status,
         "failed"
     );
     assert!(store.enqueue_wakeup_event(&NewWakeupEvent {
@@ -856,10 +862,7 @@ async fn wakeup_events_persist_across_restart_coalesce_bursts_and_respect_priori
         available_at_ms: Some(now),
     })?);
     assert_eq!(
-        store
-            .get_wakeup_event("outbox:rearm-1")?
-            .unwrap()
-            .status,
+        store.get_wakeup_event("outbox:rearm-1")?.unwrap().status,
         "pending"
     );
 
@@ -911,6 +914,7 @@ async fn wakeup_events_persist_across_restart_coalesce_bursts_and_respect_priori
         rev_models.clone(),
         Arc::clone(rev_workers.skills()),
         Arc::clone(rev_workers.memory()),
+        Arc::new(aumn_agent::tools::workspace::WorkspacePolicy::new(&rev_cfg)),
     )?;
     let rev_main = Arc::new(
         MainAgent::with_channels(
@@ -977,6 +981,7 @@ async fn bash_hook_runner_isolates_fd3_from_stdout_noise_trips_circuit_breaker_a
         models.clone(),
         Arc::clone(workers.skills()),
         Arc::clone(workers.memory()),
+        Arc::new(aumn_agent::tools::workspace::WorkspacePolicy::new(&cfg)),
     )?;
     let main = Arc::new(
         MainAgent::new(
@@ -992,21 +997,13 @@ async fn bash_hook_runner_isolates_fd3_from_stdout_noise_trips_circuit_breaker_a
         .with_hook_runner(Arc::clone(&runner)),
     );
     let dispatcher = WakeupDispatcher::new(cfg, store.clone(), main, Arc::clone(&runner));
-    let manage_hooks = ManageHooksTool {
-        store: store.clone(),
-        runner: Arc::clone(&runner),
-    };
-    let mut tool_ctx = ToolContext::new();
-
-    // 1. FD 3 isolation + $AUMN_HOOK_STATE_FILE persistence
-    manage_hooks
-        .call(
-            &mut tool_ctx,
-            serde_json::from_value(json!({
-                "op": "upsert",
-                "name": "fd3-isolation",
-                "description": "Tests stdout/stderr noise isolation and state file",
-                "script": r#"source "$AUMN_HOOK_RUNTIME"
+    // The runner is exercised independently of the foreground review request.
+    store.upsert_hook_once(
+        None,
+        &HookUpsert {
+            name: "fd3-isolation".into(),
+            description: "Tests stdout/stderr and state file".into(),
+            script: r#"source "$AUMN_HOOK_RUNTIME"
 echo "STDOUT NOISE: silent \"fake\""
 echo "STDERR NOISE" >&2
 COUNT=$(cat "$AUMN_HOOK_STATE_FILE" 2>/dev/null || echo 0)
@@ -1016,13 +1013,16 @@ if [ "$COUNT" -lt 2 ]; then
   silent "first probe ok"
 else
   wake "计数达到 $COUNT" '{"count":2}'
-fi"# ,
-                "poll_interval_secs": 30,
-                "worker_profile": "propose",
-                "wake_prompt": "verify"
-            }))?,
-        )
-        .await?;
+fi"#
+            .into(),
+            poll_interval_secs: 30,
+            worker_profile: "propose".into(),
+            wake_prompt: "verify".into(),
+            priority: "routine".into(),
+            max_consecutive_failures: 3,
+            ..Default::default()
+        },
+    )?;
 
     let first = runner.run_hook_once("fd3-isolation", true).await?;
     assert!(matches!(first.outcome, HookProbeOutcome::Silent { .. }));
@@ -1046,7 +1046,11 @@ fi"# ,
     // 2. Three-tier funnel:
     //    (a) Worker returns `silent` -> 0 Gemini calls, 0 TG messages!
     *state.codex_mode.lock().unwrap() = "drop_silent".into();
-    assert!(dispatcher.process_one_due_for_test(now_ms() + 10_000, false).await?);
+    assert!(
+        dispatcher
+            .process_one_due_for_test(now_ms() + 10_000, false)
+            .await?
+    );
     assert_eq!(state.gemini_requests.lock().unwrap().len(), 0);
     assert!(channel.sent_texts.lock().unwrap().is_empty());
 
@@ -1071,9 +1075,17 @@ fi"# ,
         max_coalesce_ms: 0,
         available_at_ms: Some(now_ms()),
     })?;
-    assert!(dispatcher.process_one_due_for_test(now_ms() + 20_000, false).await?);
+    assert!(
+        dispatcher
+            .process_one_due_for_test(now_ms() + 20_000, false)
+            .await?
+    );
     // worker_handoff should now be queued and ready
-    assert!(dispatcher.process_one_due_for_test(now_ms() + 20_000, false).await?);
+    assert!(
+        dispatcher
+            .process_one_due_for_test(now_ms() + 20_000, false)
+            .await?
+    );
     assert_eq!(state.gemini_requests.lock().unwrap().len(), 1);
     assert_eq!(channel.sent_texts.lock().unwrap().len(), 1);
     assert_eq!(channel.sent_cards.lock().unwrap().len(), 1);
@@ -1098,6 +1110,8 @@ fi"# ,
             worker_profile: "readonly".into(),
             expires_at_ms: None,
             max_consecutive_failures: 3,
+            target_channel: None,
+            target_chat_id: None,
         },
     )?;
     for idx in 1..=3 {
@@ -1108,7 +1122,11 @@ fi"# ,
     let broken = store.get_hook("always-fault")?.unwrap();
     assert_eq!(broken.circuit_state, "open");
     assert!(!broken.enabled);
-    assert!(dispatcher.process_one_due_for_test(now_ms() + 30_000, false).await?);
+    assert!(
+        dispatcher
+            .process_one_due_for_test(now_ms() + 30_000, false)
+            .await?
+    );
     assert!(
         channel
             .sent_texts
@@ -1183,7 +1201,16 @@ Use `demo_ping` after loading this skill.
         Some("10001"),
     ));
     let cards = Arc::new(CardRouter::new(store.clone(), cal.clone(), &cfg.timezone));
-    let main = MainAgent::new(cfg, store.clone(), inbox, cal, models, workers, channel, cards);
+    let main = MainAgent::new(
+        cfg,
+        store.clone(),
+        inbox,
+        cal,
+        models,
+        workers,
+        channel,
+        cards,
+    );
 
     let send_inbound = |id: i64, text: &str| {
         let store_ref = &store;
@@ -1211,7 +1238,8 @@ Use `demo_ping` after loading this skill.
     };
 
     // Turn 1: Step 1 calls load_skill("demo-cli") -> Step 2 (SAME TURN!) executes `demo_ping` appended at index 11!
-    main.handle_event(send_inbound(1, "请解锁并执行测试工具")).await?;
+    main.handle_event(send_inbound(1, "请解锁并执行测试工具"))
+        .await?;
 
     let decl_names = |req: &Value| -> Vec<String> {
         req["tools"][0]["functionDeclarations"]
@@ -1224,7 +1252,11 @@ Use `demo_ping` after loading this skill.
 
     {
         let reqs = state.gemini_requests.lock().unwrap();
-        assert_eq!(reqs.len(), 3, "step1 load_skill -> step2 demo_ping -> step3 final");
+        assert_eq!(
+            reqs.len(),
+            3,
+            "step1 load_skill -> step2 demo_ping -> step3 final"
+        );
         let tools_step1 = decl_names(&reqs[0]);
         let tools_step2 = decl_names(&reqs[1]);
         assert_eq!(tools_step1.len(), 11);

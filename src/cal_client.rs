@@ -204,6 +204,10 @@ pub struct PatchCalendarRequest {
     pub start_at_ms: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub end_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_date: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
 }
@@ -228,6 +232,12 @@ impl PatchCalendarRequest {
         }
         if let Some(value) = self.end_at_ms {
             expected.end_at_ms = value;
+        }
+        if let Some(value) = &self.start_date {
+            expected.start_date = Some(value.clone());
+        }
+        if let Some(value) = &self.end_date {
+            expected.end_date = Some(value.clone());
         }
         if let Some(value) = &self.status {
             expected.status.clone_from(value);
@@ -566,7 +576,10 @@ impl CalClient {
         let fields = body.as_object_mut().expect("event patch object");
         fields.remove("status");
         fields.remove("version");
-        if current.all_day && (patch.start_at_ms.is_some() || patch.end_at_ms.is_some()) {
+        if patch.start_date.is_some() || patch.end_date.is_some() {
+            fields.remove("start_at_ms");
+            fields.remove("end_at_ms");
+        } else if current.all_day && (patch.start_at_ms.is_some() || patch.end_at_ms.is_some()) {
             let mut dates = json!({});
             cal_all_day(
                 &mut dates,

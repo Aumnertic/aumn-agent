@@ -9,16 +9,49 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail, ensure};
 use rig_core::tool::{Tool, ToolContext, args_schema};
 use schemars::JsonSchema;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
-use crate::config::{AgentConfig, expand_tilde};
+use crate::config::{AgentConfig, MainMode, expand_tilde};
 use crate::store::Store;
-use crate::subagents::providers::validate_auth_path_isolation;
 
+use super::approval::{Decision, ReviewCall};
 use super::{AgentToolError, InboundToolCall};
+
+pub(crate) const SENSITIVE_SUBPROCESS_ENV_KEYS: &[&str] = &[
+    "BASH_ENV",
+    "ENV",
+    "TELEGRAM_BOT_TOKEN",
+    "GEMINI_API_KEY",
+    "AUMN_MAIN_FALLBACK_API_KEY",
+    "GOOGLE_API_KEY",
+    "AUMN_HUB_TOKEN",
+    "AUMN_CAL_TOKEN",
+    "AUMN_CAL_AGENT_TOKEN",
+    "AUMN_CAL_HUMAN_TOKEN",
+    "AUMN_CAL_ICS_TOKEN",
+    "OPENAI_API_KEY",
+    "CODEX_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "CHATGPT_ACCESS_TOKEN",
+    "CODEX_ACCESS_TOKEN",
+    "CHATGPT_ID_TOKEN",
+    "CODEX_ID_TOKEN",
+    "CLOUDFLARE_API_TOKEN",
+    "CF_API_TOKEN",
+    "CF_ACCESS_CLIENT_SECRET",
+];
+
+pub(crate) fn scrub_subprocess_env(cmd: &mut Command) {
+    for key in SENSITIVE_SUBPROCESS_ENV_KEYS {
+        cmd.env_remove(key);
+    }
+    for key in crate::config::home::secret_env_keys() {
+        cmd.env_remove(key);
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct WorkspacePolicy {
@@ -26,8 +59,8 @@ pub struct WorkspacePolicy {
     write_roots: Vec<PathBuf>,
     memory_root: PathBuf,
     private_paths: Vec<PathBuf>,
-    explicit_roots: bool,
-    allow_unrestricted_shell: bool,
+    foreground: bool,
+    pub(crate) mode: MainMode,
     shell_timeout: Duration,
     max_shell_timeout: Duration,
     max_output_bytes: usize,
@@ -35,16 +68,24 @@ pub struct WorkspacePolicy {
 
 impl WorkspacePolicy {
     pub fn new(cfg: &AgentConfig) -> Self {
-        let explicit_roots = !cfg.workspace.allowed_roots.is_empty();
-        let base_roots = if explicit_roots {
+        Self::background(cfg)
+    }
+
+    pub fn foreground(cfg: &AgentConfig, mode: MainMode) -> Self {
+        Self {
+            foreground: true,
+            mode,
+            ..Self::background(cfg)
+        }
+    }
+
+    pub fn background(cfg: &AgentConfig) -> Self {
+        let base_roots = if !cfg.workspace.allowed_roots.is_empty() {
             cfg.workspace.allowed_roots.clone()
         } else if !cfg.inspect.allowed_roots.is_empty() {
             cfg.inspect.allowed_roots.clone()
         } else {
-            vec![
-                cfg.models.acp_coder.default_workspace.clone(),
-                PathBuf::from("."),
-            ]
+            vec![cfg.models.acp_coder.default_workspace.clone()]
         };
         let mut read_roots: Vec<PathBuf> = base_roots.iter().map(|p| expand_tilde(p)).collect();
         let memory_root = expand_tilde(&cfg.memory.repo_path);
@@ -52,50 +93,121 @@ impl WorkspacePolicy {
             read_roots.push(memory_root.clone());
         }
         let write_roots: Vec<PathBuf> = base_roots.iter().map(|p| expand_tilde(p)).collect();
+        let db = expand_tilde(&cfg.db_path);
+        let mut private_paths = Vec::from(crate::config::home::private_config_files());
+        private_paths.extend(cfg.settings_path.iter().cloned());
+        private_paths.extend([
+            expand_tilde(&cfg.models.worker.codex_auth_path),
+            crate::config::home::agent_home().join("codex_auth.json"),
+            expand_tilde(Path::new("~/.codex/auth.json")),
+            expand_tilde(&cfg.prompts_dir),
+            db.with_added_extension("serve.lock"),
+            db.clone(),
+        ]);
+        let mut auth_lock = expand_tilde(&cfg.models.worker.codex_auth_path).into_os_string();
+        auth_lock.push(".lock");
+        private_paths.push(auth_lock.into());
+        if let Some(dir) = std::env::var_os("CODEX_HOME").filter(|s| !s.is_empty()) {
+            private_paths.push(PathBuf::from(dir).join("auth.json"));
+        }
+        // Protect aliases of hot-loaded prompts as well as their configured directory.
+        for prompt in [
+            "assistant.md",
+            "briefing.md",
+            "memory_archivist.md",
+            "patrol.md",
+            "worker_calendar.md",
+        ] {
+            private_paths.push(expand_tilde(&cfg.prompts_dir).join(prompt));
+        }
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let mut path = db.as_os_str().to_owned();
+            path.push(suffix);
+            private_paths.push(path.into());
+        }
         Self {
             read_roots,
             write_roots,
             memory_root,
-            private_paths: vec![
-                expand_tilde(&cfg.models.worker.codex_auth_path),
-                expand_tilde(&cfg.db_path),
-            ],
-            explicit_roots,
-            allow_unrestricted_shell: cfg.workspace.allow_unrestricted_shell,
+            private_paths,
+            foreground: false,
+            mode: MainMode::WorkspaceWrite,
             shell_timeout: Duration::from_secs(cfg.workspace.shell_timeout_secs.max(1)),
             max_shell_timeout: Duration::from_secs(cfg.workspace.max_shell_timeout_secs.max(1)),
             max_output_bytes: cfg.workspace.max_output_bytes.max(1024),
         }
     }
 
+    pub(crate) fn is_background(&self) -> bool {
+        !self.foreground && self.mode == MainMode::WorkspaceWrite
+    }
+
+    pub(crate) fn protected_paths(&self) -> &[PathBuf] {
+        &self.private_paths
+    }
+
+    fn access_scope(&self) -> &str {
+        match self.mode {
+            MainMode::FullAccess => {
+                "any local path accessible to the service account, except the daemon's private files"
+            }
+            MainMode::WorkspaceWrite => "the configured workspace roots",
+        }
+    }
+
+    pub(crate) fn shell_settings(&self, args: &ShellArgs) -> Result<(PathBuf, Duration)> {
+        let cwd = self.resolve_cwd(args.cwd.as_deref())?;
+        let timeout = args
+            .timeout_secs
+            .map(Duration::from_secs)
+            .unwrap_or(self.shell_timeout)
+            .clamp(Duration::from_secs(1), self.max_shell_timeout);
+        Ok((cwd, timeout))
+    }
+
+    pub(crate) fn default_cwd(&self) -> Result<PathBuf> {
+        self.resolve_cwd(None)
+    }
+
+    pub(crate) fn build_sandboxed_bash(
+        &self,
+        bash_args: &[&OsStr],
+        scratch_canon: &Path,
+    ) -> Result<Command> {
+        build_sandboxed_bash_command(self, bash_args, scratch_canon)
+    }
+
+    pub(crate) fn with_skill_directory(&self, path: &Path) -> Self {
+        let mut policy = self.clone();
+        policy.read_roots.push(path.to_owned());
+        policy
+    }
+
+    pub(crate) fn permits_file_name(&self, name: &OsStr) -> bool {
+        self.mode == MainMode::FullAccess || !is_sensitive(name)
+    }
+
     fn validate_spelling(&self, path: &Path) -> Result<()> {
         ensure!(
-            !path
-                .components()
-                .any(|part| matches!(part, Component::Normal(name) if is_sensitive(name))),
+            self.mode == MainMode::FullAccess
+                || !path
+                    .components()
+                    .any(|part| matches!(part, Component::Normal(name) if is_sensitive(name))),
             "sensitive path is excluded from workspace tools"
         );
-        Ok(())
+        self.validate_not_private(path)
     }
 
     fn validate_not_private(&self, canonical: &Path) -> Result<()> {
         for private in &self.private_paths {
-            if let Ok(priv_canon) = private.canonicalize() {
-                ensure!(
-                    priv_canon != canonical && !same_file(&priv_canon, canonical),
-                    "private runtime file is excluded from workspace tools"
-                );
-            } else if let (Some(p_parent), Some(p_name)) = (private.parent(), private.file_name())
-                && let Ok(parent_canon) = p_parent.canonicalize()
-            {
-                let candidate = parent_canon.join(p_name);
-                ensure!(
-                    candidate != canonical,
-                    "private runtime file is excluded from workspace tools"
-                );
-            }
+            let protected = canonicalize_best_effort(private);
+            ensure!(
+                !canonical.starts_with(private)
+                    && !canonical.starts_with(&protected)
+                    && !same_file(&protected, canonical),
+                "private runtime path is excluded from workspace tools"
+            );
         }
-        validate_auth_path_isolation(canonical)?;
         Ok(())
     }
 
@@ -112,7 +224,7 @@ impl WorkspacePolicy {
         let abs = if expanded.is_absolute() {
             expanded
         } else {
-            std::env::current_dir()?.join(expanded)
+            self.default_cwd()?.join(expanded)
         };
         self.validate_spelling(&abs)?;
         let canonical = abs
@@ -120,13 +232,14 @@ impl WorkspacePolicy {
             .with_context(|| format!("path does not exist: {}", abs.display()))?;
         self.validate_spelling(&canonical)?;
         ensure!(
-            self.read_roots
-                .iter()
-                .filter_map(|r| r.canonicalize().ok())
-                .any(|r| r.is_dir() && canonical.starts_with(r)),
+            self.mode == MainMode::FullAccess
+                || self
+                    .read_roots
+                    .iter()
+                    .filter_map(|r| r.canonicalize().ok())
+                    .any(|r| r.is_dir() && canonical.starts_with(r)),
             "read path is outside allowed workspace roots"
         );
-        self.validate_not_private(&canonical)?;
         Ok(canonical)
     }
 
@@ -135,7 +248,7 @@ impl WorkspacePolicy {
         let abs = if expanded.is_absolute() {
             expanded
         } else {
-            std::env::current_dir()?.join(expanded)
+            self.default_cwd()?.join(expanded)
         };
         self.validate_spelling(&abs)?;
 
@@ -153,7 +266,7 @@ impl WorkspacePolicy {
                         .file_name()
                         .context("write path must have a filename")?;
                     ensure!(
-                        !is_sensitive(name),
+                        self.mode == MainMode::FullAccess || !is_sensitive(name),
                         "sensitive path is excluded from workspace tools"
                     );
                     missing_tail.push(name.to_os_string());
@@ -171,14 +284,16 @@ impl WorkspacePolicy {
             target.push(part);
         }
         ensure!(
-            self.write_roots
-                .iter()
-                .filter_map(|r| r.canonicalize().ok())
-                .any(|r| r.is_dir() && target.starts_with(r)),
+            self.mode == MainMode::FullAccess
+                || self
+                    .write_roots
+                    .iter()
+                    .filter_map(|r| r.canonicalize().ok())
+                    .any(|r| r.is_dir() && target.starts_with(r)),
             "write path is outside allowed workspace roots"
         );
         ensure!(
-            !self.is_inside_memory_root(&target),
+            self.mode == MainMode::FullAccess || !self.is_inside_memory_root(&target),
             "memory repository is read-only from foreground tools; updates go through memory_archivist"
         );
         self.validate_not_private(&target)?;
@@ -194,28 +309,29 @@ impl WorkspacePolicy {
         for root in &self.write_roots {
             if let Ok(canon) = root.canonicalize()
                 && canon.is_dir()
+                && self.validate_spelling(&canon).is_ok()
             {
                 return Ok(canon);
             }
         }
-        Ok(std::env::current_dir()?)
+        anyhow::bail!("configured workspace directory does not exist")
     }
 
     fn sensitive_targets(&self) -> Vec<PathBuf> {
-        let mut out = Vec::new();
-        for p in &self.private_paths {
-            let canon = canonicalize_best_effort(p);
-            out.push(canon.clone());
-            if let Some(s) = canon.to_str() {
-                out.push(PathBuf::from(format!("{s}-wal")));
-                out.push(PathBuf::from(format!("{s}-shm")));
-            }
-        }
-        if let Some(home) = home_dir() {
+        let mut out: Vec<_> = self
+            .private_paths
+            .iter()
+            .map(|p| canonicalize_best_effort(p))
+            .collect();
+        if self.mode == MainMode::WorkspaceWrite
+            && let Some(home) = home_dir()
+        {
             for rel in [".ssh", ".aws", ".gnupg", ".codex"] {
                 out.push(canonicalize_best_effort(&home.join(rel)));
             }
         }
+        out.sort_unstable();
+        out.dedup();
         out
     }
 
@@ -227,18 +343,25 @@ impl WorkspacePolicy {
             let escaped = raw.replace('\\', "\\\\").replace('"', "\\\"");
             format!("\"{escaped}\"")
         };
-        let mut sbpl = String::from("(version 1)\n(allow default)\n(deny file-write*)\n(allow file-write* (subpath \"/dev\")");
-        let _ = write!(sbpl, " (subpath {})", quote(scratch_canon));
-        for root in &self.write_roots {
-            let canon = canonicalize_best_effort(root);
-            let _ = write!(sbpl, " (subpath {})", quote(&canon));
-        }
-        sbpl.push_str(")\n");
+        let mut sbpl = String::from("(version 1)\n(allow default)\n");
+        if self.mode == MainMode::WorkspaceWrite {
+            sbpl.push_str("(deny file-write*)\n(allow file-write* (subpath \"/dev\")");
+            let _ = write!(sbpl, " (subpath {})", quote(scratch_canon));
+            for root in &self.write_roots {
+                let canon = canonicalize_best_effort(root);
+                let _ = write!(sbpl, " (subpath {})", quote(&canon));
+            }
+            sbpl.push_str(")\n");
 
-        if self.explicit_roots {
-            sbpl.push_str("(deny file-read-data (subpath \"/private/tmp\") (subpath \"/private/var/folders\")");
+            sbpl.push_str(
+            "(deny file-read-data (subpath \"/private/tmp\") (subpath \"/private/var/folders\")",
+        );
             if let Some(home) = home_dir() {
-                let _ = write!(sbpl, " (subpath {})", quote(&canonicalize_best_effort(&home)));
+                let _ = write!(
+                    sbpl,
+                    " (subpath {})",
+                    quote(&canonicalize_best_effort(&home))
+                );
             }
             sbpl.push_str(")\n(allow file-read-data");
             let _ = write!(sbpl, " (subpath {})", quote(scratch_canon));
@@ -262,13 +385,21 @@ impl WorkspacePolicy {
                 }
             }
             sbpl.push_str(")\n");
-        }
 
-        let mem = canonicalize_best_effort(&self.memory_root);
-        let _ = writeln!(sbpl, "(deny file-write* (subpath {}))", quote(&mem));
-        for priv_path in self.sensitive_targets() {
+            let mem = canonicalize_best_effort(&self.memory_root);
+            let _ = writeln!(sbpl, "(deny file-write* (subpath {}))", quote(&mem));
+        }
+        // Protect both the target and the configured spelling of private symlinks.
+        for priv_path in self.sensitive_targets().into_iter().chain(
+            self.private_paths
+                .iter()
+                .filter_map(|path| std::path::absolute(path).ok()),
+        ) {
             let q = quote(&priv_path);
-            let _ = writeln!(sbpl, "(deny file-read-data file-write* (literal {q}) (subpath {q}))");
+            let _ = writeln!(
+                sbpl,
+                "(deny file-read-data file-write* (literal {q}) (subpath {q}))"
+            );
         }
         sbpl
     }
@@ -280,7 +411,7 @@ fn home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn canonicalize_best_effort(path: &Path) -> PathBuf {
+pub(crate) fn canonicalize_best_effort(path: &Path) -> PathBuf {
     let abs = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -375,7 +506,7 @@ fn same_file(first: &Path, second: &Path) -> bool {
     }
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
 pub struct ShellArgs {
     pub command: String,
     #[serde(default)]
@@ -397,8 +528,10 @@ impl Tool for ShellTool {
     type Error = AgentToolError;
 
     fn description(&self) -> String {
-        "Execute a bounded bash shell command inside the workspace (e.g. CLI tools, git, cargo, or inspecting system state)."
-            .into()
+        format!(
+            "Execute a time- and output-limited Bash command in {}.",
+            self.policy.access_scope()
+        )
     }
 
     fn parameters(&self) -> Value {
@@ -411,37 +544,35 @@ impl Tool for ShellTool {
         args: Self::Args,
     ) -> std::result::Result<Self::Output, Self::Error> {
         ensure_nonempty(&args.command, "command")?;
-        let op_key = InboundToolCall::from_context(context)?;
-        if let (Some(store), Some(key)) = (&self.store, &op_key) {
-            if let Some(done) = store.tool_result::<Value>(key)? {
-                return Ok(done);
-            }
-            let started_key = format!("shell_started:{key}");
-            if store.get_kv(&started_key)?.is_some() {
-                let uncertain = json!({
-                    "interrupted_before_completion": true,
-                    "replayed": false,
-                    "warning": "daemon restarted while shell command was executing; automatic replay was skipped to avoid duplicate side effects"
-                });
-                store.save_tool_result(key, &uncertain)?;
-                return Ok(uncertain);
-            }
+        // Pre-migration completed calls used the bare operation key.
+        if let (Some(store), Some(key)) = (&self.store, InboundToolCall::from_context(context)?)
+            && let Some(done) = store.tool_result::<Value>(&key)?
+        {
+            return Ok(done);
         }
-
-        let cwd = self.policy.resolve_cwd(args.cwd.as_deref())?;
-        let timeout = args
-            .timeout_secs
-            .map(Duration::from_secs)
-            .unwrap_or(self.policy.shell_timeout)
-            .clamp(Duration::from_secs(1), self.policy.max_shell_timeout);
+        let (cwd, timeout) = self.policy.shell_settings(&args)?;
+        let permit = if self.policy.foreground {
+            let review = ReviewCall::from_context(context)?;
+            match review
+                .review(
+                    json!({"tool":"shell", "interpreter":"bash", "command":args.command,
+                "cwd": cwd, "timeout_secs":timeout.as_secs()}),
+                )
+                .await?
+            {
+                Decision::Return(result) => return Ok(result),
+                Decision::Execute(permit) => Some(permit),
+            }
+        } else {
+            None
+        };
         let scratch_tmp = tempfile::TempDir::new().context("failed to allocate shell TMPDIR")?;
         let scratch_canon = canonicalize_best_effort(scratch_tmp.path());
 
         let started = Instant::now();
-        let mut cmd = build_sandboxed_shell_command(
+        let mut cmd = build_sandboxed_bash_command(
             &self.policy,
-            &args.command,
-            &cwd,
+            &[OsStr::new("-c"), OsStr::new(&args.command)],
             &scratch_canon,
         )?;
         cmd.current_dir(&cwd)
@@ -449,22 +580,15 @@ impl Tool for ShellTool {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
-            .env("TMPDIR", &scratch_canon)
-            .env_remove("TELEGRAM_BOT_TOKEN")
-            .env_remove("GEMINI_API_KEY")
-            .env_remove("GOOGLE_API_KEY")
-            .env_remove("AUMN_HUB_TOKEN")
-            .env_remove("AUMN_CAL_TOKEN")
-            .env_remove("AUMN_CAL_HUMAN_TOKEN")
-            .env_remove("AUMN_CAL_ICS_TOKEN");
+            .env("TMPDIR", &scratch_canon);
+        scrub_subprocess_env(&mut cmd);
         #[cfg(unix)]
         cmd.process_group(0);
 
-        if let (Some(store), Some(key)) = (&self.store, &op_key) {
-            store.set_kv(&format!("shell_started:{key}"), "1")?;
-        }
-
-        let mut child = cmd.spawn().context("failed to start shell command")?;
+        let mut child = match &permit {
+            Some(permit) => permit.spawn(&mut cmd)?,
+            None => cmd.spawn().context("failed to start shell command")?,
+        };
         let mut pg_guard = ProcessGroupKillGuard::new(child.id());
         let mut stdout = child.stdout.take().context("missing shell stdout")?;
         let mut stderr = child.stderr.take().context("missing shell stderr")?;
@@ -535,95 +659,116 @@ impl Tool for ShellTool {
             "truncated": out_trunc || err_trunc,
             "duration_ms": started.elapsed().as_millis() as i64,
         });
-        if let (Some(store), Some(key)) = (&self.store, &op_key) {
-            store.save_tool_result(key, &result)?;
+        if let Some(permit) = permit {
+            permit.finish(&result)?;
         }
         Ok(result)
     }
 }
 
-fn build_sandboxed_shell_command(
+fn build_sandboxed_bash_command(
     policy: &WorkspacePolicy,
-    command: &str,
-    _cwd: &Path,
+    bash_args: &[&OsStr],
     scratch_canon: &Path,
 ) -> Result<Command> {
-    if policy.allow_unrestricted_shell {
-        let mut cmd = Command::new("bash");
-        cmd.arg("-c").arg(command);
-        return Ok(cmd);
-    }
-
     #[cfg(target_os = "macos")]
     {
         let profile = policy.macos_seatbelt_profile(scratch_canon);
         let mut cmd = Command::new("/usr/bin/sandbox-exec");
-        cmd.arg("-p").arg(profile).arg("bash").arg("-c").arg(command);
+        cmd.arg("-p").arg(profile).arg("bash").args(bash_args);
         Ok(cmd)
     }
 
     #[cfg(target_os = "linux")]
     {
-        if !policy.explicit_roots {
-            let mut cmd = Command::new("bash");
-            cmd.arg("-c").arg(command);
-            return Ok(cmd);
-        }
-        let bwrap = std::env::var_os("PATH")
-            .and_then(|paths| {
-                std::env::split_paths(&paths)
-                    .map(|dir| dir.join("bwrap"))
-                    .find(|p| p.is_file())
-            })
+        let bwrap = ["/usr/bin/bwrap", "/bin/bwrap", "/usr/local/bin/bwrap"]
+            .into_iter()
+            .find(|path| Path::new(path).is_file())
             .context(
-                "restricted workspace shell on Linux requires `bubblewrap` (`bwrap`) or `workspace.allow_unrestricted_shell = true`",
+                "protecting daemon-private files in the Linux shell requires bubblewrap (bwrap)",
             )?;
         let mut cmd = Command::new(bwrap);
-        cmd.arg("--ro-bind").arg("/").arg("/")
-            .arg("--dev").arg("/dev")
-            .arg("--proc").arg("/proc")
-            .arg("--tmpfs").arg("/tmp")
-            .arg("--bind").arg(scratch_canon).arg(scratch_canon);
-        if let Some(home) = home_dir() {
-            let home_c = canonicalize_best_effort(&home);
-            cmd.arg("--tmpfs").arg(&home_c);
-            for rel in [".cargo", ".rustup", ".nvm", ".local"] {
-                if let Ok(canon) = home.join(rel).canonicalize() {
+        cmd.env_remove("LD_PRELOAD")
+            .env_remove("LD_LIBRARY_PATH")
+            .env_remove("LD_AUDIT");
+        let full_access = policy.mode == MainMode::FullAccess;
+        cmd.arg(if full_access { "--bind" } else { "--ro-bind" })
+            .arg("/")
+            .arg("/")
+            .arg("--unshare-pid")
+            .arg("--die-with-parent")
+            .arg("--cap-drop")
+            .arg("ALL")
+            .arg("--proc")
+            .arg("/proc");
+        if full_access {
+            cmd.args(["--dev-bind", "/dev", "/dev"]);
+        } else {
+            cmd.args(["--dev", "/dev"]);
+        }
+        if !full_access {
+            cmd.arg("--tmpfs")
+                .arg("/tmp")
+                .arg("--bind")
+                .arg(scratch_canon)
+                .arg(scratch_canon);
+            if let Some(home) = home_dir() {
+                let home_c = canonicalize_best_effort(&home);
+                cmd.arg("--tmpfs").arg(&home_c);
+                for rel in [".cargo", ".rustup", ".nvm", ".local"] {
+                    if let Ok(canon) = home.join(rel).canonicalize() {
+                        cmd.arg("--ro-bind").arg(&canon).arg(&canon);
+                    }
+                }
+            }
+            for root in &policy.read_roots {
+                if let Ok(canon) = root.canonicalize() {
                     cmd.arg("--ro-bind").arg(&canon).arg(&canon);
                 }
             }
-        }
-        for root in &policy.read_roots {
-            if let Ok(canon) = root.canonicalize() {
-                cmd.arg("--ro-bind").arg(&canon).arg(&canon);
+            for root in &policy.write_roots {
+                if let Ok(canon) = root.canonicalize() {
+                    cmd.arg("--bind").arg(&canon).arg(&canon);
+                }
+            }
+            let mem = canonicalize_best_effort(&policy.memory_root);
+            if mem.exists() {
+                cmd.arg("--ro-bind").arg(&mem).arg(&mem);
             }
         }
-        for root in &policy.write_roots {
-            if let Ok(canon) = root.canonicalize() {
-                cmd.arg("--bind").arg(&canon).arg(&canon);
-            }
-        }
-        let mem = canonicalize_best_effort(&policy.memory_root);
-        if mem.exists() {
-            cmd.arg("--ro-bind").arg(&mem).arg(&mem);
-        }
+        // Bind a read-only substitute over each existing private path.
+        // Keep the surrounding service-account filesystem writable in full-access mode.
+        use std::os::unix::fs::OpenOptionsExt;
+        let hidden_file = scratch_canon.join(".private-file");
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o000)
+            .open(&hidden_file)?;
+        let hidden_dir = scratch_canon.join(".private-dir");
+        fs::create_dir(&hidden_dir)?;
+        let mut masked_dirs = Vec::<PathBuf>::new();
         for priv_path in policy.sensitive_targets() {
-            if priv_path.is_dir() {
-                cmd.arg("--tmpfs").arg(&priv_path);
-            } else if priv_path.exists() {
-                cmd.arg("--ro-bind").arg("/dev/null").arg(&priv_path);
+            if masked_dirs.iter().any(|dir| priv_path.starts_with(dir)) {
+                continue;
             }
+            let source = match fs::metadata(&priv_path) {
+                Ok(metadata) if metadata.is_dir() => {
+                    masked_dirs.push(priv_path.clone());
+                    &hidden_dir
+                }
+                Ok(_) => &hidden_file,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error).context("checking a private shell path"),
+            };
+            cmd.arg("--ro-bind").arg(source).arg(&priv_path);
         }
-        cmd.arg("bash").arg("-c").arg(command);
+        cmd.arg("bash").args(bash_args);
         Ok(cmd)
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        let mut cmd = Command::new("bash");
-        cmd.arg("-c").arg(command);
-        Ok(cmd)
-    }
+    anyhow::bail!("no filesystem sandbox is available for shell commands on this platform")
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -647,8 +792,10 @@ impl Tool for ReadTool {
     type Error = AgentToolError;
 
     fn description(&self) -> String {
-        "Read a bounded UTF-8 file slice (up to 200 lines) or list a directory inside allowed workspace roots."
-            .into()
+        format!(
+            "Read up to 200 lines of UTF-8 or list a directory in {}.",
+            self.policy.access_scope()
+        )
     }
 
     fn parameters(&self) -> Value {
@@ -661,9 +808,11 @@ impl Tool for ReadTool {
         args: Self::Args,
     ) -> std::result::Result<Self::Output, Self::Error> {
         let policy = Arc::clone(&self.policy);
-        Ok(tokio::task::spawn_blocking(move || read_entry(&policy, &args))
-            .await
-            .context("read tool task failed")??)
+        Ok(
+            tokio::task::spawn_blocking(move || read_entry(&policy, &args))
+                .await
+                .context("read tool task failed")??,
+        )
     }
 }
 
@@ -674,7 +823,7 @@ fn read_entry(policy: &WorkspacePolicy, args: &ReadArgs) -> Result<Value> {
         for item in fs::read_dir(&path)? {
             let item = item?;
             let name = item.file_name();
-            if is_sensitive(&name) {
+            if policy.validate_spelling(&item.path()).is_err() {
                 continue;
             }
             let kind = if item.file_type()?.is_dir() {
@@ -788,8 +937,10 @@ impl Tool for WriteTool {
     type Error = AgentToolError;
 
     fn description(&self) -> String {
-        "Create or overwrite a UTF-8 file inside writable workspace roots (never touches memory repo or secrets)."
-            .into()
+        format!(
+            "Create or overwrite a UTF-8 file in {}.",
+            self.policy.access_scope()
+        )
     }
 
     fn parameters(&self) -> Value {
@@ -866,8 +1017,10 @@ impl Tool for EditTool {
     type Error = AgentToolError;
 
     fn description(&self) -> String {
-        "Apply exact string replacements in an existing UTF-8 file inside writable workspace roots."
-            .into()
+        format!(
+            "Apply exact string replacements to an existing UTF-8 file in {}.",
+            self.policy.access_scope()
+        )
     }
 
     fn parameters(&self) -> Value {
@@ -899,7 +1052,10 @@ impl Tool for EditTool {
                     },
                 );
             }
-            ensure!(!pairs.is_empty(), "edit requires target/replacement or edits");
+            ensure!(
+                !pairs.is_empty(),
+                "edit requires target/replacement or edits"
+            );
 
             let original = fs::read_to_string(&target)
                 .with_context(|| format!("read {} as UTF-8", target.display()))?;
@@ -908,11 +1064,7 @@ impl Tool for EditTool {
             for pair in &pairs {
                 ensure!(!pair.target.is_empty(), "edit target cannot be empty");
                 let count = updated.matches(&pair.target).count();
-                ensure!(
-                    count > 0,
-                    "edit target not found in {}",
-                    target.display()
-                );
+                ensure!(count > 0, "edit target not found in {}", target.display());
                 updated = updated.replace(&pair.target, &pair.replacement);
                 replacements += count;
             }
@@ -943,4 +1095,214 @@ impl Tool for EditTool {
 fn ensure_nonempty(s: &str, label: &str) -> Result<()> {
     ensure!(!s.trim().is_empty(), "{label} cannot be empty");
     Ok(())
+}
+
+#[cfg(test)]
+mod foreground_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn full_access_child_keeps_other_paths_writable_but_excludes_runtime_files() -> Result<()>
+    {
+        let temp = tempfile::tempdir()?;
+        let outside = temp.path().join("other-repo");
+        let prompts = temp.path().join("prompts");
+        fs::create_dir(&outside)?;
+        fs::create_dir(&prompts)?;
+        let mut cfg = AgentConfig {
+            db_path: temp.path().join("live.db"),
+            settings_path: Some(temp.path().join("agent.toml")),
+            prompts_dir: prompts.clone(),
+            ..AgentConfig::default()
+        };
+        cfg.models.worker.codex_auth_path = temp.path().join("auth.json");
+        let wal = temp.path().join("live.db-wal");
+        let prompt = prompts.join("assistant.md");
+        let settings = cfg.settings_path.as_ref().unwrap();
+        for path in [
+            &cfg.db_path,
+            &wal,
+            settings,
+            &prompt,
+            &cfg.models.worker.codex_auth_path,
+        ] {
+            fs::write(path, "fixture")?;
+        }
+        let policy = WorkspacePolicy::foreground(&cfg, MainMode::FullAccess);
+        let scratch = tempfile::tempdir()?;
+        let script = r#"
+            set -eu
+            printf allowed > result
+            for path in "$@"; do
+                if cat "$path" >/dev/null 2>&1 || (printf blocked > "$path") 2>/dev/null; then
+                    exit 1
+                fi
+            done
+        "#;
+        let mut command = policy.build_sandboxed_bash(
+            &[
+                OsStr::new("-c"),
+                OsStr::new(script),
+                OsStr::new("fixture"),
+                cfg.db_path.as_os_str(),
+                wal.as_os_str(),
+                settings.as_os_str(),
+                prompt.as_os_str(),
+                cfg.models.worker.codex_auth_path.as_os_str(),
+            ],
+            &scratch.path().canonicalize()?,
+        )?;
+        let output = command.current_dir(&outside).output().await?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(fs::read_to_string(outside.join("result"))?, "allowed");
+        for path in [
+            &cfg.db_path,
+            &wal,
+            settings,
+            &prompt,
+            &cfg.models.worker.codex_auth_path,
+        ] {
+            assert_eq!(fs::read_to_string(path)?, "fixture");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn authenticated_file_tools_share_full_access_and_protect_runtime_paths() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("workspace");
+        let other = tmp.path().join("other");
+        let profile = tmp.path().join("profile");
+        let prompts = profile.join("prompts");
+        for dir in [&root, &other, &prompts] {
+            fs::create_dir_all(dir)?;
+        }
+        let mut cfg = AgentConfig {
+            settings_path: Some(profile.join("custom.toml")),
+            db_path: profile.join("state.db"),
+            prompts_dir: prompts.clone(),
+            ..Default::default()
+        };
+        cfg.models.worker.codex_auth_path = profile.join("worker.json");
+        cfg.workspace.allowed_roots = vec![root.clone()];
+        cfg.memory.repo_path = other.join("memory");
+        let foreground = Arc::new(WorkspacePolicy::foreground(&cfg, MainMode::FullAccess));
+        let background = WorkspacePolicy::background(&cfg);
+        let read = ReadTool {
+            policy: foreground.clone(),
+        };
+        let write = WriteTool {
+            policy: foreground.clone(),
+            store: None,
+        };
+        let edit = EditTool {
+            policy: foreground.clone(),
+            store: None,
+        };
+        let mut context = ToolContext::new();
+        for file in [
+            other.join(".env.test"),
+            cfg.memory.repo_path.join("MEMORY.md"),
+        ] {
+            let path = file.display().to_string();
+            write
+                .call(
+                    &mut context,
+                    WriteArgs {
+                        path: path.clone(),
+                        content: "old".into(),
+                    },
+                )
+                .await?;
+            edit.call(
+                &mut context,
+                EditArgs {
+                    path: path.clone(),
+                    target: Some("old".into()),
+                    replacement: Some("new".into()),
+                    edits: vec![],
+                },
+            )
+            .await?;
+            assert!(
+                read.call(
+                    &mut context,
+                    ReadArgs {
+                        path: path.clone(),
+                        start_line: None,
+                        end_line: None
+                    }
+                )
+                .await?["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("new")
+            );
+            assert!(background.resolve_write_path(&path).is_err());
+        }
+        assert_eq!(
+            foreground.resolve_cwd(other.to_str())?,
+            other.canonicalize()?
+        );
+        assert_eq!(
+            foreground.resolve_write_path("relative.txt")?,
+            root.canonicalize()?.join("relative.txt")
+        );
+        assert!(background.resolve_cwd(other.to_str()).is_err());
+        for path in [
+            profile.join("custom.toml"),
+            profile.join("state.db"),
+            profile.join("state.db-wal"),
+            profile.join("state.db-shm"),
+            profile.join("state.db-journal"),
+            profile.join("state.db.serve.lock"),
+            profile.join("worker.json"),
+            prompts.join("assistant.md"),
+        ] {
+            fs::write(&path, "private")?;
+            let link = other.join(path.file_name().unwrap());
+            fs::hard_link(&path, &link)?;
+            for name in [&path, &link] {
+                assert!(
+                    foreground
+                        .resolve_read_path(name.to_str().unwrap())
+                        .is_err(),
+                    "{name:?}"
+                );
+                assert!(
+                    foreground
+                        .resolve_write_path(name.to_str().unwrap())
+                        .is_err(),
+                    "{name:?}"
+                );
+            }
+            assert_eq!(fs::read_to_string(path)?, "private");
+        }
+        assert!(
+            foreground
+                .resolve_write_path(prompts.join("new/name").to_str().unwrap())
+                .is_err()
+        );
+        std::os::unix::fs::symlink(&prompts, other.join("alias"))?;
+        assert!(
+            foreground
+                .resolve_read_path(other.join("alias/assistant.md").to_str().unwrap())
+                .is_err()
+        );
+        for path in crate::config::home::private_config_files()
+            .iter()
+            .chain([expand_tilde(Path::new("~/.codex/auth.json"))].iter())
+        {
+            assert!(
+                foreground
+                    .resolve_write_path(path.to_str().unwrap())
+                    .is_err()
+            );
+        }
+        Ok(())
+    }
 }

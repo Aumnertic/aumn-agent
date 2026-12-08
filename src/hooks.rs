@@ -1,6 +1,6 @@
 use std::collections::HashSet;
-use std::io::Read;
-use std::os::unix::fs::PermissionsExt;
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -32,11 +32,16 @@ use crate::store::{
     PRIORITY_URGENT_HOOK, Store, now_ms,
 };
 use crate::subagents::providers::ModelRegistry;
-use crate::tools::workspace::ProcessGroupKillGuard;
+use crate::tools::workspace::{
+    ProcessGroupKillGuard, WorkspacePolicy, canonicalize_best_effort, scrub_subprocess_env,
+};
 use crate::tools::{
     AgentToolError, CalendarQueryTool, InboxContextTool, InboxSearchTool, MemoryReadTool,
     MemorySearchTool, parse_flexible_time_ms,
 };
+
+const MAX_HOOK_STATE_BYTES: u64 = 1024 * 1024;
+pub(crate) const BUILTIN_HOOK_PATH: &str = "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin";
 
 const HOOK_RUNTIME_SH: &str = r#"# Sourced by aumn-agent Bash Hooks: source "$AUMN_HOOK_RUNTIME"
 __aumn_hook_done=0
@@ -67,8 +72,7 @@ silent() {
 "#;
 
 const BUILTIN_HUB_URGENT_SCRIPT: &str = r#"set -euo pipefail
-source "$AUMN_HOOK_RUNTIME"
-OUT=$(python3 - <<'PY'
+OUT=$(python3 -IS - <<'PY'
 import http.client, json, os, re, socket, sys, urllib.parse
 
 sock = os.environ.get("AUMN_HUB_SOCKET", "")
@@ -118,6 +122,8 @@ def get_json(path):
 
 try:
     cursor = get_json(f"/v1/consumers/{urllib.parse.quote(consumer, safe='')}")
+    if not isinstance(cursor, dict):
+        raise RuntimeError("invalid cursor payload")
     after_id = int(cursor.get("last_event_id", 0))
     if os.path.exists(state_file):
         try:
@@ -126,10 +132,12 @@ try:
         except Exception:
             pass
     page = get_json(f"/v1/inbox?after_id={after_id}&exclude_policy=mute&limit=50")
-    events = page.get("events", [])
-except Exception:
-    print(json.dumps({"decision": "silent", "summary": "aumn-hub unreachable", "payload": {"reachable": False}}))
-    sys.exit(0)
+    if not isinstance(page, dict) or not isinstance(page.get("events"), list):
+        raise RuntimeError("invalid inbox payload")
+    events = page["events"]
+except Exception as exc:
+    print(f"hub-urgent probe failed: {exc}", file=sys.stderr)
+    sys.exit(1)
 
 if not events:
     print(json.dumps({"decision": "silent", "summary": "no urgent inbox events", "payload": {"after_id": after_id}}))
@@ -185,9 +193,9 @@ else:
     print(json.dumps({"decision": "silent", "summary": "no urgent matches", "payload": {"checked": len(events), "max_id": max_id}}))
 PY
 )
-DECISION=$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(d["decision"])' "$OUT")
-SUMMARY=$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(d["summary"])' "$OUT")
-PAYLOAD=$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(json.dumps(d["payload"], ensure_ascii=False))' "$OUT")
+DECISION=$(python3 -IS -c 'import json,sys; d=json.loads(sys.argv[1]); print(d["decision"])' "$OUT")
+SUMMARY=$(python3 -IS -c 'import json,sys; d=json.loads(sys.argv[1]); print(d["summary"])' "$OUT")
+PAYLOAD=$(python3 -IS -c 'import json,sys; d=json.loads(sys.argv[1]); print(json.dumps(d["payload"], ensure_ascii=False))' "$OUT")
 if [ "$DECISION" = "wake" ]; then
   wake "$SUMMARY" "$PAYLOAD"
 else
@@ -196,8 +204,7 @@ fi
 "#;
 
 const BUILTIN_HUB_DIGEST_SCRIPT: &str = r#"set -euo pipefail
-source "$AUMN_HOOK_RUNTIME"
-OUT=$(python3 - <<'PY'
+OUT=$(python3 -IS - <<'PY'
 import http.client, json, os, socket, sys, urllib.parse
 
 sock = os.environ.get("AUMN_HUB_SOCKET", "")
@@ -241,12 +248,16 @@ def get_json(path):
 
 try:
     cursor = get_json(f"/v1/consumers/{urllib.parse.quote(consumer, safe='')}")
+    if not isinstance(cursor, dict):
+        raise RuntimeError("invalid cursor payload")
     after_id = int(cursor.get("last_event_id", 0))
     page = get_json(f"/v1/inbox?after_id={after_id}&limit=10")
-    events = page.get("events", [])
-except Exception:
-    print(json.dumps({"decision": "silent", "summary": "aumn-hub unreachable", "payload": {"reachable": False}}))
-    sys.exit(0)
+    if not isinstance(page, dict) or not isinstance(page.get("events"), list):
+        raise RuntimeError("invalid inbox payload")
+    events = page["events"]
+except Exception as exc:
+    print(f"hub-digest probe failed: {exc}", file=sys.stderr)
+    sys.exit(1)
 
 if events:
     max_id = max(int(ev.get("id", 0)) for ev in events)
@@ -255,9 +266,9 @@ else:
     print(json.dumps({"decision": "silent", "summary": "inbox caught up", "payload": {"after_id": after_id}}))
 PY
 )
-DECISION=$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(d["decision"])' "$OUT")
-SUMMARY=$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(d["summary"])' "$OUT")
-PAYLOAD=$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(json.dumps(d["payload"], ensure_ascii=False))' "$OUT")
+DECISION=$(python3 -IS -c 'import json,sys; d=json.loads(sys.argv[1]); print(d["decision"])' "$OUT")
+SUMMARY=$(python3 -IS -c 'import json,sys; d=json.loads(sys.argv[1]); print(d["summary"])' "$OUT")
+PAYLOAD=$(python3 -IS -c 'import json,sys; d=json.loads(sys.argv[1]); print(json.dumps(d["payload"], ensure_ascii=False))' "$OUT")
 if [ "$DECISION" = "wake" ]; then
   wake "$SUMMARY" "$PAYLOAD"
 else
@@ -266,9 +277,8 @@ fi
 "#;
 
 const BUILTIN_CAL_REMINDERS_SCRIPT: &str = r#"set -euo pipefail
-source "$AUMN_HOOK_RUNTIME"
-OUT=$(python3 - <<'PY'
-import http.client, json, os, socket, sys, urllib.parse
+OUT=$(python3 -IS - <<'PY'
+import http.client, json, os, socket, sys, time, urllib.parse
 
 sock = os.environ.get("AUMN_CAL_SOCKET", "")
 base_url = os.environ.get("AUMN_CAL_URL", "http://127.0.0.1:18082")
@@ -309,12 +319,38 @@ def get_json(path):
         raise RuntimeError(f"HTTP {resp.status}")
     return json.loads(body)
 
+default_leads = []
+try:
+    default_leads = [int(x) for x in (json.loads(os.environ.get("AUMN_DEFAULT_REMINDER_LEADS_JSON", "[]") or "[]") or [])]
+except Exception:
+    default_leads = []
+
 try:
     data = get_json("/v1/reminders/due?within_mins=0")
-    reminders = data.get("reminders", [])
-except Exception:
-    print(json.dumps({"decision": "silent", "summary": "aumn-cal unreachable", "payload": {"reachable": False}}))
-    sys.exit(0)
+    if not isinstance(data, dict) or not isinstance(data.get("reminders"), list):
+        raise RuntimeError("invalid reminders payload")
+    reminders = list(data["reminders"])
+    if default_leads:
+        now_ms = int(time.time() * 1000)
+        ev_data = get_json(f"/v1/events?from_ms={now_ms - 300000}&to_ms={now_ms + 86400000}&status=confirmed")
+        if not isinstance(ev_data, dict) or not isinstance(ev_data.get("events"), list):
+            raise RuntimeError("invalid events payload")
+        for ev in ev_data["events"]:
+            if not isinstance(ev, dict) or ev.get("reminders", ev.get("reminders_minutes")):
+                continue
+            start_at_ms = int(ev.get("start_at_ms", 0))
+            for lead_min in default_leads:
+                trigger_at_ms = start_at_ms - lead_min * 60000
+                if trigger_at_ms <= now_ms <= start_at_ms + 300000:
+                    reminders.append({
+                        "key": f"default:{ev.get('id')}:{ev.get('version')}:{trigger_at_ms}",
+                        "id": ev.get("id"),
+                        "version": ev.get("version"),
+                        "trigger_at_ms": trigger_at_ms,
+                    })
+except Exception as exc:
+    print(f"cal-reminders probe failed: {exc}", file=sys.stderr)
+    sys.exit(1)
 
 seen = []
 if os.path.exists(state_file):
@@ -341,15 +377,51 @@ else:
     print(json.dumps({"decision": "silent", "summary": "no new reminders", "payload": {"count": len(reminders)}}))
 PY
 )
-DECISION=$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(d["decision"])' "$OUT")
-SUMMARY=$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(d["summary"])' "$OUT")
-PAYLOAD=$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(json.dumps(d["payload"], ensure_ascii=False))' "$OUT")
+DECISION=$(python3 -IS -c 'import json,sys; d=json.loads(sys.argv[1]); print(d["decision"])' "$OUT")
+SUMMARY=$(python3 -IS -c 'import json,sys; d=json.loads(sys.argv[1]); print(d["summary"])' "$OUT")
+PAYLOAD=$(python3 -IS -c 'import json,sys; d=json.loads(sys.argv[1]); print(json.dumps(d["payload"], ensure_ascii=False))' "$OUT")
 if [ "$DECISION" = "wake" ]; then
   wake "$SUMMARY" "$PAYLOAD"
 else
   silent "$SUMMARY" "$PAYLOAD"
 fi
 "#;
+
+pub(crate) fn builtin_script(name: &str) -> Option<&'static str> {
+    match name {
+        "hub-urgent" => Some(BUILTIN_HUB_URGENT_SCRIPT),
+        "hub-digest" => Some(BUILTIN_HUB_DIGEST_SCRIPT),
+        "cal-reminders" => Some(BUILTIN_CAL_REMINDERS_SCRIPT),
+        _ => None,
+    }
+}
+
+pub(crate) fn is_recognized_builtin_script(name: &str, script: &str) -> bool {
+    let Some(current) = builtin_script(name) else {
+        return false;
+    };
+    if script == current {
+        return true;
+    }
+    // Exact fingerprints of the bundled v9 and v10–12 bodies. A name can also
+    // belong to a user-supplied hook, so it cannot establish trust by itself.
+    let legacy = match name {
+        "hub-urgent" => [
+            "05d54844c4de3c3a8faadb3fe160c95233c37320532a8687252f80efbeb23ca0",
+            "780e4e0324cc6a1524d07a14f15a859bd931537a0f4218ef5b4eb157e87cf9ab",
+        ],
+        "hub-digest" => [
+            "ef6f6833beb28404710397035c0f5f5c0dd80ff030e4d0ad83afe786f181f7e1",
+            "98869e998765173f92a677be36fc4cb46056c154db9fc1cccd75a2356e84c3d7",
+        ],
+        "cal-reminders" => [
+            "b6e575bba0162e3bd4eb860c56f487787c6e0690ae9e906c30a1fdb1fda2ac6b",
+            "c6824f777b8c2625ba36f7269d9b8ff3fe713172ce7291a932c07d3e5b2ba730",
+        ],
+        _ => return false,
+    };
+    legacy.contains(&format!("{:x}", Sha256::digest(script.as_bytes())).as_str())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HookWakePayload {
@@ -409,6 +481,7 @@ pub struct HookRunner {
     models: ModelRegistry,
     skills: Arc<SkillRegistry>,
     memory: Arc<MemorySystem>,
+    workspace: Arc<WorkspacePolicy>,
     patrol: Option<Arc<PatrolEngine>>,
     scheduler: Option<Arc<Scheduler>>,
     runtime_path: PathBuf,
@@ -418,6 +491,7 @@ pub struct HookRunner {
 }
 
 impl HookRunner {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         cfg: AgentConfig,
         store: Store,
@@ -426,7 +500,12 @@ impl HookRunner {
         models: ModelRegistry,
         skills: Arc<SkillRegistry>,
         memory: Arc<MemorySystem>,
+        workspace: Arc<WorkspacePolicy>,
     ) -> Result<Arc<Self>> {
+        ensure!(
+            workspace.is_background(),
+            "HookRunner requires a restricted background workspace"
+        );
         let base_dir = cfg.hooks.state_dir.clone();
         let state_dir = base_dir.join("state");
         let scripts_dir = base_dir.join("scripts");
@@ -440,6 +519,7 @@ impl HookRunner {
             models,
             skills,
             memory,
+            workspace,
             patrol: None,
             scheduler: None,
             runtime_path,
@@ -457,7 +537,8 @@ impl HookRunner {
         std::fs::create_dir_all(&self.state_dir)?;
         std::fs::create_dir_all(&self.scripts_dir)?;
         std::fs::write(&self.runtime_path, HOOK_RUNTIME_SH)?;
-        let _ = std::fs::set_permissions(&self.runtime_path, std::fs::Permissions::from_mode(0o644));
+        let _ =
+            std::fs::set_permissions(&self.runtime_path, std::fs::Permissions::from_mode(0o644));
         Ok(())
     }
 
@@ -508,6 +589,8 @@ impl HookRunner {
                 worker_profile: "propose".into(),
                 expires_at_ms: None,
                 max_consecutive_failures: self.cfg.hooks.max_consecutive_failures,
+                target_channel: None,
+                target_chat_id: None,
             },
             HookUpsert {
                 name: "hub-digest".into(),
@@ -520,6 +603,8 @@ impl HookRunner {
                 worker_profile: "propose".into(),
                 expires_at_ms: None,
                 max_consecutive_failures: self.cfg.hooks.max_consecutive_failures,
+                target_channel: None,
+                target_chat_id: None,
             },
             HookUpsert {
                 name: "cal-reminders".into(),
@@ -532,6 +617,8 @@ impl HookRunner {
                 worker_profile: "readonly".into(),
                 expires_at_ms: None,
                 max_consecutive_failures: self.cfg.hooks.max_consecutive_failures,
+                target_channel: None,
+                target_chat_id: None,
             },
         ];
         for hook in &builtins {
@@ -542,7 +629,9 @@ impl HookRunner {
 
     pub async fn validate_bash_syntax(script: &str) -> Result<()> {
         ensure!(!script.trim().is_empty(), "hook script cannot be empty");
-        let mut child = Command::new("bash")
+        let mut cmd = Command::new("bash");
+        scrub_subprocess_env(&mut cmd);
+        let mut child = cmd
             .arg("-n")
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -586,16 +675,88 @@ impl HookRunner {
             .store
             .get_hook(name)?
             .with_context(|| format!("hook `{name}` does not exist"))?;
+        self.run_hook_snapshot(&hook, enqueue_on_wake, None).await
+    }
+
+    pub(crate) fn script_timeout(&self) -> u64 {
+        self.cfg.hooks.script_timeout_secs.max(1)
+    }
+
+    pub(crate) fn script_cwd(&self) -> Result<PathBuf> {
+        self.workspace.default_cwd()
+    }
+
+    pub(crate) async fn run_hook_snapshot(
+        &self,
+        hook: &HookRecord,
+        enqueue_on_wake: bool,
+        permit: Option<&crate::tools::approval::Permit>,
+    ) -> Result<HookExecutionResult> {
         self.ensure_runtime_files()?;
         let started = Instant::now();
         let run_id = format!("hrun_{}", Uuid::now_v7().simple());
         let state_file = self.state_file_for(&hook.name);
-        let staged_state = self.state_dir.join(format!(".{}.{}.stage", hook.name, run_id));
-        if state_file.exists() {
-            let _ = std::fs::copy(&state_file, &staged_state);
+        let prefix = format!("aumn-hook-{}-", hook.name);
+        let mut scratch = tempfile::Builder::new();
+        scratch
+            .prefix(&prefix)
+            .permissions(std::fs::Permissions::from_mode(0o700));
+        let scratch_dir = if hook.trusted_builtin() {
+            scratch.tempdir_in("/tmp")?
+        } else {
+            scratch.tempdir()?
+        };
+        let scratch_canon = canonicalize_best_effort(scratch_dir.path());
+        let staged_runtime = scratch_canon.join("runtime.sh");
+        std::fs::write(&staged_runtime, HOOK_RUNTIME_SH)?;
+        let _ = std::fs::set_permissions(&staged_runtime, std::fs::Permissions::from_mode(0o644));
+        let staged_script = scratch_canon.join("hook.sh");
+        std::fs::write(&staged_script, hook.script.as_bytes())?;
+        let _ = std::fs::set_permissions(&staged_script, std::fs::Permissions::from_mode(0o700));
+        let staged_state = scratch_canon.join("hook.state");
+        match read_hook_state(&state_file) {
+            Ok(Some(bytes)) => std::fs::write(&staged_state, bytes)?,
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(hook = %hook.name, %error, "ignored invalid saved hook state")
+            }
         }
 
-        let outcome = self.execute_probe(&hook, &staged_state).await;
+        let mut outcome = match self
+            .execute_probe_inner(
+                hook,
+                &scratch_canon,
+                &staged_runtime,
+                &staged_script,
+                &staged_state,
+                permit,
+            )
+            .await
+        {
+            Ok(outcome) => outcome,
+            // Reviewed setup/spawn failures are retryable without recording a hook run.
+            Err(err) if permit.is_some() => return Err(err),
+            Err(err) => HookProbeOutcome::Fault {
+                error: format!("{err:#}"),
+                stdout_tail: String::new(),
+                stderr_tail: String::new(),
+            },
+        };
+        let next_state = if enqueue_on_wake && !matches!(outcome, HookProbeOutcome::Fault { .. }) {
+            match read_hook_state(&staged_state) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    outcome = HookProbeOutcome::Fault {
+                        error: format!("invalid hook state: {error}"),
+                        stdout_tail: String::new(),
+                        stderr_tail: String::new(),
+                    };
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let duration_ms = started.elapsed().as_millis() as i64;
 
         let (outcome_kind, summary, payload_json, stdout_tail, stderr_tail, error_msg) =
@@ -640,81 +801,64 @@ impl HookRunner {
                 ),
             };
 
-        let (updated_hook, circuit_tripped) = match self.store.record_hook_run_outcome(&HookRunRecord {
-            run_id: run_id.clone(),
-            hook_name: hook.name.clone(),
-            outcome: outcome_kind.to_string(),
-            summary: summary.clone(),
-            payload_json,
-            stdout_tail,
-            stderr_tail,
-            error_msg: error_msg.clone(),
-            worker_outcome: None,
-            duration_ms,
-            created_at_ms: now_ms(),
-        }) {
-            Ok(res) => res,
-            Err(err) => {
-                let _ = std::fs::remove_file(&staged_state);
-                return Err(err);
-            }
-        };
+        let (updated_hook, circuit_tripped) =
+            self.store.record_hook_run_outcome(&HookRunRecord {
+                run_id: run_id.clone(),
+                hook_name: hook.name.clone(),
+                outcome: outcome_kind.to_string(),
+                summary: summary.clone(),
+                payload_json,
+                stdout_tail,
+                stderr_tail,
+                error_msg: error_msg.clone(),
+                worker_outcome: None,
+                duration_ms,
+                created_at_ms: now_ms(),
+            })?;
 
         let mut enqueued_wakeup_id = None;
-        if enqueue_on_wake {
-            match &outcome {
-                HookProbeOutcome::Wake {
-                    summary, payload, ..
-                } => {
-                    let wake_payload = HookWakePayload {
-                        hook_name: hook.name.clone(),
-                        run_id: run_id.clone(),
-                        summary: summary.clone(),
-                        payload: payload.clone(),
-                    };
-                    let is_urgent = hook.priority == "urgent";
-                    let wakeup_id = format!("wake_hook_{run_id}");
-                    let enqueued = match self.store.enqueue_wakeup_event(&NewWakeupEvent {
-                        event_id: wakeup_id.clone(),
-                        source_kind: "hook_wake".into(),
-                        priority: if is_urgent {
-                            PRIORITY_URGENT_HOOK
-                        } else {
-                            PRIORITY_ROUTINE_HOOK
-                        },
-                        channel: None,
-                        chat_id: None,
-                        coalesce_key: Some(format!("hook:{}", hook.name)),
-                        respect_quiet: !is_urgent,
-                        payload_json: serde_json::to_string(&wake_payload)?,
-                        debounce_ms: hook.debounce_ms,
-                        max_coalesce_ms: 30_000,
-                        available_at_ms: None,
-                    }) {
-                        Ok(flag) => flag,
-                        Err(err) => {
-                            let _ = std::fs::remove_file(&staged_state);
-                            return Err(err);
-                        }
-                    };
-                    if enqueued {
-                        enqueued_wakeup_id = Some(wakeup_id);
-                    }
-                    if staged_state.exists() {
-                        let _ = std::fs::rename(&staged_state, &state_file);
-                    }
-                }
-                HookProbeOutcome::Silent { .. } => {
-                    if staged_state.exists() {
-                        let _ = std::fs::rename(&staged_state, &state_file);
-                    }
-                }
-                HookProbeOutcome::Fault { .. } => {
-                    let _ = std::fs::remove_file(&staged_state);
-                }
+        if enqueue_on_wake
+            && let HookProbeOutcome::Wake {
+                summary, payload, ..
+            } = &outcome
+        {
+            let wake_payload = HookWakePayload {
+                hook_name: hook.name.clone(),
+                run_id: run_id.clone(),
+                summary: summary.clone(),
+                payload: payload.clone(),
+            };
+            let is_urgent = hook.priority == "urgent";
+            let wakeup_id = format!("wake_hook_{run_id}");
+            let coalesce_key = match (&hook.target_channel, &hook.target_chat_id) {
+                (Some(ch), Some(cid)) => format!("hook:{}:{}:{}", hook.name, ch, cid),
+                (Some(ch), None) => format!("hook:{}:{}", hook.name, ch),
+                (None, Some(cid)) => format!("hook:{}:{}", hook.name, cid),
+                (None, None) => format!("hook:{}", hook.name),
+            };
+            let enqueued = self.store.enqueue_wakeup_event(&NewWakeupEvent {
+                event_id: wakeup_id.clone(),
+                source_kind: "hook_wake".into(),
+                priority: if is_urgent {
+                    PRIORITY_URGENT_HOOK
+                } else {
+                    PRIORITY_ROUTINE_HOOK
+                },
+                channel: hook.target_channel.clone(),
+                chat_id: hook.target_chat_id.clone(),
+                coalesce_key: Some(coalesce_key),
+                respect_quiet: !is_urgent,
+                payload_json: serde_json::to_string(&wake_payload)?,
+                debounce_ms: hook.debounce_ms,
+                max_coalesce_ms: 30_000,
+                available_at_ms: None,
+            })?;
+            if enqueued {
+                enqueued_wakeup_id = Some(wakeup_id);
             }
-        } else {
-            let _ = std::fs::remove_file(&staged_state);
+        }
+        if let Some(bytes) = next_state {
+            commit_hook_state(&bytes, &state_file)?;
         }
 
         if circuit_tripped {
@@ -734,8 +878,8 @@ impl HookRunner {
                 event_id: format!("wake_circuit_{run_id}"),
                 source_kind: "worker_handoff".into(),
                 priority: PRIORITY_URGENT_HOOK,
-                channel: None,
-                chat_id: None,
+                channel: hook.target_channel.clone(),
+                chat_id: hook.target_chat_id.clone(),
                 coalesce_key: None,
                 respect_quiet: false,
                 payload_json: serde_json::to_string(&alert)?,
@@ -755,80 +899,90 @@ impl HookRunner {
         })
     }
 
-    async fn execute_probe(&self, hook: &HookRecord, state_file: &Path) -> HookProbeOutcome {
-        match self.execute_probe_inner(hook, state_file).await {
-            Ok(outcome) => outcome,
-            Err(err) => HookProbeOutcome::Fault {
-                error: format!("{err:#}"),
-                stdout_tail: String::new(),
-                stderr_tail: String::new(),
-            },
-        }
-    }
-
-    async fn execute_probe_inner(&self, hook: &HookRecord, state_file: &Path) -> Result<HookProbeOutcome> {
-        let mut script_file = tempfile::Builder::new()
-            .prefix(&format!("hook-{}-", hook.name))
-            .suffix(".sh")
-            .tempfile_in(&self.scripts_dir)?;
-        {
-            use std::io::Write;
-            script_file.write_all(hook.script.as_bytes())?;
-            script_file.flush()?;
-        }
-        let _ = std::fs::set_permissions(
-            script_file.path(),
-            std::fs::Permissions::from_mode(0o700),
-        );
-
+    async fn execute_probe_inner(
+        &self,
+        hook: &HookRecord,
+        scratch_canon: &Path,
+        runtime_file: &Path,
+        script_file: &Path,
+        state_file: &Path,
+        permit: Option<&crate::tools::approval::Permit>,
+    ) -> Result<HookProbeOutcome> {
         let (mut fd_reader, fd_writer) = std::io::pipe()?;
         let writer_fd = fd_writer.as_raw_fd();
-        let watches = self.store.list_active_watch_rules(now_ms()).unwrap_or_default();
-        let urgency_cfg = serde_json::to_string(&json!({
-            "mention_keywords": self.cfg.identity.mention_keywords,
-            "vip_senders": self.cfg.identity.vip_senders,
-            "urgent_keywords": self.cfg.identity.urgent_keywords,
-            "watch_rules": watches,
-        }))?;
 
-        let mut cmd = Command::new("bash");
-        cmd.arg(script_file.path())
-            .stdin(Stdio::null())
+        let builtin = hook.trusted_builtin();
+        let mut cmd = if builtin {
+            let mut c = Command::new("/bin/bash");
+            c.args(["--noprofile", "--norc", "-c"])
+                .arg(format!("{HOOK_RUNTIME_SH}\n{}", hook.script))
+                .current_dir(scratch_canon)
+                .env_clear()
+                .env("PATH", BUILTIN_HOOK_PATH);
+            c
+        } else {
+            let mut c = self
+                .workspace
+                .build_sandboxed_bash(&[script_file.as_os_str()], scratch_canon)?;
+            let cwd = self.workspace.default_cwd()?;
+            c.current_dir(cwd);
+            c
+        };
+        scrub_subprocess_env(&mut cmd);
+        cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
-            .env("AUMN_HOOK_RUNTIME", &self.runtime_path)
+            .env("AUMN_HOOK_RUNTIME", runtime_file)
             .env("AUMN_HOOK_STATE_FILE", state_file)
             .env("AUMN_HOOK_FD", "3")
-            .env("AUMN_HOOK_NAME", &hook.name)
-            .env("AUMN_HUB_CONSUMER", &self.cfg.hub.consumer_id)
-            .env("AUMN_URGENCY_CONFIG_JSON", urgency_cfg)
-            .env_remove("TELEGRAM_BOT_TOKEN")
-            .env_remove("GEMINI_API_KEY")
-            .env_remove("GOOGLE_API_KEY")
-            .env_remove("AUMN_CAL_HUMAN_TOKEN")
-            .env_remove("AUMN_CAL_ICS_TOKEN");
+            .env("AUMN_HOOK_NAME", &hook.name);
         #[cfg(unix)]
         cmd.process_group(0);
 
-        if let Some(uds) = &self.cfg.hub.uds_path {
-            cmd.env("AUMN_HUB_SOCKET", uds);
-        } else {
-            cmd.env_remove("AUMN_HUB_SOCKET");
-        }
-        cmd.env("AUMN_HUB_URL", &self.cfg.hub.http_base_url);
-        if let Some(tok) = &self.cfg.hub.token {
-            cmd.env("AUMN_HUB_TOKEN", tok);
-        }
+        if builtin {
+            let watches = self
+                .store
+                .list_active_watch_rules(now_ms())
+                .unwrap_or_default();
+            let urgency_cfg = serde_json::to_string(&json!({
+                "mention_keywords": self.cfg.identity.mention_keywords,
+                "vip_senders": self.cfg.identity.vip_senders,
+                "urgent_keywords": self.cfg.identity.urgent_keywords,
+                "watch_rules": watches,
+            }))?;
+            let default_leads =
+                serde_json::to_string(&self.cfg.scheduler.default_reminder_lead_mins)?;
+            cmd.env("AUMN_HUB_CONSUMER", &self.cfg.hub.consumer_id)
+                .env("AUMN_URGENCY_CONFIG_JSON", urgency_cfg)
+                .env("AUMN_DEFAULT_REMINDER_LEADS_JSON", default_leads);
+            if let Some(uds) = &self.cfg.hub.uds_path {
+                cmd.env("AUMN_HUB_SOCKET", std::path::absolute(uds)?);
+            } else {
+                cmd.env_remove("AUMN_HUB_SOCKET");
+            }
+            cmd.env("AUMN_HUB_URL", &self.cfg.hub.http_base_url);
+            if let Some(tok) = &self.cfg.hub.token {
+                cmd.env("AUMN_HUB_TOKEN", tok);
+            }
 
-        if let Some(uds) = &self.cfg.cal.uds_path {
-            cmd.env("AUMN_CAL_SOCKET", uds);
+            if let Some(uds) = &self.cfg.cal.uds_path {
+                cmd.env("AUMN_CAL_SOCKET", std::path::absolute(uds)?);
+            } else {
+                cmd.env_remove("AUMN_CAL_SOCKET");
+            }
+            cmd.env("AUMN_CAL_URL", &self.cfg.cal.http_base_url);
+            if let Some(tok) = &self.cfg.cal.token {
+                cmd.env("AUMN_CAL_TOKEN", tok);
+            }
         } else {
-            cmd.env_remove("AUMN_CAL_SOCKET");
-        }
-        cmd.env("AUMN_CAL_URL", &self.cfg.cal.http_base_url);
-        if let Some(tok) = &self.cfg.cal.token {
-            cmd.env("AUMN_CAL_TOKEN", tok);
+            cmd.env_remove("AUMN_HUB_CONSUMER")
+                .env_remove("AUMN_URGENCY_CONFIG_JSON")
+                .env_remove("AUMN_DEFAULT_REMINDER_LEADS_JSON")
+                .env_remove("AUMN_HUB_SOCKET")
+                .env_remove("AUMN_HUB_URL")
+                .env_remove("AUMN_CAL_SOCKET")
+                .env_remove("AUMN_CAL_URL");
         }
 
         unsafe {
@@ -843,7 +997,10 @@ impl HookRunner {
             });
         }
 
-        let mut child = cmd.spawn().context("failed to spawn bash hook")?;
+        let mut child = match permit {
+            Some(p) => p.spawn(&mut cmd)?,
+            None => cmd.spawn().context("failed to spawn bash hook")?,
+        };
         let mut pg_guard = ProcessGroupKillGuard::new(child.id());
         drop(fd_writer);
 
@@ -947,14 +1104,21 @@ impl HookRunner {
     }
 
     /// Tier-2 Codex Worker verification for any woken Bash Hook.
-    pub async fn verify_hook_wake(&self, raw_payload: &str) -> Result<Option<WorkerHandoffPayload>> {
+    pub async fn verify_hook_wake(
+        &self,
+        raw_payload: &str,
+    ) -> Result<Option<WorkerHandoffPayload>> {
         let items = parse_wake_batch(raw_payload)?;
-        let latest = items
-            .last()
-            .context("empty hook_wake payload")?
-            .clone();
+        let latest = items.last().context("empty hook_wake payload")?.clone();
+        let hook = self.store.get_hook(&latest.hook_name)?.with_context(|| {
+            format!(
+                "missing hook `{}` during worker verification",
+                latest.hook_name
+            )
+        })?;
 
-        if matches!(latest.hook_name.as_str(), "hub-urgent" | "hub-digest")
+        if hook.trusted_builtin()
+            && matches!(latest.hook_name.as_str(), "hub-urgent" | "hub-digest")
             && let Some(patrol) = &self.patrol
         {
             let urgent_ids: Vec<i64> = items
@@ -980,23 +1144,29 @@ impl HookRunner {
             return Ok(None);
         }
 
-        if latest.hook_name == "cal-reminders"
-            && let Some(scheduler) = &self.scheduler
-        {
-            let fired = scheduler.check_due_reminders(now_ms()).await?;
-            let verdict = if fired > 0 { "handoff" } else { "silent" };
-            for item in &items {
-                let _ = self
-                    .store
-                    .update_hook_run_worker_outcome(&item.run_id, verdict);
+        if latest.hook_name == "cal-reminders" {
+            if !hook.enabled {
+                for item in &items {
+                    let _ = self
+                        .store
+                        .update_hook_run_worker_outcome(&item.run_id, "disabled");
+                }
+                return Ok(None);
             }
-            return Ok(None);
+            if hook.trusted_builtin()
+                && let Some(scheduler) = &self.scheduler
+            {
+                let fired = scheduler.check_due_reminders(now_ms()).await?;
+                let verdict = if fired > 0 { "handoff" } else { "silent" };
+                for item in &items {
+                    let _ = self
+                        .store
+                        .update_hook_run_worker_outcome(&item.run_id, verdict);
+                }
+                return Ok(None);
+            }
         }
 
-        let hook = self
-            .store
-            .get_hook(&latest.hook_name)?
-            .with_context(|| format!("missing hook `{}` during worker verification", latest.hook_name))?;
         let verdict = self.run_tier2_worker(&hook, &items).await?;
         let worker_outcome = match &verdict {
             Some(_) => "handoff",
@@ -1008,6 +1178,21 @@ impl HookRunner {
                 .update_hook_run_worker_outcome(&item.run_id, worker_outcome);
         }
         Ok(verdict)
+    }
+
+    pub async fn recover_startup_reminders_if_enabled(&self) -> Result<()> {
+        if self.cfg.scheduler.enabled
+            && let Some(scheduler) = &self.scheduler
+            && self
+                .store
+                .get_hook("cal-reminders")?
+                .is_some_and(|h| h.enabled)
+        {
+            scheduler
+                .check_due_reminders_with_stale(now_ms(), 0)
+                .await?;
+        }
+        Ok(())
     }
 
     async fn run_tier2_worker(
@@ -1059,10 +1244,7 @@ impl HookRunner {
             });
 
         if hook.worker_profile == "propose" {
-            let anchor_run_id = items
-                .first()
-                .map(|i| i.run_id.clone())
-                .unwrap_or_default();
+            let anchor_run_id = items.first().map(|i| i.run_id.clone()).unwrap_or_default();
             builder = builder.tool(HookCalProposeTool {
                 cal: self.cal.clone(),
                 timezone: self.cfg.timezone.clone(),
@@ -1224,6 +1406,75 @@ impl Tool for SubmitHookVerdictTool {
     }
 }
 
+fn read_hook_state(path: &Path) -> Result<Option<Vec<u8>>> {
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let metadata = file.metadata()?;
+    ensure!(
+        metadata.is_file() && metadata.nlink() == 1,
+        "hook state must be a regular file with one link"
+    );
+    ensure!(
+        metadata.len() <= MAX_HOOK_STATE_BYTES,
+        "hook state exceeds 1 MiB"
+    );
+    let mut bytes = Vec::new();
+    file.take(MAX_HOOK_STATE_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 <= MAX_HOOK_STATE_BYTES,
+        "hook state exceeds 1 MiB"
+    );
+    Ok(Some(bytes))
+}
+
+fn commit_hook_state(bytes: &[u8], state_file: &Path) -> Result<()> {
+    if let Some(parent) = state_file.parent() {
+        std::fs::create_dir_all(parent)?;
+        let mut tmp = tempfile::Builder::new()
+            .prefix(".hook-state-")
+            .tempfile_in(parent)?;
+        tmp.write_all(bytes)?;
+        tmp.flush()?;
+        tmp.persist(state_file).map_err(|e| e.error)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn hook_state_import_accepts_only_small_regular_files() -> Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = tempfile::tempdir()?;
+    let regular = dir.path().join("regular");
+    std::fs::write(&regular, "fixture")?;
+    assert_eq!(
+        read_hook_state(&regular)?.as_deref(),
+        Some(b"fixture".as_slice())
+    );
+    let symlink = dir.path().join("symlink");
+    std::os::unix::fs::symlink(&regular, &symlink)?;
+    assert!(read_hook_state(&symlink).is_err());
+    let fifo = dir.path().join("fifo");
+    let path = std::ffi::CString::new(fifo.as_os_str().as_bytes())?;
+    // SAFETY: path is NUL-terminated and lives through the syscall.
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    assert!(read_hook_state(&fifo).is_err());
+    std::fs::File::options()
+        .write(true)
+        .open(&regular)?
+        .set_len(MAX_HOOK_STATE_BYTES + 1)?;
+    assert!(read_hook_state(&regular).is_err());
+    Ok(())
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 struct HookCalProposeArgs {
     pub title: String,
@@ -1292,7 +1543,10 @@ impl Tool for HookCalProposeTool {
             ))
             .map_err(anyhow::Error::from)?,
         );
-        let hex: String = format!("{:x}", hasher.finalize()).chars().take(24).collect();
+        let hex: String = format!("{:x}", hasher.finalize())
+            .chars()
+            .take(24)
+            .collect();
         let key = format!("hook_prop_{hex}");
         let req = ProposalCalendarRequest {
             title: args.title,

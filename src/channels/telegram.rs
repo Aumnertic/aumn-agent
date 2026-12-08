@@ -1,4 +1,6 @@
+pub(crate) mod media;
 mod pairing;
+use media::FileRef;
 
 use std::convert::Infallible;
 use std::path::PathBuf;
@@ -60,6 +62,7 @@ struct TgEnvelope<T> {
     ok: bool,
     result: Option<T>,
     description: Option<String>,
+    error_code: Option<u16>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -89,6 +92,16 @@ struct TgMessage {
     chat: TgChat,
     #[serde(default)]
     text: Option<String>,
+    caption: Option<String>,
+    forward_origin: Option<serde_json::Value>,
+    media_group_id: Option<String>,
+    #[serde(default)]
+    photo: Vec<FileRef>,
+    voice: Option<FileRef>,
+    audio: Option<FileRef>,
+    video: Option<FileRef>,
+    video_note: Option<FileRef>,
+    document: Option<FileRef>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -145,6 +158,7 @@ impl TelegramChannel {
     async fn prepare_inbound_update(
         &self,
         upd: TgUpdate,
+        file: Option<&media::IncomingFile>,
         allowed_ids: &[i64],
         now: i64,
     ) -> Result<Option<InboundUpdateRecord>> {
@@ -183,6 +197,26 @@ impl TelegramChannel {
         }
 
         if let Some(msg) = upd.message {
+            if let Some(file) = file {
+                let Some(user) = msg
+                    .from
+                    .filter(|u| !u.is_bot && allowed_ids.contains(&u.id))
+                else {
+                    return Ok(None);
+                };
+                return Ok(Some(InboundUpdateRecord {
+                    channel: "telegram".into(),
+                    update_id: upd.update_id,
+                    kind: "message".into(),
+                    chat_id: msg.chat.id.to_string(),
+                    user_id: user.id.to_string(),
+                    callback_id: None,
+                    payload_text: file.authored_caption().to_owned(),
+                    status: "pending".into(),
+                    created_at_ms: now,
+                    updated_at_ms: now,
+                }));
+            }
             let Some(user) = msg.from else {
                 return Ok(None);
             };
@@ -596,6 +630,14 @@ impl Channel for TelegramChannel {
         }
     }
 
+    async fn attachments(
+        &self,
+        id: i64,
+        policy: &crate::tools::WorkspacePolicy,
+    ) -> Result<Vec<super::attachments::Attachment>> {
+        self.load_attachments(id, policy).await
+    }
+
     async fn send_text(&self, chat_id: &str, text: &str) -> Result<String> {
         self.send_text_parts(chat_id, text, None).await
     }
@@ -766,6 +808,7 @@ impl Channel for TelegramChannel {
                 }
             };
             let mut batch_records: Vec<InboundUpdateRecord> = Vec::new();
+            let mut files = std::collections::BTreeMap::new();
             let mut next_offset = offset;
 
             for upd in updates {
@@ -775,8 +818,15 @@ impl Channel for TelegramChannel {
                 let candidate_next = upd.update_id.saturating_add(1);
                 let upd_id = upd.update_id;
                 let now = now_ms();
-                match self.prepare_inbound_update(upd, &allowed_ids, now).await {
+                let file = upd.message.as_ref().and_then(TgMessage::attachment);
+                match self
+                    .prepare_inbound_update(upd, file.as_ref(), &allowed_ids, now)
+                    .await
+                {
                     Ok(Some(rec)) => {
+                        if let Some(file) = file {
+                            files.insert(rec.update_id, file);
+                        }
                         batch_records.push(rec);
                         next_offset = next_offset.max(candidate_next);
                     }
@@ -794,9 +844,9 @@ impl Channel for TelegramChannel {
                 }
             }
 
-            for delivery_id in self
-                .store
-                .stage_telegram_updates(&batch_records, next_offset)?
+            for delivery_id in
+                self.store
+                    .stage_telegram_media(&batch_records, next_offset, &files)?
             {
                 // The outbox recovery loop picks this up even if the mailbox is full.
                 let _ = mailbox_tx.try_send(MainEvent::OutboxReady { delivery_id });

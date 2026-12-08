@@ -1,0 +1,3 @@
+ALTER TABLE hooks ADD COLUMN builtin INTEGER NOT NULL DEFAULT 0 CHECK (builtin IN (0, 1));
+ALTER TABLE hooks ADD COLUMN target_channel TEXT;
+ALTER TABLE hooks ADD COLUMN target_chat_id TEXT;

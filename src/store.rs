@@ -9,6 +9,8 @@ use uuid::Uuid;
 
 use crate::mailbox::BriefingKind;
 
+mod approval;
+mod history;
 mod hooks;
 mod sessions;
 mod telegram;
@@ -31,7 +33,9 @@ const MIGRATION_0006: &str = include_str!("../migrations/0006_chat_delivery.sql"
 const MIGRATION_0007: &str = include_str!("../migrations/0007_worker_proposals.sql");
 const MIGRATION_0008: &str = include_str!("../migrations/0008_telegram_pairing.sql");
 const MIGRATION_0009: &str = include_str!("../migrations/0009_v03_muse_kernel.sql");
-const SCHEMA_VERSION: i64 = 9;
+const MIGRATION_0010: &str = include_str!("../migrations/0010_v03_bugfixes.sql");
+const MIGRATION_0011: &str = include_str!("../migrations/0011_chat_history_compactions.sql");
+const SCHEMA_VERSION: i64 = 13;
 
 #[derive(Clone)]
 pub struct Store {
@@ -132,6 +136,12 @@ pub(crate) struct ArchiveEvidence {
     pub created_at_ms: i64,
 }
 
+pub(crate) struct CompletedChatTurn {
+    pub input: String,
+    pub reply: String,
+    pub attachments: Vec<serde_json::Value>,
+}
+
 pub(crate) struct ArchiveRunRecord<'a> {
     pub id: &'a str,
     pub trigger_kind: &'a str,
@@ -176,6 +186,14 @@ pub struct InboundUpdateRecord {
     pub status: String,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum OutboxClaimOutcome {
+    Claimed(OutboundDeliveryRecord),
+    AlreadySent,
+    Missing,
+    Leased { until_ms: i64 },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -280,6 +298,27 @@ pub fn now_ms() -> i64 {
     jiff::Timestamp::now().as_millisecond()
 }
 
+fn chat_message_text(raw_json: String) -> String {
+    serde_json::from_str::<serde_json::Value>(&raw_json)
+        .ok()
+        .and_then(|value| value["text"].as_str().map(str::to_owned))
+        .unwrap_or(raw_json)
+}
+
+fn model_chat_message_text(raw_json: String) -> String {
+    let Ok(content) = serde_json::from_str::<serde_json::Value>(&raw_json) else {
+        return raw_json;
+    };
+    let mut text = content["text"].as_str().map_or(raw_json, str::to_owned);
+    if let Some(files) = content.get("attachments") {
+        text.push_str("\n附件信息\n");
+        text.push_str(&crate::mailbox::wrap_untrusted_background_data(
+            &files.to_string(),
+        ));
+    }
+    text
+}
+
 pub fn generate_short_card_id() -> String {
     const ALPHABET: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
     let mut rng = rand::rng();
@@ -298,6 +337,16 @@ impl Store {
         {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("failed to create db dir {}", parent.display()))?;
+        }
+        // SQLite derives the WAL and journal modes from the database file.
+        if path == crate::config::home::agent_home().join("data/agent.db") {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .open(path)?;
         }
         let conn = Connection::open(path)
             .with_context(|| format!("failed to open agent.db at {}", path.display()))?;
@@ -341,6 +390,20 @@ impl Store {
             }
             if version < 9 {
                 tx.execute_batch(MIGRATION_0009)?;
+            }
+            if version < 10 {
+                tx.execute_batch(MIGRATION_0010)?;
+            }
+            if version < 11 {
+                tx.execute_batch(MIGRATION_0011)?;
+            }
+            if version < 12 {
+                tx.execute_batch(include_str!(
+                    "../migrations/0012_telegram_attachments_and_review.sql"
+                ))?;
+            }
+            if version < 13 {
+                Self::refresh_migrated_builtin_hooks(&tx)?;
             }
             if version < SCHEMA_VERSION {
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
@@ -756,6 +819,15 @@ impl Store {
         key: Option<&str>,
         action: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T>,
     ) -> Result<T> {
+        self.local_tool_write_reviewed(key, None, action)
+    }
+
+    fn local_tool_write_reviewed<T: Serialize + serde::de::DeserializeOwned>(
+        &self,
+        key: Option<&str>,
+        permit: Option<&crate::tools::approval::Permit>,
+        action: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T>,
+    ) -> Result<T> {
         let mut conn = self.lock();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if let Some(key) = key
@@ -775,6 +847,9 @@ impl Store {
                 "INSERT INTO inbound_tool_results(operation_key,result_json) VALUES (?1,?2)",
                 params![key, serde_json::to_string(&result)?],
             )?;
+        }
+        if let Some(permit) = permit {
+            permit.record_hook(&tx, &serde_json::json!({"hook":result}))?;
         }
         tx.commit()?;
         Ok(result)
@@ -1138,11 +1213,29 @@ impl Store {
         Ok(())
     }
 
+    pub(crate) fn enqueue_inbound_notice(
+        &self,
+        channel: &str,
+        id: i64,
+        delivery: &OutboundDeliveryRecord,
+    ) -> Result<bool> {
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let pending: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM inbound_updates
+             WHERE channel=?1 AND update_id=?2 AND status='pending')",
+            params![channel, id],
+            |row| row.get(0),
+        )?;
+        let inserted = pending && insert_delivery(&tx, delivery, true)?;
+        tx.commit()?;
+        Ok(inserted)
+    }
+
     pub(crate) fn complete_chat_turn(
         &self,
         session: &str,
-        input: &str,
-        reply: &str,
+        turn: &CompletedChatTurn,
         channel: &str,
         id: Option<i64>,
         outbox: Option<&OutboundDeliveryRecord>,
@@ -1166,8 +1259,20 @@ impl Store {
                 [format!("inbound:{channel}:{id}:*")],
             )?;
         }
-        Self::insert_chat_message(&tx, session, "user", input, None, None)?;
-        Self::insert_chat_message(&tx, session, "assistant", reply, None, None)?;
+        let user = Self::insert_chat_message(&tx, session, "user", &turn.input, None, None)?;
+        if let Some(id) = id {
+            // Retain the authored text independently of the stamped prompt.
+            tx.execute("UPDATE chat_messages SET content_json=json_set(content_json,'$.author_text',
+                (SELECT payload_text FROM inbound_updates WHERE channel=?2 AND update_id=?3)) WHERE id=?1",
+                params![user.id,channel,id])?;
+        }
+        if !turn.attachments.is_empty() {
+            tx.execute(
+                "UPDATE chat_messages SET content_json=json_set(content_json, '$.attachments', json(?2)) WHERE id=?1",
+                params![user.id, serde_json::to_string(&turn.attachments)?],
+            )?;
+        }
+        Self::insert_chat_message(&tx, session, "assistant", &turn.reply, None, None)?;
         if let Some(delivery) = outbox {
             insert_delivery(&tx, delivery, false)?;
         }
@@ -1267,18 +1372,48 @@ impl Store {
         id: &str,
         token: &str,
         lease_ms: i64,
-    ) -> Result<Option<OutboundDeliveryRecord>> {
+    ) -> Result<OutboxClaimOutcome> {
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let now = now_ms();
-        Ok(self
-            .lock()
+        let existing: Option<(String, i64)> = tx
             .query_row(
-                "UPDATE outbound_deliveries SET claim_token=?2, claim_until_ms=?3
-             WHERE delivery_id=?1 AND status='pending' AND claim_until_ms<=?4
-             RETURNING delivery_id, kind, payload_json, status, created_at_ms, updated_at_ms",
-                params![id, token, now + lease_ms, now],
-                read_delivery,
+                "SELECT status, claim_until_ms FROM outbound_deliveries WHERE delivery_id = ?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
-            .optional()?)
+            .optional()?;
+        match existing {
+            None => {
+                tx.commit()?;
+                Ok(OutboxClaimOutcome::Missing)
+            }
+            Some((status, _)) if status == "sent" => {
+                tx.commit()?;
+                Ok(OutboxClaimOutcome::AlreadySent)
+            }
+            Some((_, until_ms)) if until_ms > now => {
+                tx.commit()?;
+                Ok(OutboxClaimOutcome::Leased { until_ms })
+            }
+            Some(_) => {
+                let record = tx.query_row(
+                    "UPDATE outbound_deliveries SET claim_token=?2, claim_until_ms=?3
+                     WHERE delivery_id=?1 AND status='pending'
+                     RETURNING delivery_id, kind, payload_json, status, created_at_ms, updated_at_ms",
+                    params![id, token, now + lease_ms],
+                    read_delivery,
+                )?;
+                tx.commit()?;
+                Ok(OutboxClaimOutcome::Claimed(record))
+            }
+        }
+    }
+
+    pub fn is_outbox_pending(&self, id: &str) -> Result<bool> {
+        Ok(self
+            .get_outbound_delivery(id)?
+            .is_some_and(|row| row.status == "pending"))
     }
 
     pub(crate) fn renew_outbox_claim(&self, id: &str, token: &str, lease_ms: i64) -> Result<bool> {
@@ -1659,6 +1794,17 @@ impl Store {
         )?)
     }
 
+    pub(crate) fn inbound_has_tool_progress(&self, channel: &str, id: i64) -> Result<bool> {
+        Ok(self.lock().query_row(
+            "SELECT COALESCE(json_array_length(turn_json,'$.observations'),0)>0
+            OR COALESCE(json_extract(turn_json,'$.next_tool'),0)>0
+            OR COALESCE(json_extract(turn_json,'$.completed_turns'),0)>0
+            FROM inbound_updates WHERE channel=?1 AND update_id=?2",
+            params![channel, id],
+            |r| r.get(0),
+        )?)
+    }
+
     pub(crate) fn save_inbound_checkpoint(&self, channel: &str, id: i64, json: &str) -> Result<()> {
         anyhow::ensure!(self.lock().execute(
             "UPDATE inbound_updates SET turn_json=?3 WHERE channel=?1 AND update_id=?2 AND status='pending'",
@@ -1765,6 +1911,37 @@ impl Store {
         )?)
     }
 
+    pub(crate) fn inbound_resume_state(
+        &self,
+        channel: &str,
+        update_id: i64,
+    ) -> Result<(bool, Option<i64>)> {
+        let conn = self.lock();
+        let row: Option<(bool, i64)> = conn
+            .query_row(
+                "SELECT turn_json IS NOT NULL, created_at_ms
+                 FROM inbound_updates
+                 WHERE channel = ?1 AND update_id = ?2",
+                params![channel, update_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((has_turn, created_at_ms)) = row else {
+            return Ok((false, None));
+        };
+        if has_turn {
+            return Ok((true, Some(created_at_ms)));
+        }
+        let has_tools: bool = conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM inbound_tool_results WHERE operation_key GLOB ?1
+             )",
+            [format!("inbound:{channel}:{update_id}:*")],
+            |row| row.get(0),
+        )?;
+        Ok((has_tools, Some(created_at_ms)))
+    }
+
     pub fn mark_inbound_update_status(
         &self,
         channel: &str,
@@ -1778,6 +1955,12 @@ impl Store {
              WHERE channel = ?1 AND update_id = ?2",
             params![channel, update_id, status, now_ms()],
         )?;
+        if status != "pending" {
+            conn.execute(
+                "DELETE FROM inbound_tool_results WHERE operation_key GLOB ?1",
+                [format!("inbound:{channel}:{update_id}:*")],
+            )?;
+        }
         Ok(())
     }
 
@@ -2153,14 +2336,7 @@ impl Store {
         let rows = stmt.query_map(params![session_key, limit as i64], |row| {
             let role: String = row.get(0)?;
             let raw_json: String = row.get(1)?;
-            let text = serde_json::from_str::<serde_json::Value>(&raw_json)
-                .ok()
-                .and_then(|v| {
-                    v.get("text")
-                        .and_then(|t| t.as_str())
-                        .map(ToString::to_string)
-                })
-                .unwrap_or(raw_json);
+            let text = model_chat_message_text(raw_json);
             let normalized_role = if role == "user" {
                 "user".to_string()
             } else {
@@ -2235,7 +2411,8 @@ impl Store {
     pub(crate) fn archive_chat(&self, after_rowid: i64) -> Result<Vec<ArchiveEvidence>> {
         self.archive_evidence(
             "SELECT rowid, id, role, substr(CASE WHEN json_valid(content_json)
-                    THEN COALESCE(json_extract(content_json, '$.text'), content_json)
+                    THEN COALESCE(CASE WHEN role='user' THEN json_extract(content_json, '$.author_text') END,
+                                  json_extract(content_json, '$.text'), content_json)
                     ELSE content_json END, 1, 3000), created_at_ms
              FROM chat_messages WHERE rowid > ?1 AND role IN ('user', 'assistant')
              ORDER BY rowid LIMIT 160",
@@ -2267,7 +2444,8 @@ impl Store {
     ) -> Result<Vec<ArchiveEvidence>> {
         let mut chat = self.archive_evidence(
             "SELECT rowid, id, role, substr(CASE WHEN json_valid(content_json)
-                    THEN COALESCE(json_extract(content_json, '$.text'), content_json)
+                    THEN COALESCE(json_extract(content_json, '$.author_text'),
+                                  json_extract(content_json, '$.text'), content_json)
                     ELSE content_json END, 1, 3000), created_at_ms
              FROM chat_messages WHERE role = 'user' AND created_at_ms BETWEEN ?1 AND ?2
              ORDER BY rowid DESC LIMIT 80",
@@ -2528,6 +2706,30 @@ impl Store {
         Ok(status.as_deref() == Some("sent"))
     }
 
+    pub(crate) fn has_stale_reminder_claim(&self, cutoff: i64) -> Result<bool> {
+        Ok(self.lock().query_row(
+            "SELECT EXISTS(SELECT 1 FROM reminder_dispatches WHERE status='pending' AND claimed_at_ms <= ?1)",
+            [cutoff],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub(crate) fn reclaim_reminder(
+        &self,
+        event_id: &str,
+        version: i64,
+        trigger: i64,
+        now: i64,
+        cutoff: i64,
+    ) -> Result<bool> {
+        Ok(self.lock().execute(
+            "UPDATE reminder_dispatches SET claimed_at_ms=?4
+             WHERE event_id=?1 AND event_version=?2 AND trigger_at_ms=?3
+               AND status='pending' AND claimed_at_ms <= ?5",
+            params![event_id, version, trigger, now, cutoff],
+        )? == 1)
+    }
+
     pub fn mark_reminder_sent(
         &self,
         event_id: &str,
@@ -2597,6 +2799,78 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memory_archive_reads_only_authored_text_from_attachment_turns() -> Result<()> {
+        let store = Store::open_in_memory()?;
+        for (id, author) in [("captioned", "本人说明"), ("captionless", "")] {
+            store.lock().execute(
+                "INSERT INTO chat_messages(id, session_key, role, content_json, created_at_ms)
+                 VALUES (?1, 'telegram:1', 'user', ?2, 500)",
+                params![
+                    id,
+                    serde_json::json!({"text":"attachment metadata", "author_text": author})
+                        .to_string()
+                ],
+            )?;
+        }
+        for evidence in [
+            store.archive_chat(0)?,
+            store.archive_reviewed_today(0, 1000)?,
+        ] {
+            assert_eq!(evidence.len(), 2);
+            assert_eq!(
+                evidence
+                    .iter()
+                    .find(|row| row.id == "captioned")
+                    .unwrap()
+                    .text,
+                "本人说明"
+            );
+            assert!(
+                evidence
+                    .iter()
+                    .find(|row| row.id == "captionless")
+                    .unwrap()
+                    .text
+                    .is_empty()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn v13_rechecks_hook_bodies_that_v12_trusted_by_name() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("agent.db");
+        let store = Store::open(&path)?;
+        let bundle = crate::hooks::builtin_script("hub-digest").unwrap();
+        for (name, script) in [("hub-digest", bundle), ("cal-reminders", "printf fixture")] {
+            store.upsert_hook_once(
+                None,
+                &HookUpsert {
+                    name: name.into(),
+                    script: script.into(),
+                    poll_interval_secs: 60,
+                    priority: "routine".into(),
+                    worker_profile: "readonly".into(),
+                    ..Default::default()
+                },
+            )?;
+        }
+        store.set_hook_enabled_once(None, "hub-digest", false)?;
+        store.lock().execute("UPDATE hooks SET builtin=1", [])?;
+        store.lock().pragma_update(None, "user_version", 12)?;
+        drop(store);
+        let migrated = Store::open(&path)?;
+        let known = migrated.get_hook("hub-digest")?.unwrap();
+        assert!(known.trusted_builtin());
+        assert!(!known.enabled);
+        let custom = migrated.get_hook("cal-reminders")?.unwrap();
+        assert!(!custom.builtin);
+        assert_eq!(custom.script, "printf fixture");
+        Ok(())
+    }
 
     #[test]
     fn migration_disqualifies_legacy_reschedule_prompts_from_archive_evidence() -> Result<()> {

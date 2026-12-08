@@ -49,6 +49,8 @@ toml_edit = "0.25"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 uuid = { version = "1.18", features = ["v4", "v7", "serde"] }
+dotenvy = "0.15.7"
+include_dir = "0.7.4"
 
 [dev-dependencies]
 axum = "0.8"

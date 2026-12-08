@@ -8,16 +8,22 @@ use tokio_util::sync::CancellationToken;
 use tracing::info;
 
 use super::providers::validate_auth_path_isolation;
-use crate::config::{AcpCoderConfig, AgentConfig, MemoryConfig, WorkerModelConfig, expand_tilde};
+use crate::config::{
+    AcpCoderBackend, AcpCoderConfig, AgentConfig, MemoryConfig, WorkerModelConfig, expand_tilde,
+};
 
-/// Delegates repository edits to `codex exec` with an isolated `CODEX_HOME`,
-/// optional Git worktree, and kill-on-cancel.
+/// Runs an external coding agent in a validated workspace or a managed Git worktree.
 #[derive(Clone, Debug)]
 pub struct AcpCoderRunner {
     cfg: AcpCoderConfig,
     memory_root: PathBuf,
     service_auth: PathBuf,
     db_path: PathBuf,
+}
+
+struct GitWorkspace {
+    root: PathBuf,
+    common_dir: PathBuf,
 }
 
 impl AcpCoderRunner {
@@ -57,7 +63,7 @@ impl AcpCoderRunner {
         &self,
         repo_path: Option<&str>,
         memory: &Path,
-    ) -> Result<(PathBuf, Option<PathBuf>)> {
+    ) -> Result<(PathBuf, Option<GitWorkspace>)> {
         let selected = repo_path
             .filter(|s| !s.trim().is_empty())
             .map(|s| expand_tilde(Path::new(s)))
@@ -105,28 +111,54 @@ impl AcpCoderRunner {
             "Git worktree does not contain the requested workspace"
         );
         self.check_root(&root, memory)?;
-        for dir in [git_dir, common_dir] {
-            reject_overlap(&Path::new(dir).canonicalize()?, memory)?;
-        }
-        Ok((workdir, Some(root)))
+        let common_dir = Path::new(common_dir).canonicalize()?;
+        reject_overlap(&Path::new(git_dir).canonicalize()?, memory)?;
+        reject_overlap(&common_dir, memory)?;
+        Ok((workdir, Some(GitWorkspace { root, common_dir })))
     }
 
     fn check_root(&self, path: &Path, memory: &Path) -> Result<()> {
         reject_overlap(path, memory)?;
-        let roots = if self.cfg.allowed_roots.is_empty() {
-            std::slice::from_ref(&self.cfg.default_workspace)
-        } else {
-            &self.cfg.allowed_roots
-        };
         ensure!(
-            path.is_dir()
-                && roots
-                    .iter()
-                    .filter_map(|root| expand_tilde(root).canonicalize().ok())
-                    .any(|root| path.starts_with(root)),
+            path.is_dir() && self.cfg.allows_workspace(path),
             "acp_coder workspace must be a directory inside an allowed root"
         );
         Ok(())
+    }
+
+    fn check_protected_workspace(&self, workspace: &Path, memory: &Path, db: &Path) -> Result<()> {
+        reject_overlap(workspace, memory)?;
+        if self.cfg.allow_outside_workspace || self.cfg.backend == AcpCoderBackend::Agy {
+            let private_files = crate::config::home::private_config_files();
+            let codex_home_auth = std::env::var_os("CODEX_HOME")
+                .filter(|path| !path.is_empty())
+                .map(|path| PathBuf::from(path).join("auth.json"));
+            for path in private_files
+                .iter()
+                .map(PathBuf::as_path)
+                .chain([db, &self.service_auth, Path::new("~/.codex/auth.json")])
+                .chain(codex_home_auth.as_deref())
+            {
+                let protected = canonical_location(path)?;
+                ensure!(
+                    !protected.starts_with(workspace) && !workspace.starts_with(&protected),
+                    "acp_coder workspace overlaps protected agent data"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn default_workspace_for_doctor(&self) -> Result<(PathBuf, Option<PathBuf>)> {
+        let memory = canonical_location(&self.memory_root)?;
+        let db = canonical_location(&self.db_path)?;
+        let (selected, git) = self.checked_workspace(None, &memory).await?;
+        let root = git.as_ref().map_or(selected.as_path(), |repo| &repo.root);
+        self.check_protected_workspace(root, &memory, &db)?;
+        let common_dir = git
+            .filter(|_| self.cfg.use_worktree)
+            .map(|repo| repo.common_dir);
+        Ok((selected, common_dir))
     }
 
     pub async fn execute(
@@ -137,19 +169,68 @@ impl AcpCoderRunner {
         isolated_codex_home: Option<&Path>,
         cancel: CancellationToken,
     ) -> Result<String> {
+        ensure!(!cancel.is_cancelled(), "acp_coder task cancelled by user");
+        self.cfg.validate_backend()?;
         let memory = canonical_location(&self.memory_root)?;
-        let (selected, git_root) = self.checked_workspace(repo_path, &memory).await?;
+        let (selected, git) = self.checked_workspace(repo_path, &memory).await?;
+        let git_root = git.as_ref().map(|repo| repo.root.as_path());
         let db = canonical_location(&self.db_path)?;
-        let worktree = match &git_root {
+        self.check_protected_workspace(git_root.unwrap_or(&selected), &memory, &db)?;
+        let worktree = match git_root {
             Some(root) if self.cfg.use_worktree => {
                 Some(self.create_worktree(task_id, root, &db, &memory).await?)
             }
             _ => None,
         };
-        let workdir = match (&git_root, &worktree) {
-            (Some(root), Some(worktree)) => worktree.join(selected.strip_prefix(root)?),
+        let workdir = match (git_root, &worktree) {
+            (Some(root), Some(worktree)) => {
+                let checkout = worktree.canonicalize()?;
+                let dir = checkout
+                    .join(selected.strip_prefix(root)?)
+                    .canonicalize()
+                    .context("requested directory is missing in the managed Git worktree")?;
+                ensure!(
+                    dir.is_dir() && dir.starts_with(&checkout),
+                    "requested directory escapes the managed Git worktree"
+                );
+                self.check_protected_workspace(&dir, &memory, &db)?;
+                dir
+            }
             _ => selected,
         };
+        let timeout_dur = Duration::from_secs(self.cfg.timeout_secs.max(30));
+        if self.cfg.backend == AcpCoderBackend::Agy {
+            ensure!(!cancel.is_cancelled(), "acp_coder task cancelled by user");
+            let mut cmd = Command::new(&self.cfg.agy_bin);
+            cmd.env_clear();
+            for key in [
+                "PATH",
+                "HOME",
+                "TMPDIR",
+                "LANG",
+                "LC_ALL",
+                "HTTP_PROXY",
+                "HTTPS_PROXY",
+                "ALL_PROXY",
+                "NO_PROXY",
+                "http_proxy",
+                "https_proxy",
+                "all_proxy",
+                "no_proxy",
+            ] {
+                if let Some(value) = std::env::var_os(key) {
+                    cmd.env(key, value);
+                }
+            }
+            info!(task_id, workspace = %workdir.display(), "launching acp_coder via agy acp");
+            let result =
+                super::agy_acp::run(&mut cmd, &workdir, enriched_spec, timeout_dur, &cancel).await;
+            let summary = match &worktree {
+                Some(path) => result.with_context(|| format!("工作树保存在 {}", path.display()))?,
+                None => result?,
+            };
+            return Ok(coder_summary(&summary, worktree.as_deref()));
+        }
         let output_dir = tempfile::tempdir()?;
         self.check_auxiliary_directory(output_dir.path())?;
         let out_file = output_dir.path().join("last-message.txt");
@@ -158,6 +239,8 @@ impl AcpCoderRunner {
         // approval requests to Codex's automatic reviewer.
         let mut cmd = Command::new(&self.cfg.codex_bin);
         clear_git_overrides(&mut cmd);
+        // Worker auth is supplied through its own CODEX_HOME in every permission mode.
+        crate::tools::workspace::scrub_subprocess_env(&mut cmd);
         if self.cfg.sandbox_mode == "danger-full-access" {
             cmd.args([
                 "-a",
@@ -168,33 +251,13 @@ impl AcpCoderRunner {
                 "-c",
                 r#"approvals_reviewer="auto_review""#,
             ]);
-            // Worker auth is supplied through its own CODEX_HOME.
-            for key in [
-                "TELEGRAM_BOT_TOKEN",
-                "AUMN_HUB_TOKEN",
-                "AUMN_CAL_AGENT_TOKEN",
-                "AUMN_CAL_HUMAN_TOKEN",
-                "AUMN_CAL_ICS_TOKEN",
-                "AUMN_CAL_TOKEN",
-                "GEMINI_API_KEY",
-                "GOOGLE_API_KEY",
-                "CF_ACCESS_CLIENT_SECRET",
-                "OPENAI_API_KEY",
-                "CODEX_API_KEY",
-                "CHATGPT_ACCESS_TOKEN",
-                "CODEX_ACCESS_TOKEN",
-                "CHATGPT_ID_TOKEN",
-                "CODEX_ID_TOKEN",
-            ] {
-                cmd.env_remove(key);
-            }
         } else {
             let cli_permissions = permission_profile(
                 &self.cfg.sandbox_mode,
                 &memory,
                 &self.service_auth,
                 &db,
-                git_root.as_deref().zip(worktree.as_deref()),
+                git_root.zip(worktree.as_deref()),
             )?;
             cmd.args([
                 "-a",
@@ -205,6 +268,17 @@ impl AcpCoderRunner {
                 "-c",
             ])
             .arg(cli_permissions);
+        }
+        cmd.arg("--model")
+            .arg(&self.cfg.model)
+            .arg("-c")
+            .arg(format!(
+                "model_reasoning_effort={}",
+                toml::Value::String(self.cfg.reasoning_effort.clone())
+            ));
+        if let Some(tier) = self.cfg.codex_service_tier() {
+            cmd.arg("-c")
+                .arg(format!("service_tier={}", toml::Value::String(tier.into())));
         }
         cmd.arg("-C")
             .arg(&workdir)
@@ -248,8 +322,6 @@ impl AcpCoderRunner {
             .spawn()
             .with_context(|| format!("failed to spawn `{}` CLI", self.cfg.codex_bin))?;
 
-        let timeout_dur = Duration::from_secs(self.cfg.timeout_secs.max(30));
-
         let output = tokio::select! {
             biased;
             _ = cancel.cancelled() => {
@@ -278,18 +350,10 @@ impl AcpCoderRunner {
             );
         }
 
-        let mut summary = last_msg
+        let summary = last_msg
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| String::from_utf8_lossy(&output.stdout).into_owned())
-            .trim()
-            .to_owned();
-        if summary.is_empty() {
-            summary = "编码任务已执行完毕（无额外文本输出）。".into();
-        }
-        if let Some(path) = worktree {
-            summary.push_str(&format!("\n\n工作树保存在 {}", path.display()));
-        }
-        Ok(summary)
+            .unwrap_or_else(|| String::from_utf8_lossy(&output.stdout).into_owned());
+        Ok(coder_summary(&summary, worktree.as_deref()))
     }
 
     async fn create_worktree(
@@ -352,6 +416,17 @@ impl AcpCoderRunner {
     }
 }
 
+fn coder_summary(text: &str, worktree: Option<&Path>) -> String {
+    let mut summary = text.trim().to_owned();
+    if summary.is_empty() {
+        summary = "编码任务已执行完毕（无额外文本输出）。".into();
+    }
+    if let Some(path) = worktree {
+        summary.push_str(&format!("\n\n工作树保存在 {}", path.display()));
+    }
+    summary
+}
+
 fn canonical_location(path: &Path) -> Result<PathBuf> {
     let path = std::path::absolute(expand_tilde(path))?;
     match path.canonicalize() {
@@ -394,6 +469,9 @@ fn permission_profile(
         canonical_location(service_auth)?,
         canonical_location(Path::new("~/.codex/auth.json"))?,
     ];
+    for path in crate::config::home::private_config_files() {
+        paths.push(canonical_location(&path)?);
+    }
     if let Some(home) = std::env::var_os("CODEX_HOME").filter(|value| !value.is_empty()) {
         paths.push(canonical_location(&PathBuf::from(home).join("auth.json"))?);
     }
@@ -448,6 +526,70 @@ fn clear_git_overrides(cmd: &mut Command) {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[tokio::test]
+    async fn managed_worktree_cannot_select_a_directory_outside_its_checkout() -> Result<()> {
+        let temp = tempfile::TempDir::new()?;
+        let repo = temp.path().join("repo");
+        let outside = temp.path().join("outside");
+        fs::create_dir(&repo)?;
+        fs::create_dir(&outside)?;
+        let project_dir = repo.join("project");
+        std::os::unix::fs::symlink(&outside, &project_dir)?;
+        for args in [
+            vec!["init", "-q"],
+            vec!["add", "project"],
+            vec![
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "-qm",
+                "fixture",
+            ],
+        ] {
+            assert!(
+                std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(&repo)
+                    .status()?
+                    .success()
+            );
+        }
+        fs::remove_file(&project_dir)?;
+        fs::create_dir(&project_dir)?;
+        for backend in [AcpCoderBackend::Codex, AcpCoderBackend::Agy] {
+            let runner = AcpCoderRunner::with_protected_paths(
+                AcpCoderConfig {
+                    backend,
+                    default_workspace: repo.clone(),
+                    use_worktree: true,
+                    ..AcpCoderConfig::default()
+                },
+                temp.path().join("memory"),
+                temp.path().join("service-auth.json"),
+                temp.path().join("data/agent.db"),
+            );
+            let error = runner
+                .execute(
+                    &format!("fixture-{backend:?}"),
+                    "fixture",
+                    project_dir.to_str(),
+                    None,
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("escapes the managed Git worktree"),
+                "{error:#}"
+            );
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn coder_rejects_memory_path_aliases_and_a_git_root_that_contains_memory() -> Result<()> {

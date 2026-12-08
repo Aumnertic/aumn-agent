@@ -399,7 +399,7 @@ fn is_disallowed_main_mcp(cfg: &McpServerConfig) -> bool {
     matches!(bin.as_str(), "aumn-hub" | "aumn-cal")
 }
 
-fn expand_env(input: &str) -> Result<String> {
+pub(crate) fn expand_env(input: &str) -> Result<String> {
     static ENV_VAR: OnceLock<Regex> = OnceLock::new();
     let pattern = ENV_VAR.get_or_init(|| {
         Regex::new(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}").expect("valid environment pattern")

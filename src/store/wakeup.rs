@@ -28,6 +28,24 @@ pub struct NewWakeupEvent {
     pub available_at_ms: Option<i64>,
 }
 
+impl NewWakeupEvent {
+    pub(crate) fn outbox_delivery(delivery_id: &str, available_at_ms: Option<i64>) -> Self {
+        Self {
+            event_id: format!("outbox:{delivery_id}"),
+            source_kind: "outbox_delivery".into(),
+            priority: PRIORITY_OUTBOX,
+            channel: None,
+            chat_id: None,
+            coalesce_key: None,
+            respect_quiet: false,
+            payload_json: json!({ "delivery_id": delivery_id }).to_string(),
+            debounce_ms: 0,
+            max_coalesce_ms: 0,
+            available_at_ms,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WakeupEventRecord {
     pub event_id: String,
@@ -114,12 +132,62 @@ impl Store {
             )
             .optional()?;
         if let Some(status) = existing_status {
-            if status == "failed"
-                && matches!(
-                    event.source_kind.as_str(),
-                    "outbox_delivery" | "user_chat"
-                )
-            {
+            let should_rearm = match event.source_kind.as_str() {
+                "outbox_delivery" => {
+                    let delivery_id = serde_json::from_str::<Value>(&event.payload_json)
+                        .ok()
+                        .and_then(|v| {
+                            v.get("delivery_id")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned)
+                        })
+                        .or_else(|| event.event_id.strip_prefix("outbox:").map(str::to_owned));
+                    let outbox_status: Option<String> = match delivery_id {
+                        Some(did) => tx
+                            .query_row(
+                                "SELECT status FROM outbound_deliveries WHERE delivery_id = ?1",
+                                [&did],
+                                |row| row.get(0),
+                            )
+                            .optional()?,
+                        None => None,
+                    };
+                    matches!(
+                        (status.as_str(), outbox_status.as_deref()),
+                        ("failed" | "done", Some("pending")) | ("failed", None)
+                    )
+                }
+                "user_chat" => {
+                    if status == "failed" {
+                        true
+                    } else if status == "done" {
+                        serde_json::from_str::<Value>(&event.payload_json)
+                            .ok()
+                            .and_then(|v| {
+                                Some((
+                                    v.get("channel")?.as_str()?.to_owned(),
+                                    v.get("inbound_update_id")?.as_i64()?,
+                                ))
+                            })
+                            .map(|(ch, uid)| {
+                                tx.query_row(
+                                    "SELECT EXISTS(
+                                        SELECT 1 FROM inbound_updates
+                                        WHERE channel = ?1 AND update_id = ?2 AND status = 'pending'
+                                    )",
+                                    params![ch, uid],
+                                    |row| row.get::<_, bool>(0),
+                                )
+                            })
+                            .transpose()?
+                            .unwrap_or(false)
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            };
+            if should_rearm {
                 let avail = event
                     .available_at_ms
                     .unwrap_or_else(|| now.saturating_add(event.debounce_ms.max(0)));
@@ -363,6 +431,30 @@ impl Store {
              SET status = 'done', claim_token = NULL, claim_until_ms = 0, updated_at_ms = ?3
              WHERE event_id = ?1 AND claim_token = ?2 AND status = 'processing'",
             params![event_id, token, now_ms()],
+        )?;
+        if changed > 0 {
+            self.wakeup_notify.notify_waiters();
+        }
+        Ok(changed == 1)
+    }
+
+    pub fn defer_wakeup_event(
+        &self,
+        event_id: &str,
+        token: &str,
+        available_at_ms: i64,
+    ) -> Result<bool> {
+        let now = now_ms();
+        let next_avail = available_at_ms.max(now);
+        let changed = self.lock().execute(
+            "UPDATE wakeup_events
+             SET status = 'pending',
+                 claim_token = NULL,
+                 claim_until_ms = 0,
+                 available_at_ms = ?3,
+                 updated_at_ms = ?4
+             WHERE event_id = ?1 AND claim_token = ?2 AND status = 'processing'",
+            params![event_id, token, next_avail, now],
         )?;
         if changed > 0 {
             self.wakeup_notify.notify_waiters();

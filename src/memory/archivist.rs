@@ -897,7 +897,7 @@ impl MemoryArchivist {
             let verified = batch
                 .evidence
                 .into_iter()
-                .filter(|r| r.role == "user")
+                .filter(|r| r.role == "user" && !r.text.trim().is_empty())
                 .map(|r| r.id)
                 .collect();
             let changes = WriteGate::with_seen_docs(repo, &batch.seen_docs)

@@ -1,4 +1,5 @@
 pub mod acp_coder;
+mod agy_acp;
 mod gemini_live;
 pub mod providers;
 pub mod spec;
@@ -15,7 +16,7 @@ use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use crate::cal_client::CalClient;
-use crate::config::AgentConfig;
+use crate::config::{AcpCoderBackend, AgentConfig};
 use crate::inbox_client::InboxClient;
 use crate::mailbox::{MailboxSender, MainEvent, SubagentOutcome};
 use crate::mcp::McpManager;
@@ -85,7 +86,7 @@ impl SubagentRuntime {
         );
         let mcp = McpManager::new(&cfg.mcp, models.clone());
         let memory = Arc::new(MemorySystem::new(cfg.memory.clone(), store.clone()));
-        let workspace = Arc::new(WorkspacePolicy::new(&cfg));
+        let workspace = Arc::new(WorkspacePolicy::background(&cfg));
         Arc::new(Self {
             cfg,
             store,
@@ -368,6 +369,12 @@ impl SubagentRuntime {
         repo_path: Option<&str>,
         cancel: CancellationToken,
     ) -> Result<String> {
+        if self.cfg.models.acp_coder.backend == AcpCoderBackend::Agy {
+            return self
+                .acp_coder
+                .execute(task_id, enriched_spec, repo_path, None, cancel)
+                .await;
+        }
         let temporary_home = tempfile::Builder::new().prefix("aumn-acp-").tempdir()?;
         self.acp_coder
             .check_auxiliary_directory(temporary_home.path())?;

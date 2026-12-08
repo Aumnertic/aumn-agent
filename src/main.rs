@@ -35,7 +35,7 @@ use aumn_agent::wakeup::WakeupDispatcher;
     about = "Personal asynchronous assistant daemon powered by Rig (AI Studio Gemini + Codex Subscription OAuth)"
 )]
 struct Cli {
-    /// Path to agent.toml (defaults to ./config/agent.toml or /etc/aumn-agent/agent.toml)
+    /// Path to agent.toml (default: ~/.aumn/agent/agent.toml)
     #[arg(short, long, global = true)]
     config: Option<PathBuf>,
 
@@ -100,14 +100,23 @@ enum MemorySubcommands {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Initialize ~/.aumn/agent with private settings, bundled skills and prompts
+    Init,
+    /// Migrate profile settings
+    Config {
+        #[command(subcommand)]
+        action: ConfigCommand,
+    },
     /// Run the persistent daemon (SSE stream + UrgencyGate + 25m HeartbeatPatrol + Scheduler + Telegram)
     Serve,
+    /// Check the service account's configuration, credentials, directories and dependencies
+    Doctor,
     /// Pair a Telegram user with this agent
     Telegram {
         #[command(subcommand)]
         action: TelegramSubcommands,
     },
-    /// Manage dedicated ChatGPT Pro 20x OAuth credentials (`./data/codex_auth.json`)
+    /// Manage dedicated ChatGPT OAuth credentials in ~/.aumn/agent/codex_auth.json
     Auth {
         #[command(subcommand)]
         action: AuthSubcommands,
@@ -164,8 +173,65 @@ enum Commands {
     },
 }
 
+#[derive(Debug, Subcommand)]
+enum ConfigCommand {
+    /// Upgrade the workspace policy in place, preserving other settings
+    Migrate,
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let config_path = AgentConfig::config_path(cli.config.as_deref());
+    if matches!(
+        cli.command,
+        Some(Commands::Config {
+            action: ConfigCommand::Migrate
+        })
+    ) {
+        aumn_agent::config::home::migrate(&config_path)?;
+        println!("已检查并迁移 {}", config_path.display());
+        return Ok(());
+    }
+    let standard =
+        cli.config.is_none() || aumn_agent::config::home::is_profile_config(&config_path);
+    if matches!(cli.command, Some(Commands::Init)) {
+        anyhow::ensure!(standard, "init initializes ~/.aumn/agent");
+        println!("{}", aumn_agent::config::home::initialize()?.display());
+        return Ok(());
+    }
+    let checking = matches!(cli.command, Some(Commands::Doctor));
+    let mut profile_environment = None;
+    if standard {
+        if checking {
+            profile_environment = Some(load_profile_environment());
+        } else {
+            if !config_path.try_exists()? {
+                aumn_agent::config::home::initialize()?;
+            } else {
+                aumn_agent::config::home::ensure_runtime_dirs()?;
+            }
+            load_profile_environment()?;
+        }
+    }
+    run(cli, config_path, profile_environment)
+}
+
+fn load_profile_environment() -> Result<()> {
+    for (key, value) in aumn_agent::config::home::read_secrets()? {
+        if !value.is_empty() && std::env::var_os(&key).is_none() {
+            // SAFETY: main is still single-threaded; Tokio and tracing start in run().
+            unsafe { std::env::set_var(key, value) };
+        }
+    }
+    Ok(())
+}
+
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn run(
+    cli: Cli,
+    config_path: PathBuf,
+    profile_environment: Option<Result<()>>,
+) -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env()
@@ -173,11 +239,15 @@ async fn main() -> Result<()> {
         )
         .init();
 
-    let cli = Cli::parse();
-    let config_path = AgentConfig::config_path(cli.config.as_deref());
+    if matches!(cli.command, Some(Commands::Doctor)) {
+        return aumn_agent::doctor::run(&config_path, profile_environment).await;
+    }
     let cfg = AgentConfig::load(Some(&config_path))?;
 
     match cli.command.unwrap_or(Commands::Serve) {
+        Commands::Init | Commands::Config { .. } | Commands::Doctor => {
+            unreachable!("handled before loading the service")
+        }
         Commands::Telegram {
             action: TelegramSubcommands::Pair,
         } => {
@@ -507,6 +577,9 @@ async fn run_daemon(cfg: AgentConfig, config_path: PathBuf) -> Result<()> {
         models.clone(),
         Arc::clone(subagents.skills()),
         memory,
+        Arc::new(aumn_agent::tools::workspace::WorkspacePolicy::background(
+            &cfg,
+        )),
     )?
     .with_patrol(patrol)
     .with_scheduler(Arc::clone(&scheduler));

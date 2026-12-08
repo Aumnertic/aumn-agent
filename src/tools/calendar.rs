@@ -7,9 +7,11 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{AgentToolError, format_ms_in_tz, parse_flexible_time_ms};
-use crate::cal_client::{CalClient, CalendarEvent, DirectCalendarRequest, PatchCalendarRequest};
+use crate::cal_client::{
+    CalClient, CalTodo, CalendarEvent, DirectCalendarRequest, PatchCalendarRequest,
+};
 use crate::channels::{CardRouter, Channel};
-use crate::inbox_client::http_status;
+use crate::inbox_client::{http_status, url_encode};
 use crate::store::{PendingReschedule, Store, now_ms};
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -62,6 +64,137 @@ enum CalendarWrite {
     Restore(String),
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) enum TodoWrite {
+    Create {
+        proposal: bool,
+        title: String,
+        notes: String,
+        list_slug: String,
+        parent_id: Option<String>,
+        scheduled_event_id: Option<String>,
+        due_date: Option<String>,
+        due_at_ms: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        legacy_external_id: Option<String>,
+    },
+    Transition {
+        todo_id: String,
+        action: String,
+        expected_status: String,
+        version: i64,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct LegacyTodoPosition(pub String);
+
+impl rig_core::tool::ContextValue for LegacyTodoPosition {
+    const KEY: &'static str = "aumn.legacy_todo_position";
+}
+
+#[derive(Deserialize)]
+struct LegacyTodoCard {
+    chat_id: String,
+    todo: CalTodo,
+}
+
+impl TodoWrite {
+    fn is_proposal(&self) -> bool {
+        matches!(self, Self::Create { proposal: true, .. })
+    }
+
+    async fn execute(&self, cal: &CalClient, key: &str) -> Result<CalTodo> {
+        let external_id = self.external_id(key);
+        let keyed = cal.with_write_key(external_id);
+        match self {
+            Self::Create {
+                proposal,
+                title,
+                notes,
+                list_slug,
+                parent_id,
+                scheduled_event_id,
+                due_date,
+                due_at_ms,
+                ..
+            } => {
+                let mut body = serde_json::json!({
+                    "title": title,
+                    "notes": notes,
+                    "list_slug": list_slug,
+                    "parent_id": parent_id,
+                    "scheduled_event_id": scheduled_event_id,
+                    "external_id": external_id,
+                });
+                if let Some(d) = due_date {
+                    body["due_date"] = serde_json::json!(d);
+                }
+                if let Some(ms) = due_at_ms {
+                    body["due_at_ms"] = serde_json::json!(ms);
+                }
+                if *proposal {
+                    keyed.propose_todo(&body).await
+                } else {
+                    keyed.add_todo(&body).await
+                }
+            }
+            Self::Transition {
+                todo_id,
+                action,
+                version,
+                ..
+            } => keyed.transition_todo(todo_id, action, Some(*version)).await,
+        }
+    }
+
+    async fn find_applied(&self, cal: &CalClient, key: &str) -> Result<Option<CalTodo>> {
+        match self {
+            Self::Create { title, .. } => {
+                let path = format!(
+                    "/v1/todos?external_id={}",
+                    url_encode(self.external_id(key))
+                );
+                let val = cal.call_json(reqwest::Method::GET, &path, None).await?;
+                let rows: Vec<CalTodo> = if let Some(arr) = val.get("todos") {
+                    serde_json::from_value(arr.clone())?
+                } else if val.is_array() {
+                    serde_json::from_value(val)?
+                } else {
+                    Vec::new()
+                };
+                let mut matching = rows.into_iter().filter(|t| t.title == *title);
+                let first = matching.next();
+                if matching.next().is_some() {
+                    return Ok(None);
+                }
+                Ok(first)
+            }
+            Self::Transition {
+                todo_id,
+                expected_status,
+                version,
+                ..
+            } => {
+                let current = cal.get_todo(todo_id).await?;
+                Ok((version.checked_add(1) == Some(current.version)
+                    && current.status == *expected_status)
+                    .then_some(current))
+            }
+        }
+    }
+
+    fn external_id<'a>(&'a self, key: &'a str) -> &'a str {
+        match self {
+            Self::Create {
+                legacy_external_id: Some(id),
+                ..
+            } => id,
+            _ => key,
+        }
+    }
+}
+
 /// v5 rows contain just the wire request. New rows save the event we read and the
 /// conditional request together, before any bytes are sent to the Hub.
 #[derive(Clone, Serialize, Deserialize)]
@@ -71,14 +204,18 @@ enum CalendarRequestRecord {
         write: CalendarWrite,
         before: Option<Box<CalendarEvent>>,
     },
+    Todo {
+        todo: TodoWrite,
+    },
     Legacy(CalendarWrite),
 }
 
 impl CalendarRequestRecord {
-    fn parts(&self) -> (&CalendarWrite, Option<&CalendarEvent>) {
+    fn parts(&self) -> Option<(&CalendarWrite, Option<&CalendarEvent>)> {
         match self {
-            Self::Prepared { write, before } => (write, before.as_deref()),
-            Self::Legacy(write) => (write, None),
+            Self::Prepared { write, before } => Some((write, before.as_deref())),
+            Self::Legacy(write) => Some((write, None)),
+            Self::Todo { .. } => None,
         }
     }
 }
@@ -327,32 +464,7 @@ impl CalendarQuickActTool {
         let _guard = self.write_lock.lock().await;
         let mut corrections = Vec::new();
         let scope = format!("inbound:{channel}:{id}");
-        for (kv_key, raw) in store.list_kv_prefix(&format!("pending_todo_card:{scope}:"))? {
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
-                && let (Some(chat), Ok(todo)) = (
-                    val["chat_id"].as_str(),
-                    serde_json::from_value::<crate::cal_client::CalTodo>(val["todo"].clone()),
-                )
-            {
-                let op_key = kv_key
-                    .strip_prefix("pending_todo_card:")
-                    .unwrap_or(&kv_key);
-                if self.receipt::<serde_json::Value>(op_key)?.is_none() {
-                    let card = if todo.status == "tentative" {
-                        Some(
-                            self.card_router
-                                .send_tentative_todo_card(self.channel.as_ref(), chat, &todo)
-                                .await?,
-                        )
-                    } else {
-                        None
-                    };
-                    let out = serde_json::json!({"todo": todo, "confirmation_card_id": card});
-                    self.save_receipt(op_key, &out)?;
-                }
-                let _ = store.delete_kv(&kv_key);
-            }
-        }
+        self.reconcile_legacy_todo_cards(store, &scope).await?;
         for (key, record) in store.calendar_requests::<CalendarRequestRecord>(&scope)? {
             let rejected = format!("{key}:rejected");
             if self.receipt::<String>(&rejected)?.is_some() {
@@ -368,7 +480,13 @@ impl CalendarQuickActTool {
                     {
                         self.save_receipt(&marker, &true)?;
                     }
-                    match self.finish_write(&key, &record, true).await {
+                    let outcome = match &record {
+                        CalendarRequestRecord::Todo { todo } => {
+                            self.finish_todo_write(&key, todo, true).await
+                        }
+                        _ => self.finish_write(&key, &record, true).await,
+                    };
+                    match outcome {
                         Ok(result) => result,
                         Err(_) if self.receipt::<String>(&rejected)?.is_some() => continue,
                         Err(err) => return Err(err),
@@ -376,34 +494,90 @@ impl CalendarQuickActTool {
                 }
             };
             if self.receipt::<bool>(&marker)?.is_some() {
-                let (write, _) = record.parts();
-                let event: CalendarEvent =
-                    serde_json::from_value(result[write.result_field()].clone())?;
-                let status = match event.status.as_str() {
-                    "confirmed" => "已确认",
-                    "tentative" => "待确认",
-                    "cancelled" => "已取消",
-                    "dismissed" => "已忽略",
-                    other => other,
-                };
-                let action = if result["undo_card_id"].is_string() {
-                    "，撤回按钮已发送"
-                } else {
-                    ""
-                };
-                corrections.push(format!(
-                    "日历写入已核实。「{}」{} 至 {}，{}（ID {}，v{}）{}。",
-                    event.title,
-                    format_ms_in_tz(event.start_at_ms, &self.timezone),
-                    format_ms_in_tz(event.end_at_ms, &self.timezone),
-                    status,
-                    event.id,
-                    event.version,
-                    action
-                ));
+                match &record {
+                    CalendarRequestRecord::Todo { .. } => {
+                        let todo_val = result
+                            .get("todo")
+                            .cloned()
+                            .unwrap_or_else(|| result.clone());
+                        if let Ok(todo) = serde_json::from_value::<CalTodo>(todo_val) {
+                            let status = match todo.status.as_str() {
+                                "todo" => "待办",
+                                "tentative" => "待确认",
+                                "done" => "已完成",
+                                "cancelled" => "已取消",
+                                "dismissed" => "已忽略",
+                                other => other,
+                            };
+                            let action = if result["confirmation_card_id"].is_string() {
+                                "，确认卡已发送"
+                            } else {
+                                ""
+                            };
+                            corrections.push(format!(
+                                "待办写入已核实。「{}」，{}（ID {}，v{}）{}。",
+                                todo.title, status, todo.id, todo.version, action
+                            ));
+                        }
+                    }
+                    _ => {
+                        let (write, _) = record.parts().expect("calendar record");
+                        let event: CalendarEvent =
+                            serde_json::from_value(result[write.result_field()].clone())?;
+                        let status = match event.status.as_str() {
+                            "confirmed" => "已确认",
+                            "tentative" => "待确认",
+                            "cancelled" => "已取消",
+                            "dismissed" => "已忽略",
+                            other => other,
+                        };
+                        let action = if result["undo_card_id"].is_string() {
+                            "，撤回按钮已发送"
+                        } else {
+                            ""
+                        };
+                        corrections.push(format!(
+                            "日历写入已核实。「{}」{} 至 {}，{}（ID {}，v{}）{}。",
+                            event.title,
+                            format_ms_in_tz(event.start_at_ms, &self.timezone),
+                            format_ms_in_tz(event.end_at_ms, &self.timezone),
+                            status,
+                            event.id,
+                            event.version,
+                            action
+                        ));
+                    }
+                }
             }
         }
         Ok(corrections)
+    }
+
+    async fn reconcile_legacy_todo_cards(&self, store: &Store, scope: &str) -> Result<()> {
+        for (key, raw) in store.list_kv_prefix(&format!("pending_todo_card:{scope}:"))? {
+            let Some(position) = key.strip_prefix("pending_todo_card:") else {
+                continue;
+            };
+            if self.receipt::<serde_json::Value>(position)?.is_none() {
+                let LegacyTodoCard { chat_id, todo } = serde_json::from_str(&raw)
+                    .context("invalid legacy todo confirmation receipt")?;
+                let card = if todo.status == "tentative" {
+                    Some(
+                        self.card_router
+                            .send_tentative_todo_card(self.channel.as_ref(), &chat_id, &todo)
+                            .await?,
+                    )
+                } else {
+                    None
+                };
+                self.save_receipt(
+                    position,
+                    &serde_json::json!({"todo": todo, "confirmation_card_id": card}),
+                )?;
+            }
+            store.delete_kv(&key)?;
+        }
+        Ok(())
     }
 
     /// Only read Hub state for a stopped turn. Keep uncertainty distinct from
@@ -427,11 +601,36 @@ impl CalendarQuickActTool {
                 unconfirmed = true;
                 continue;
             }
+            if let CalendarRequestRecord::Todo { todo: todo_write } = &record {
+                let todo_key = format!("{key}:todo");
+                let todo = match self.receipt::<CalTodo>(&todo_key)? {
+                    Some(todo) => Some(todo),
+                    None => match todo_write.find_applied(&self.cal, &key).await {
+                        Err(err)
+                            if http_status(&err)
+                                .is_some_and(|status| matches!(status.as_u16(), 404 | 410)) =>
+                        {
+                            None
+                        }
+                        result => result?,
+                    },
+                };
+                if let Some(todo) = todo {
+                    self.save_receipt(&todo_key, &todo)?;
+                    self.finish_applied_todo(&key, todo_write, todo).await?;
+                } else if now_ms() < wait_until_ms {
+                    awaiting_result = true;
+                } else {
+                    self.save_receipt(&unconfirmed_key, &true)?;
+                    unconfirmed = true;
+                }
+                continue;
+            }
             let event_key = format!("{key}:event");
             let event = match self.receipt::<CalendarEvent>(&event_key)? {
                 Some(event) => Some(event),
                 None => {
-                    let (write, before) = record.parts();
+                    let (write, before) = record.parts().expect("calendar record");
                     match write.find_applied(&self.cal, &key, before).await {
                         Err(err)
                             if http_status(&err)
@@ -470,13 +669,12 @@ impl CalendarQuickActTool {
         if let Some(event) = self.receipt(&event_key)? {
             return Ok(event);
         }
-        let (write, before) = record.parts();
+        let (write, before) = record.parts().expect("calendar record");
         let recovered = if replay {
             match write.find_applied(&self.cal, key, before).await {
                 Err(err)
                     if !matches!(write, CalendarWrite::Create(_))
-                        && http_status(&err)
-                            .is_some_and(|s| matches!(s.as_u16(), 404 | 410)) =>
+                        && http_status(&err).is_some_and(|s| matches!(s.as_u16(), 404 | 410)) =>
                 {
                     self.save_receipt(&format!("{key}:rejected"), &err.to_string())?;
                     return Err(err);
@@ -499,7 +697,7 @@ impl CalendarQuickActTool {
         record: &CalendarRequestRecord,
     ) -> Result<CalendarEvent> {
         self.ensure_inbound_pending()?;
-        let (write, before) = record.parts();
+        let (write, before) = record.parts().expect("calendar record");
         let event = match write.execute(&self.cal.with_write_key(key)).await {
             Ok(event) => event,
             Err(err) => {
@@ -568,7 +766,7 @@ impl CalendarQuickActTool {
         record: &CalendarRequestRecord,
         event: CalendarEvent,
     ) -> Result<serde_json::Value> {
-        let (write, _) = record.parts();
+        let (write, _) = record.parts().expect("calendar record");
         let chat = self
             .origin_chat_id
             .clone()
@@ -600,6 +798,213 @@ impl CalendarQuickActTool {
                 serde_json::json!({ (write.result_field()): event, "undo_card_id": undo })
             }
             _ => serde_json::json!({ (write.result_field()): event }),
+        };
+        self.save_receipt(key, &result)?;
+        Ok(result)
+    }
+
+    pub(crate) async fn execute_todo_intent(
+        &self,
+        mut write: TodoWrite,
+        legacy_position: Option<&str>,
+    ) -> Result<serde_json::Value> {
+        let _guard = self.write_lock.lock().await;
+        let mut key = match &self.inbound {
+            Some((_, channel, id)) => {
+                let fingerprint =
+                    Sha256::digest(serde_json::to_vec(&write).map_err(anyhow::Error::from)?);
+                format!("inbound:{channel}:{id}:calendar:todo_{fingerprint:x}")
+            }
+            None => format!("cal:todo:{}", uuid::Uuid::new_v4()),
+        };
+        if let Some(done) = self.receipt(&key)? {
+            return Ok(done);
+        }
+        let mut saved = self.receipt::<CalendarRequestRecord>(&format!("{key}:request"))?;
+        if saved.is_none()
+            && let Some((store, channel, id)) = &self.inbound
+            && let TodoWrite::Create {
+                proposal, title, ..
+            } = &write
+        {
+            let scope = format!("inbound:{channel}:{id}");
+            for (old_key, record) in store.calendar_requests::<CalendarRequestRecord>(&scope)? {
+                if let CalendarRequestRecord::Todo {
+                    todo:
+                        TodoWrite::Create {
+                            proposal: old_proposal,
+                            title: old_title,
+                            ..
+                        },
+                } = &record
+                    && old_proposal == proposal
+                    && old_title == title
+                    && self.receipt::<serde_json::Value>(&old_key)?.is_none()
+                    && self
+                        .receipt::<String>(&format!("{old_key}:rejected"))?
+                        .is_none()
+                    && self
+                        .receipt::<bool>(&format!("{old_key}:tool_error"))?
+                        .is_some()
+                {
+                    key = old_key;
+                    saved = Some(record);
+                    break;
+                }
+            }
+        }
+        let mut replay = saved.is_some();
+        let active_write = match saved {
+            Some(CalendarRequestRecord::Todo { todo }) => todo,
+            _ => {
+                if let Some(position) = legacy_position
+                    && let TodoWrite::Create {
+                        legacy_external_id, ..
+                    } = &mut write
+                {
+                    if let Some(done) = self.receipt::<serde_json::Value>(position)? {
+                        self.save_receipt(&key, &done)?;
+                        return Ok(done);
+                    }
+                    // Old checkpoints parked the accepted tool call before sending it.
+                    // Carry its external ID in the journal even if Cal's lookup is empty.
+                    *legacy_external_id = Some(position.to_owned());
+                    replay = true;
+                }
+                if let Some((store, channel, id)) = &self.inbound {
+                    store.prepare_inbound_calendar_write(
+                        channel,
+                        *id,
+                        &format!("{key}:request"),
+                        &CalendarRequestRecord::Todo {
+                            todo: write.clone(),
+                        },
+                    )?;
+                }
+                write
+            }
+        };
+        match self.finish_todo_write(&key, &active_write, replay).await {
+            Ok(result) => Ok(result),
+            Err(err) => {
+                self.save_receipt(&format!("{key}:tool_error"), &true)?;
+                Err(err)
+            }
+        }
+    }
+
+    async fn resolve_todo(&self, key: &str, write: &TodoWrite, replay: bool) -> Result<CalTodo> {
+        let todo_key = format!("{key}:todo");
+        if let Some(todo) = self.receipt(&todo_key)? {
+            return Ok(todo);
+        }
+        let recovered = if replay {
+            match write.find_applied(&self.cal, key).await {
+                Err(err)
+                    if !matches!(write, TodoWrite::Create { .. })
+                        && http_status(&err).is_some_and(|s| matches!(s.as_u16(), 404 | 410)) =>
+                {
+                    self.save_receipt(&format!("{key}:rejected"), &err.to_string())?;
+                    return Err(err);
+                }
+                result => result?,
+            }
+        } else {
+            None
+        };
+        if let Some(todo) = recovered {
+            self.save_receipt(&todo_key, &todo)?;
+            return Ok(todo);
+        }
+        self.submit_todo(key, write).await
+    }
+
+    async fn submit_todo(&self, key: &str, write: &TodoWrite) -> Result<CalTodo> {
+        self.ensure_inbound_pending()?;
+        let todo = match write.execute(&self.cal, key).await {
+            Ok(todo) => todo,
+            Err(err) => {
+                let status = http_status(&err);
+                let ambiguous_conflict = matches!(write, TodoWrite::Create { .. })
+                    && status.is_some_and(|s| s.as_u16() == 409);
+                if !ambiguous_conflict
+                    && status.is_some_and(|s| {
+                        s.is_client_error() && !matches!(s.as_u16(), 408 | 425 | 429)
+                    })
+                {
+                    self.save_receipt(&format!("{key}:rejected"), &err.to_string())?;
+                    return Err(err);
+                }
+                let Some(todo) = write.find_applied(&self.cal, key).await? else {
+                    return Err(err);
+                };
+                todo
+            }
+        };
+        self.save_receipt(&format!("{key}:todo"), &todo)?;
+        Ok(todo)
+    }
+
+    async fn finish_todo_write(
+        &self,
+        key: &str,
+        write: &TodoWrite,
+        replay: bool,
+    ) -> Result<serde_json::Value> {
+        self.ensure_inbound_pending()?;
+        if self.inbound.is_some() {
+            let tool = self.clone();
+            let key = key.to_owned();
+            let write = write.clone();
+            return tokio::spawn(async move {
+                tool.finish_started_todo_write(&key, &write, replay).await
+            })
+            .await
+            .context("todo write task exited")?;
+        }
+        self.finish_started_todo_write(key, write, replay).await
+    }
+
+    async fn finish_started_todo_write(
+        &self,
+        key: &str,
+        write: &TodoWrite,
+        replay: bool,
+    ) -> Result<serde_json::Value> {
+        if let Some(result) = self.receipt(key)? {
+            return Ok(result);
+        }
+        if let Some(reason) = self.receipt::<String>(&format!("{key}:rejected"))? {
+            bail!("{reason}");
+        }
+        let todo = self.resolve_todo(key, write, replay).await?;
+        self.finish_applied_todo(key, write, todo).await
+    }
+
+    async fn finish_applied_todo(
+        &self,
+        key: &str,
+        write: &TodoWrite,
+        todo: CalTodo,
+    ) -> Result<serde_json::Value> {
+        let result = if write.is_proposal() {
+            let chat = self
+                .origin_chat_id
+                .clone()
+                .or_else(|| self.channel.default_chat_id())
+                .context("todo confirmation requires a chat")?;
+            let card = if todo.status == "tentative" {
+                Some(
+                    self.card_router
+                        .send_tentative_todo_card(self.channel.as_ref(), &chat, &todo)
+                        .await?,
+                )
+            } else {
+                None
+            };
+            serde_json::json!({ "todo": todo, "confirmation_card_id": card })
+        } else {
+            serde_json::to_value(&todo)?
         };
         self.save_receipt(key, &result)?;
         Ok(result)

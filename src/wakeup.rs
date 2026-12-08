@@ -104,19 +104,8 @@ impl WakeupDispatcher {
                 })?;
             }
             MainEvent::OutboxReady { delivery_id } => {
-                self.store.enqueue_wakeup_event(&NewWakeupEvent {
-                    event_id: format!("outbox:{delivery_id}"),
-                    source_kind: "outbox_delivery".into(),
-                    priority: PRIORITY_OUTBOX,
-                    channel: None,
-                    chat_id: None,
-                    coalesce_key: None,
-                    respect_quiet: false,
-                    payload_json: serde_json::json!({ "delivery_id": delivery_id }).to_string(),
-                    debounce_ms: 0,
-                    max_coalesce_ms: 0,
-                    available_at_ms: None,
-                })?;
+                self.store
+                    .enqueue_wakeup_event(&NewWakeupEvent::outbox_delivery(&delivery_id, None))?;
             }
             other => {
                 let main = Arc::clone(&self.main_agent);
@@ -145,6 +134,15 @@ impl WakeupDispatcher {
             let runner = Arc::clone(&self.hook_runner);
             let sd = shutdown.clone();
             tokio::spawn(async move {
+                // Recovery can send more reminders than fit in the mailbox.
+                tokio::select! {
+                    _ = sd.cancelled() => return,
+                    result = runner.recover_startup_reminders_if_enabled() => {
+                        if let Err(err) = result {
+                            warn!(?err, "startup reminder recovery failed");
+                        }
+                    }
+                }
                 run_hook_poller(runner, sd).await;
             });
         }
@@ -230,7 +228,10 @@ impl WakeupDispatcher {
             interval.tick().await;
             loop {
                 interval.tick().await;
-                if !store.renew_wakeup_claim(&event_id, &renew_token, 90_000).unwrap_or(false) {
+                if !store
+                    .renew_wakeup_claim(&event_id, &renew_token, 90_000)
+                    .unwrap_or(false)
+                {
                     break;
                 }
             }
@@ -241,11 +242,44 @@ impl WakeupDispatcher {
 
         match result {
             Ok(()) => {
-                if let Err(err) = self.store.complete_wakeup_event(&record.event_id, &token) {
+                let still_pending_outbox = if record.source_kind == "outbox_delivery" {
+                    serde_json::from_str::<serde_json::Value>(&record.payload_json)
+                        .ok()
+                        .and_then(|v| {
+                            v.get("delivery_id")
+                                .and_then(|id| id.as_str())
+                                .map(str::to_owned)
+                        })
+                        .is_some_and(|did| self.store.is_outbox_pending(&did).unwrap_or(false))
+                } else {
+                    false
+                };
+                if still_pending_outbox {
+                    let _ = self.store.defer_wakeup_event(
+                        &record.event_id,
+                        &token,
+                        now_ms().saturating_add(1_000),
+                    );
+                } else if let Err(err) = self.store.complete_wakeup_event(&record.event_id, &token)
+                {
                     warn!(event_id = %record.event_id, %err, "failed to mark wakeup_event done");
                 }
             }
             Err(err) => {
+                if let Some(busy) = err.downcast_ref::<crate::main_agent::OutboxLeaseBusyError>() {
+                    warn!(
+                        event_id = %record.event_id,
+                        delivery_id = %busy.delivery_id,
+                        until_ms = busy.until_ms,
+                        "outbox delivery leased; deferring wakeup"
+                    );
+                    let _ = self.store.defer_wakeup_event(
+                        &record.event_id,
+                        &token,
+                        busy.until_ms.saturating_add(50),
+                    );
+                    return;
+                }
                 warn!(event_id = %record.event_id, source = %record.source_kind, %err, "wakeup_event failed");
                 let max_attempts = if record.source_kind == "user_chat" {
                     serde_json::from_str::<WakeupUserChatPayload>(&record.payload_json)
@@ -281,13 +315,29 @@ impl WakeupDispatcher {
                     .await
             }
             "hook_wake" => {
-                if let Some(handoff) = self.hook_runner.verify_hook_wake(&record.payload_json).await? {
+                if let Some(handoff) = self
+                    .hook_runner
+                    .verify_hook_wake(&record.payload_json)
+                    .await?
+                {
+                    let (mut channel, mut chat_id) =
+                        (record.channel.clone(), record.chat_id.clone());
+                    if (channel.is_none() || chat_id.is_none())
+                        && let Ok(Some(hook)) = self.store.get_hook(&handoff.hook_name)
+                    {
+                        if channel.is_none() {
+                            channel = hook.target_channel;
+                        }
+                        if chat_id.is_none() {
+                            chat_id = hook.target_chat_id;
+                        }
+                    }
                     self.store.enqueue_wakeup_event(&NewWakeupEvent {
                         event_id: format!("handoff:{}", handoff.run_id),
                         source_kind: "worker_handoff".into(),
                         priority: PRIORITY_WORKER_HANDOFF,
-                        channel: record.channel.clone(),
-                        chat_id: record.chat_id.clone(),
+                        channel,
+                        chat_id,
                         coalesce_key: None,
                         respect_quiet: false,
                         payload_json: serde_json::to_string(&handoff)?,
@@ -300,12 +350,19 @@ impl WakeupDispatcher {
             }
             "worker_handoff" => {
                 let handoff: WorkerHandoffPayload = serde_json::from_str(&record.payload_json)?;
+                let (mut channel, mut chat_id) = (record.channel.clone(), record.chat_id.clone());
+                if (channel.is_none() || chat_id.is_none())
+                    && let Ok(Some(hook)) = self.store.get_hook(&handoff.hook_name)
+                {
+                    if channel.is_none() {
+                        channel = hook.target_channel;
+                    }
+                    if chat_id.is_none() {
+                        chat_id = hook.target_chat_id;
+                    }
+                }
                 self.main_agent
-                    .deliver_worker_handoff(
-                        record.channel.as_deref(),
-                        record.chat_id.as_deref(),
-                        handoff,
-                    )
+                    .deliver_worker_handoff(channel.as_deref(), chat_id.as_deref(), handoff)
                     .await
             }
             "outbox_delivery" => {
@@ -313,11 +370,7 @@ impl WakeupDispatcher {
                 let delivery_id = val["delivery_id"]
                     .as_str()
                     .ok_or_else(|| anyhow::anyhow!("outbox_delivery missing delivery_id"))?;
-                self.main_agent
-                    .handle_event(MainEvent::OutboxReady {
-                        delivery_id: delivery_id.to_string(),
-                    })
-                    .await
+                self.main_agent.deliver_outbox_strict(delivery_id).await
             }
             "timer_task" => {
                 let val: serde_json::Value = serde_json::from_str(&record.payload_json)?;

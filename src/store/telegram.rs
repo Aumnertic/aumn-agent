@@ -1,5 +1,8 @@
+use crate::channels::telegram::media::IncomingFile;
 use anyhow::{Context, Result};
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 use super::{InboundUpdateRecord, OutboundDeliveryRecord, Store, insert_delivery, now_ms};
 use crate::channels::controls::{is_local_command, split_command};
@@ -8,7 +11,66 @@ use crate::main_agent::StoredChatReply;
 pub(crate) const KV_TG_OFFSET: &str = "telegram.update_offset";
 pub(crate) const STOPPED_CALENDAR_OUTBOX_PREFIX: &str = "outbox_calendar_after_telegram_stop_";
 
+type TelegramFile = (i64, i64, IncomingFile, Option<(PathBuf, String)>);
+
 impl Store {
+    pub(crate) fn queue_telegram_model_switch(
+        &self,
+        update_id: i64,
+        using_fallback: bool,
+        model: &str,
+    ) -> Result<Option<String>> {
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let chat_id = tx
+            .query_row(
+                "SELECT chat_id FROM inbound_updates
+                 WHERE channel = 'telegram' AND update_id = ?1 AND status = 'pending'",
+                [update_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        let Some(chat_id) = chat_id else {
+            return Ok(None);
+        };
+
+        let key = format!("telegram.main_model_fallback:{chat_id}");
+        let changed = if using_fallback {
+            tx.execute(
+                "INSERT INTO runtime_kv (key, value_json, updated_at_ms) VALUES (?1, 'true', ?2)
+                 ON CONFLICT(key) DO NOTHING",
+                params![key, now_ms()],
+            )?
+        } else {
+            tx.execute("DELETE FROM runtime_kv WHERE key = ?1", [key])?
+        };
+        let delivery_id = if changed > 0 {
+            let text = if using_fallback {
+                format!("已切换到备用模型 {model}，继续处理这条消息。")
+            } else {
+                format!("已切回主模型 {model}。")
+            };
+            let reply = StoredChatReply {
+                channel: Some("telegram".into()),
+                chat_id: Some(chat_id),
+                text,
+                briefing: None,
+                reschedule_prompt: false,
+                stopped_calendar_update: None,
+            };
+            let delivery = reply.into_outbox(format!(
+                "outbox_model_switch_telegram_{}",
+                uuid::Uuid::now_v7().simple()
+            ))?;
+            insert_delivery(&tx, &delivery, false)?;
+            Some(delivery.delivery_id)
+        } else {
+            None
+        };
+        tx.commit()?;
+        Ok(delivery_id)
+    }
+
     pub(crate) async fn wait_for_inbound_stop(&self, channel: &str, id: i64) -> Result<()> {
         loop {
             // Register before checking SQLite so a stop between the check and await is visible.
@@ -27,24 +89,122 @@ impl Store {
 
     /// Stage one ordered poll batch, applying /stop before the normal dispatcher sees it.
     /// A restart sees the same cursor, stopped turns and acknowledgments.
+    #[cfg(test)]
     pub(crate) fn stage_telegram_updates(
         &self,
         batch: &[InboundUpdateRecord],
         offset: i64,
     ) -> Result<Vec<String>> {
-        self.stage_channel_updates("telegram", batch, Some((KV_TG_OFFSET, offset)))
+        self.stage_telegram_media(batch, offset, &BTreeMap::new())
     }
 
-    pub(crate) fn stage_channel_updates(
+    pub(crate) fn stage_telegram_media(
+        &self,
+        batch: &[InboundUpdateRecord],
+        offset: i64,
+        files: &BTreeMap<i64, IncomingFile>,
+    ) -> Result<Vec<String>> {
+        self.stage_updates("telegram", batch, Some((KV_TG_OFFSET, offset)), files)
+    }
+
+    pub(crate) fn has_telegram_files(&self, id: i64) -> Result<bool> {
+        Ok(self.lock().query_row(
+            "SELECT EXISTS(SELECT 1 FROM telegram_attachments WHERE owner_id=?1)",
+            [id],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub(crate) fn telegram_files(&self, id: i64) -> Result<Vec<TelegramFile>> {
+        let conn = self.lock();
+        let mut stmt=conn.prepare("SELECT update_id,chat_id,file_json,local_path,sha256 FROM telegram_attachments WHERE owner_id=?1 ORDER BY update_id")?;
+        stmt.query_map([id], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+            ))
+        })?
+        .map(|row| {
+            let (update, chat, file, path, hash) = row?;
+            Ok((
+                update,
+                chat.parse()?,
+                serde_json::from_str(&file)?,
+                path.map(PathBuf::from).zip(hash),
+            ))
+        })
+        .collect()
+    }
+
+    pub(crate) fn cache_telegram_file(&self, id: i64, path: &Path, digest: &str) -> Result<()> {
+        self.lock().execute(
+            "UPDATE telegram_attachments SET local_path=?2,sha256=?3 WHERE update_id=?1",
+            params![
+                id,
+                path.to_str().context("attachment path must be UTF-8")?,
+                digest
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn stage_file(
+        tx: &Transaction<'_>,
+        record: &InboundUpdateRecord,
+        file: &IncomingFile,
+    ) -> Result<()> {
+        let existing: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM telegram_attachments WHERE update_id=?1)",
+            [record.update_id],
+            |r| r.get(0),
+        )?;
+        if existing {
+            return Ok(());
+        }
+        let group = file.group_id.as_deref().filter(|s| !s.is_empty());
+        let owner:Option<i64> = tx.query_row(
+            "SELECT a.owner_id FROM telegram_attachments a JOIN inbound_updates i ON i.channel='telegram' AND i.update_id=a.owner_id
+             WHERE a.chat_id=?1 AND a.user_id=?2 AND a.group_id=?3 AND i.status='pending'
+               AND i.claimed_at_ms IS NULL AND i.attempts=0 AND i.turn_json IS NULL ORDER BY a.owner_id DESC LIMIT 1",
+            params![record.chat_id,record.user_id,group],|r|r.get(0)).optional()?;
+        let owner = if let Some(id) = owner {
+            let caption = file.authored_caption();
+            if !caption.is_empty() {
+                tx.execute("UPDATE inbound_updates SET payload_text=CASE WHEN payload_text='' THEN ?2 ELSE payload_text||char(10)||?2 END
+                    WHERE channel='telegram' AND update_id=?1",params![id,caption])?;
+            }
+            id
+        } else {
+            Self::insert_inbound_update(tx, record)?;
+            record.update_id
+        };
+        tx.execute("INSERT INTO telegram_attachments(update_id,owner_id,chat_id,user_id,group_id,file_json) VALUES(?1,?2,?3,?4,?5,?6)",
+            params![record.update_id,owner,record.chat_id,record.user_id,group,serde_json::to_string(file)?])?;
+        if group.is_some() {
+            // Telegram sends no album-end event. Reset the durable quiet window on each member.
+            tx.execute("UPDATE inbound_updates SET retry_after_ms=?2 WHERE channel='telegram' AND update_id=?1",params![owner,now_ms()+1500])?;
+        }
+        Ok(())
+    }
+
+    fn stage_updates(
         &self,
         channel: &str,
         batch: &[InboundUpdateRecord],
         offset_kv: Option<(&str, i64)>,
+        files: &BTreeMap<i64, IncomingFile>,
     ) -> Result<Vec<String>> {
         let mut conn = self.lock();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut acknowledgments = Vec::new();
         for record in batch {
+            if let Some(file) = files.get(&record.update_id) {
+                Self::stage_file(&tx, record, file)?;
+                continue;
+            }
             if Self::insert_inbound_update(&tx, record)?
                 && record.channel == channel
                 && record.kind == "message"
@@ -90,7 +250,7 @@ impl Store {
             .optional()?;
         let stopped_id = if let Some((id, kind, text)) = head
             && kind == "message"
-            && !is_local_command(split_command(&text).0)
+            && (!is_local_command(split_command(&text).0) || tx.query_row("SELECT EXISTS(SELECT 1 FROM telegram_attachments WHERE owner_id=?1 AND ?2='telegram')",params![id,command.channel],|r|r.get::<_,bool>(0))?)
         {
             tx.execute(
                 "UPDATE inbound_updates SET status='failed', claimed_at_ms=NULL, updated_at_ms=?3

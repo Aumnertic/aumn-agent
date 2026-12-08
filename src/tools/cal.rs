@@ -1,18 +1,16 @@
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use reqwest::Method;
 use rig_core::tool::{Tool, ToolContext, args_schema};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use super::{
-    AgentToolError, CalendarQuickActArgs, CalendarQuickActTool, InboundToolCall,
+    AgentToolError, CalendarQuickActArgs, CalendarQuickActTool,
+    calendar::{LegacyTodoPosition, TodoWrite},
     parse_flexible_time_ms,
 };
-use crate::{
-    cal_client::CalTodo,
-    inbox_client::{http_status, url_encode},
-};
+use crate::inbox_client::url_encode;
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct CalArgs {
@@ -73,109 +71,63 @@ impl CalTool {
                     .calendar
                     .title
                     .as_deref()
-                    .context("title is required")?;
-                let mut body = json!({
-                    "title": title,
-                    "notes": args.notes.as_deref().unwrap_or_default(),
-                    "list_slug": args.list.as_deref().unwrap_or("inbox"),
-                    "parent_id": args.parent_id,
-                    "scheduled_event_id": args.scheduled_event_id,
-                });
-                if let Some(due) = &args.due {
-                    if let Ok(date) = due.parse::<jiff::civil::Date>() {
-                        body["due_date"] = json!(date.to_string());
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .context("title is required")?
+                    .to_owned();
+                let (due_date, due_at_ms) = if let Some(due) = &args.due {
+                    if let Ok(date) = due.trim().parse::<jiff::civil::Date>() {
+                        (Some(date.to_string()), None)
                     } else {
-                        body["due_at_ms"] = json!(parse_flexible_time_ms(due, &self.0.timezone)?);
+                        (None, Some(parse_flexible_time_ms(due, &self.0.timezone)?))
                     }
-                }
-                let inbound_key = InboundToolCall::from_context(context)
-                    .map_err(|e| anyhow::anyhow!(e))?;
-                if let (Some((store, _, _)), Some(op_key)) = (&self.0.inbound, &inbound_key)
-                    && let Some(done) = store.tool_result::<Value>(op_key)?
-                {
-                    return Ok(done);
-                }
-                let key = inbound_key
-                    .clone()
-                    .unwrap_or_else(|| format!("cal:todo:{}", uuid::Uuid::new_v4()));
-                body["external_id"] = json!(key);
-                let keyed = cal.with_write_key(&key);
-                if op == "propose_todo" {
-                    let chat = self
-                        .0
-                        .origin_chat_id
-                        .as_deref()
-                        .context("todo confirmation requires a chat")?;
-                    let todo: CalTodo = keyed.propose_todo(&body).await?;
-                    if todo.status == "tentative"
-                        && let (Some((store, _, _)), Some(op_key)) = (&self.0.inbound, &inbound_key)
-                    {
-                        store.set_kv(
-                            &format!("pending_todo_card:{op_key}"),
-                            &serde_json::to_string(&json!({"chat_id": chat, "todo": &todo}))?,
-                        )?;
-                    }
-                    let card = if todo.status == "tentative" {
-                        Some(
-                            self.0
-                                .card_router
-                                .send_tentative_todo_card(self.0.channel.as_ref(), chat, &todo)
-                                .await?,
-                        )
-                    } else {
-                        None
-                    };
-                    let out = json!({"todo":todo,"confirmation_card_id":card});
-                    if let (Some((store, _, _)), Some(op_key)) = (&self.0.inbound, &inbound_key) {
-                        store.save_tool_result(op_key, &out)?;
-                        let _ = store.delete_kv(&format!("pending_todo_card:{op_key}"));
-                    }
-                    Ok(out)
                 } else {
-                    let todo: CalTodo = keyed.add_todo(&body).await?;
-                    let out = serde_json::to_value(todo)?;
-                    if let (Some((store, _, _)), Some(op_key)) = (&self.0.inbound, &inbound_key) {
-                        store.save_tool_result(op_key, &out)?;
-                    }
-                    Ok(out)
-                }
+                    (None, None)
+                };
+                let legacy_position = context
+                    .get::<LegacyTodoPosition>()?
+                    .map(|position| position.0);
+                self.0
+                    .execute_todo_intent(
+                        TodoWrite::Create {
+                            proposal: op == "propose_todo",
+                            title,
+                            notes: args.notes.as_deref().unwrap_or_default().to_owned(),
+                            list_slug: args.list.as_deref().unwrap_or("inbox").to_owned(),
+                            parent_id: args.parent_id.clone(),
+                            scheduled_event_id: args.scheduled_event_id.clone(),
+                            due_date,
+                            due_at_ms,
+                            legacy_external_id: None,
+                        },
+                        legacy_position.as_deref(),
+                    )
+                    .await
             }
             op => {
-                let (action, status) = match op {
+                let (action, expected_status) = match op {
                     "complete_todo" => ("complete", "done"),
                     "reopen_todo" => ("reopen", "todo"),
                     "cancel_todo" => ("cancel", "cancelled"),
                     _ => anyhow::bail!("unknown cal operation {op}"),
                 };
-                let id = args.todo_id.as_deref().context("todo_id is required")?;
+                let todo_id = args
+                    .todo_id
+                    .as_deref()
+                    .context("todo_id is required")?
+                    .to_owned();
                 let version = args.version.context("version is required")?;
-                let path = format!("/v1/todos/{}", url_encode(id));
-                let key = InboundToolCall::from_context(context).map_err(|e| anyhow::anyhow!(e))?;
-                let client = match key.as_deref() {
-                    Some(k) => cal.with_write_key(k),
-                    None => cal.clone(),
-                };
-                let result = client
-                    .call_json(
-                        Method::POST,
-                        &format!("{path}/{action}"),
-                        Some(&json!({"version":version})),
+                self.0
+                    .execute_todo_intent(
+                        TodoWrite::Transition {
+                            todo_id,
+                            action: action.to_owned(),
+                            expected_status: expected_status.to_owned(),
+                            version,
+                        },
+                        None,
                     )
-                    .await;
-                match result {
-                    Err(error)
-                        if http_status(&error).is_some_and(|status| status.as_u16() == 409) =>
-                    {
-                        let current: Value = cal.call_json(Method::GET, &path, None).await?;
-                        ensure!(
-                            version.checked_add(1) == current["version"].as_i64()
-                                && current["status"] == status,
-                            "{error}"
-                        );
-                        Ok(current)
-                    }
-                    result => result,
-                }
+                    .await
             }
         }
     }

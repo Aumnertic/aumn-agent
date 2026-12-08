@@ -22,7 +22,7 @@ use super::AgentToolError;
 
 pub struct InspectPolicy {
     roots: Vec<PathBuf>,
-    private_paths: [PathBuf; 2],
+    private_paths: Vec<PathBuf>,
     max_bytes: usize,
     git_timeout: Duration,
 }
@@ -33,7 +33,6 @@ impl InspectPolicy {
             vec![
                 cfg.models.acp_coder.default_workspace.clone(),
                 cfg.memory.repo_path.clone(),
-                PathBuf::from("."),
             ]
         } else {
             cfg.inspect.allowed_roots.clone()
@@ -43,7 +42,10 @@ impl InspectPolicy {
             private_paths: [
                 cfg.models.worker.codex_auth_path.clone(),
                 cfg.db_path.clone(),
-            ],
+            ]
+            .into_iter()
+            .chain(crate::config::home::private_config_files())
+            .collect(),
             max_bytes: cfg.inspect.max_output_bytes,
             git_timeout: Duration::from_millis(cfg.inspect.git_timeout_ms),
         }
@@ -85,7 +87,16 @@ impl InspectPolicy {
     }
 
     fn path_inside_root(&self, path: &Path) -> Result<PathBuf> {
-        self.validate_spelling(path)?;
+        let path = expand_tilde(path);
+        let path = if path.is_relative() {
+            self.roots
+                .first()
+                .context("no inspection root configured")?
+                .join(path)
+        } else {
+            path
+        };
+        self.validate_spelling(&path)?;
         let canonical = path
             .canonicalize()
             .context("inspection path does not exist")?;

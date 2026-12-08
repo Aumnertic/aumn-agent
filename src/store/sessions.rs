@@ -178,23 +178,24 @@ impl Store {
         active_session_key: &str,
         now: i64,
     ) -> Result<()> {
+        let updated_at = now_ms().max(now);
         let conn = self.lock();
         let updated = conn.execute(
             "UPDATE chat_sessions
-             SET last_active_at_ms = ?3, updated_at_ms = ?3
+             SET last_active_at_ms = MAX(last_active_at_ms, ?3), updated_at_ms = ?4
              WHERE logical_key = ?1 AND active_session_key = ?2",
-            params![logical_key, active_session_key, now],
+            params![logical_key, active_session_key, now, updated_at],
         )?;
         if updated == 0 {
             conn.execute(
                 "INSERT INTO chat_sessions (
                     logical_key, active_session_key, generation, unlocked_tools_json,
                     carryover_summary, last_active_at_ms, rotated_at_ms, updated_at_ms
-                 ) VALUES (?1, ?2, 0, '[]', NULL, ?3, NULL, ?3)
+                 ) VALUES (?1, ?2, 0, '[]', NULL, ?3, NULL, ?4)
                  ON CONFLICT(logical_key) DO UPDATE SET
-                    last_active_at_ms = excluded.last_active_at_ms,
+                    last_active_at_ms = MAX(chat_sessions.last_active_at_ms, excluded.last_active_at_ms),
                     updated_at_ms = excluded.updated_at_ms",
-                params![logical_key, active_session_key, now],
+                params![logical_key, active_session_key, now, updated_at],
             )?;
         }
         Ok(())

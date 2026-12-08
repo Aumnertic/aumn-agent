@@ -102,13 +102,13 @@ impl CardRouter {
         card: &ChannelCard,
         meta: &mut Value,
         op: &str,
-    ) -> Result<String> {
+    ) -> Result<(String, bool)> {
         ensure!(
             card.channel == channel.name(),
             "wrong channel for todo card"
         );
         if card.status != "open" {
-            return Ok("这张待办卡片已处理".into());
+            return Ok(("这张待办卡片已处理".into(), false));
         }
         let (action, status, card_status, reply) = match op {
             "ok" => ("confirm", "todo", "confirmed", "已确认待办"),
@@ -129,7 +129,7 @@ impl CardRouter {
             current
         } else {
             if current != preview || current.version != card.target_version {
-                return Ok("待办已变更，这张卡片已过期".into());
+                return Ok(("待办已变更，这张卡片已过期".into(), false));
             }
             meta["attempted"] = json!(action);
             self.store
@@ -145,23 +145,24 @@ impl CardRouter {
             match result {
                 Ok(todo) => todo,
                 Err(err) if http_status(&err).is_some_and(|status| status.as_u16() == 409) => {
-                    return Ok("待办已变更，这张卡片已过期".into());
+                    return Ok(("待办已变更，这张卡片已过期".into(), false));
                 }
                 Err(err) => return Err(err),
             }
         };
-        self.commit_card_edit(
-            channel,
-            card,
-            meta,
-            card_status,
-            todo.version,
-            OutboundCard {
-                text: format!("📋 {reply}：{}", todo.title),
-                rows: Vec::new(),
-            },
-        )
-        .await?;
-        Ok(reply.into())
+        let sent = self
+            .commit_card_edit(
+                channel,
+                card,
+                meta,
+                card_status,
+                todo.version,
+                OutboundCard {
+                    text: format!("📋 {reply}：{}", todo.title),
+                    rows: Vec::new(),
+                },
+            )
+            .await?;
+        Ok((reply.into(), sent))
     }
 }

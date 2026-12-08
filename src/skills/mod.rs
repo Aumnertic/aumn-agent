@@ -7,20 +7,24 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::tools::approval::{Decision, ReviewCall};
 use anyhow::{Context, Result, bail, ensure};
 use rig_agent::tool::server::ToolServerHandle;
 use rig_core::message::ToolName;
 use rig_core::tool::{DynamicTool, Tool, ToolContext, ToolExecutionError, ToolOutput, args_schema};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use tokio::io::AsyncWriteExt;
+use serde_json::{Value, json};
+use std::ffi::OsStr;
+use std::os::unix::fs::PermissionsExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tracing::warn;
 
 use crate::config::SkillsConfig;
 use crate::store::{Store, UnlockedSkillTool, now_ms};
 use crate::tools::AgentToolError;
-use crate::tools::workspace::ProcessGroupKillGuard;
+use crate::tools::workspace::{ProcessGroupKillGuard, scrub_subprocess_env};
 
 const FRONTMATTER_MAX_BYTES: u64 = 64 * 1024;
 const SKILL_TOOL_MAX_OUTPUT_BYTES: usize = 64 * 1024;
@@ -36,16 +40,6 @@ const RESIDENT_TOOL_NAMES: &[&str] = &[
     "dispatch_subagent",
     "manage_subagents",
     "manage_hooks",
-];
-const STRIPPED_SKILL_ENV_KEYS: &[&str] = &[
-    "GEMINI_API_KEY",
-    "TELEGRAM_BOT_TOKEN",
-    "OPENAI_API_KEY",
-    "CODEX_API_KEY",
-    "AUMN_CAL_TOKEN",
-    "CLOUDFLARE_API_TOKEN",
-    "CF_API_TOKEN",
-    "ANTHROPIC_API_KEY",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -311,10 +305,19 @@ impl SkillRegistry {
             skill.frontmatter.permits(caller_role),
             "skill `{skill_name}` is not allowed for role `{caller_role}`"
         );
-        self.build_dynamic_tool(skill_name, tool_name)
+        self.dynamic_tool(skill_name, tool_name, caller_role == "main")
     }
 
     pub fn build_dynamic_tool(&self, skill_name: &str, tool_name: &str) -> Result<DynamicTool> {
+        self.dynamic_tool(skill_name, tool_name, false)
+    }
+
+    fn dynamic_tool(
+        &self,
+        skill_name: &str,
+        tool_name: &str,
+        foreground: bool,
+    ) -> Result<DynamicTool> {
         let skill = self
             .skills
             .get(skill_name)
@@ -336,105 +339,186 @@ impl SkillRegistry {
         let script_rel = spec.script.clone();
         let timeout = Duration::from_secs(spec.timeout_secs.unwrap_or(30).max(1));
         let tool_label = spec.name.clone();
-        Ok(DynamicTool::new(
+        Ok(DynamicTool::new_with_context(
             rig_name,
             spec.description,
             spec.parameters,
-            move |args| {
+            move |context: &mut ToolContext, args: Value| {
                 let dir = dir.clone();
                 let script_rel = script_rel.clone();
                 let tool_label = tool_label.clone();
+                let review = context.scope::<ReviewCall>();
                 Box::pin(async move {
-                    if !args.is_object() && !args.is_null() {
-                        return Err(ToolExecutionError::invalid_args(
-                            "skill tool arguments must be a JSON object",
-                        ));
+                    let result = async {
+                        ensure!(
+                            !foreground || review.is_some(),
+                            "前台 Skill 缺少命令审批上下文"
+                        );
+                        ensure!(
+                            args.is_object() || args.is_null(),
+                            "skill arguments must be a JSON object"
+                        );
+                        execute_skill(&dir, &script_rel, &tool_label, args, timeout, review).await
                     }
-                    let script_path = file_in_skill(&dir, Path::new(&script_rel))
-                        .map_err(|err| ToolExecutionError::refused(err.to_string()))?;
-                    let args_json = serde_json::to_string(&args)
-                        .map_err(|err| ToolExecutionError::invalid_args(err.to_string()))?;
-                    let ext = script_path
-                        .extension()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or_default()
-                        .to_ascii_lowercase();
-                    let mut cmd = match ext.as_str() {
-                        "sh" | "bash" => {
-                            let mut c = Command::new("bash");
-                            c.arg(&script_path);
-                            c
-                        }
-                        "py" => {
-                            let mut c = Command::new("python3");
-                            c.arg(&script_path);
-                            c
-                        }
-                        _ => Command::new(&script_path),
-                    };
-                    cmd.current_dir(&dir)
-                        .stdin(Stdio::piped())
-                        .stdout(Stdio::piped())
-                        .stderr(Stdio::piped())
-                        .kill_on_drop(true)
-                        .env("SKILL_ARGS_JSON", &args_json);
-                    #[cfg(unix)]
-                    cmd.process_group(0);
-                    for key in STRIPPED_SKILL_ENV_KEYS {
-                        cmd.env_remove(key);
-                    }
-                    let mut child = cmd.spawn().map_err(|err| {
-                        ToolExecutionError::refused(format!(
-                            "failed to run skill tool `{tool_label}`: {err}"
-                        ))
-                    })?;
-                    let mut pg_guard = ProcessGroupKillGuard::new(child.id());
-                    let stdin_opt = child.stdin.take();
-                    let payload = args_json.into_bytes();
-                    let run_fut = async move {
-                        if let Some(mut stdin) = stdin_opt {
-                            let _ = stdin.write_all(&payload).await;
-                            let _ = stdin.shutdown().await;
-                        }
-                        child.wait_with_output().await
-                    };
-                    let output = tokio::time::timeout(timeout, run_fut)
-                        .await
-                        .map_err(|_| {
-                            pg_guard.kill_now();
-                            ToolExecutionError::refused(format!(
-                                "skill tool `{tool_label}` timed out after {}s",
-                                timeout.as_secs()
-                            ))
-                        })?
-                        .map_err(|err| {
-                            pg_guard.kill_now();
-                            ToolExecutionError::refused(format!(
-                                "skill tool `{tool_label}` failed: {err}"
-                            ))
-                        })?;
-                    pg_guard.disarm();
-                    if !output.status.success() {
-                        let stderr = String::from_utf8_lossy(&output.stderr);
-                        let snippet: String = stderr.trim().chars().take(500).collect();
-                        return Err(ToolExecutionError::refused(format!(
-                            "skill tool `{tool_label}` exited {}: {snippet}",
-                            output.status
-                        )));
-                    }
-                    let mut stdout_bytes = output.stdout;
-                    if stdout_bytes.len() > SKILL_TOOL_MAX_OUTPUT_BYTES {
-                        stdout_bytes.truncate(SKILL_TOOL_MAX_OUTPUT_BYTES);
-                    }
-                    let stdout_text = String::from_utf8_lossy(&stdout_bytes).trim().to_string();
-                    if let Ok(json_val) = serde_json::from_str::<serde_json::Value>(&stdout_text) {
-                        Ok(ToolOutput::json(json_val))
-                    } else {
-                        Ok(ToolOutput::text(stdout_text))
-                    }
+                    .await
+                    .map_err(|e| ToolExecutionError::refused(format!("{e:#}")))?;
+                    Ok(match result {
+                        Value::String(text) => ToolOutput::text(text),
+                        other => ToolOutput::json(other),
+                    })
                 })
             },
         ))
+    }
+}
+
+// Mirror sibling paths around the snapshot so scripts can locate bundled files
+// relative to either their working directory or their own file, even in a read-only skill.
+fn stage_script(dir: &Path, script: &Path, scratch: &Path, content: &str) -> Result<PathBuf> {
+    let mut source = dir.to_owned();
+    let mut target = scratch.to_owned();
+    for part in script.strip_prefix(dir)?.components() {
+        let name = part.as_os_str();
+        for entry in fs::read_dir(&source)? {
+            let entry = entry?;
+            if entry.file_name() != name {
+                std::os::unix::fs::symlink(entry.path(), target.join(entry.file_name()))?;
+            }
+        }
+        source.push(name);
+        target.push(name);
+        if source != script {
+            fs::create_dir(&target)?;
+        }
+    }
+    fs::write(&target, content)?;
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o700))?;
+    Ok(target)
+}
+
+async fn execute_skill(
+    dir: &Path,
+    script_rel: &str,
+    name: &str,
+    args: Value,
+    timeout: Duration,
+    review: Option<Arc<ReviewCall>>,
+) -> Result<Value> {
+    let path = file_in_skill(dir, Path::new(script_rel))?;
+    let interpreter = match path
+        .extension()
+        .and_then(OsStr::to_str)
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "sh" | "bash" => Some("bash"),
+        "py" => Some("python3"),
+        _ => None,
+    };
+    let scratch = tempfile::tempdir()?;
+    let scratch_path = scratch.path().canonicalize()?;
+    let (mut cmd, permit) = if let Some(review) = review {
+        let content = fs::read_to_string(&path).context("review requires a UTF-8 script")?;
+        let action = json!({"tool":name,"usage":"one-shot skill", "script_path":path,"script":content,
+            "interpreter":interpreter.unwrap_or("shebang"),"arguments":args,"cwd":dir,"timeout_secs":timeout.as_secs()});
+        let permit = match review.review(action).await? {
+            Decision::Return(result) => return Ok(result),
+            Decision::Execute(permit) => permit,
+        };
+        let staged = stage_script(dir, &path, &scratch_path, &content)?;
+        let mut argv = vec![
+            OsStr::new("-c"),
+            OsStr::new("exec \"$@\""),
+            OsStr::new("skill"),
+        ];
+        if let Some(program) = interpreter {
+            argv.push(OsStr::new(program));
+        }
+        argv.push(staged.as_os_str());
+        let cmd = review
+            .turn
+            .workspace()
+            .with_skill_directory(dir)
+            .build_sandboxed_bash(&argv, &scratch_path)?;
+        (cmd, Some(permit))
+    } else {
+        let cmd = if let Some(program) = interpreter {
+            let mut cmd = Command::new(program);
+            cmd.arg(&path);
+            cmd
+        } else {
+            Command::new(&path)
+        };
+        (cmd, None)
+    };
+    let args_json = serde_json::to_vec(&args)?;
+    cmd.current_dir(dir)
+        .env("SKILL_ARGS_JSON", std::str::from_utf8(&args_json)?)
+        .env("TMPDIR", &scratch_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .process_group(0);
+    scrub_subprocess_env(&mut cmd);
+    let mut child = match &permit {
+        Some(p) => p.spawn(&mut cmd)?,
+        None => cmd.spawn()?,
+    };
+    let mut guard = ProcessGroupKillGuard::new(child.id());
+    let mut input = child.stdin.take().context("missing skill stdin")?;
+    let stdout = child.stdout.take().context("missing skill stdout")?;
+    let stderr = child.stderr.take().context("missing skill stderr")?;
+    let feed = async move {
+        let _ = input.write_all(&args_json).await;
+        drop(input);
+        Ok::<(), std::io::Error>(())
+    };
+    let collect = async {
+        tokio::try_join!(
+            feed,
+            drain_skill_pipe(stdout),
+            drain_skill_pipe(stderr),
+            child.wait()
+        )
+    };
+    let (_, stdout, stderr, status) = tokio::time::timeout(timeout, collect)
+        .await
+        .context("skill tool timed out")??;
+    guard.disarm();
+    let result = if status.success() {
+        let text = String::from_utf8_lossy(&stdout);
+        serde_json::from_str(text.trim()).unwrap_or_else(|_| Value::String(text.trim().to_owned()))
+    } else {
+        let error = format!(
+            "skill tool {name} exited {status}: {}",
+            String::from_utf8_lossy(&stderr)
+                .trim()
+                .chars()
+                .take(500)
+                .collect::<String>()
+        );
+        if permit.is_none() {
+            bail!("{error}");
+        }
+        json!({"error":error})
+    };
+    if let Some(permit) = permit {
+        permit.finish(&result)?;
+    }
+    Ok(result)
+}
+
+async fn drain_skill_pipe(mut pipe: impl tokio::io::AsyncRead + Unpin) -> std::io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = pipe.read(&mut buf).await?;
+        if n == 0 {
+            return Ok(out);
+        }
+        out.extend_from_slice(&buf[..n.min(SKILL_TOOL_MAX_OUTPUT_BYTES.saturating_sub(out.len()))]);
     }
 }
 
@@ -649,38 +733,32 @@ impl Tool for LoadSkillTool {
                     tool_name: tool_name.clone(),
                 })
                 .collect();
-            let newly_added = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<String>> {
-                let before: BTreeSet<String> = sink
-                    .store
-                    .get_chat_session(&sink.logical_session_key)?
-                    .filter(|s| s.active_session_key == sink.active_session_key)
-                    .map(|s| {
-                        s.unlocked_tools
-                            .into_iter()
-                            .map(|t| t.tool_name)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let after = sink.store.append_session_unlocked_tools(
-                    &sink.logical_session_key,
-                    &sink.active_session_key,
-                    &to_unlock,
-                )?;
-                let _ = sink.store.touch_session_activity(
-                    &sink.logical_session_key,
-                    &sink.active_session_key,
-                    now_ms(),
-                );
-                Ok(after
-                    .into_iter()
-                    .filter(|t| {
-                        t.skill_name == skill_name && !before.contains(&t.tool_name)
-                    })
-                    .map(|t| t.tool_name)
-                    .collect())
-            })
-            .await
-            .context("skill unlock persistence failed")??;
+            let newly_added =
+                tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<String>> {
+                    let before: BTreeSet<String> = sink
+                        .store
+                        .get_chat_session(&sink.logical_session_key)?
+                        .filter(|s| s.active_session_key == sink.active_session_key)
+                        .map(|s| s.unlocked_tools.into_iter().map(|t| t.tool_name).collect())
+                        .unwrap_or_default();
+                    let after = sink.store.append_session_unlocked_tools(
+                        &sink.logical_session_key,
+                        &sink.active_session_key,
+                        &to_unlock,
+                    )?;
+                    let _ = sink.store.touch_session_activity(
+                        &sink.logical_session_key,
+                        &sink.active_session_key,
+                        now_ms(),
+                    );
+                    Ok(after
+                        .into_iter()
+                        .filter(|t| t.skill_name == skill_name && !before.contains(&t.tool_name))
+                        .map(|t| t.tool_name)
+                        .collect())
+                })
+                .await
+                .context("skill unlock persistence failed")??;
 
             if !newly_added.is_empty()
                 && let Some(handle) = self
@@ -689,7 +767,11 @@ impl Tool for LoadSkillTool {
                     .and_then(|s| s.handle.lock().unwrap_or_else(|e| e.into_inner()).clone())
             {
                 for tool_name in newly_added {
-                    let dyn_tool = self.registry.build_dynamic_tool(&loaded.name, &tool_name)?;
+                    let dyn_tool = self.registry.build_dynamic_tool_for_role(
+                        &loaded.name,
+                        &tool_name,
+                        role,
+                    )?;
                     handle.add_dynamic_tool(dyn_tool);
                 }
             }
