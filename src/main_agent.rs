@@ -1,3 +1,4 @@
+mod chat_commands;
 mod history;
 mod models;
 mod turn;
@@ -18,7 +19,8 @@ use tracing::{error, warn};
 
 use crate::cal_client::CalClient;
 use crate::channels::controls::{
-    handle_control_command, is_local_command, resolve_session_reasoning, split_command,
+    handle_control_command, is_local_command, private_command, resolve_session_reasoning,
+    split_command,
 };
 use crate::channels::{CardRouter, Channel, ChannelRegistry};
 use crate::config::AgentConfig;
@@ -117,6 +119,7 @@ pub struct MainAgent {
     cal: CalClient,
     models: ModelRegistry,
     primary_availability: PrimaryAvailability,
+    alias_availability: HashMap<String, PrimaryAvailability>,
     subagents: Arc<SubagentRuntime>,
     channels: ChannelRegistry,
     card_router: Arc<CardRouter>,
@@ -190,6 +193,10 @@ impl MainAgent {
             Arc::clone(&workspace),
         )
         .expect("initialize fallback HookRunner");
+        let alias_availability = models
+            .foreground_aliases()
+            .map(|alias| (alias.to_string(), PrimaryAvailability::default()))
+            .collect();
         Self {
             cfg,
             store,
@@ -197,6 +204,7 @@ impl MainAgent {
             cal,
             models,
             primary_availability: PrimaryAvailability::default(),
+            alias_availability,
             subagents,
             channels,
             card_router,
@@ -361,8 +369,27 @@ impl MainAgent {
                         .map(|id| self.store.has_telegram_files(id))
                         .transpose()?
                         .unwrap_or(false);
-                if !has_media && is_local_command(split_command(&text).0) {
-                    let result = handle_control_command(
+                let (name, args) = split_command(&text);
+                let control = if let Some(spec) = private_command(name) {
+                    let verified = match inbound_update_id {
+                        Some(id) if channel == "telegram" && ch.name() == "telegram" => self
+                            .store
+                            .is_private_telegram_command(id, &chat_id, &user_id, &text)?,
+                        _ => false,
+                    };
+                    if !verified {
+                        if let Some(id) = inbound_update_id {
+                            self.store
+                                .mark_inbound_update_status(&channel, id, "failed")?;
+                        }
+                        return Ok(());
+                    }
+                    Some(
+                        self.handle_telegram_command(&chat_id, spec, args, inbound_update_id)
+                            .await,
+                    )
+                } else if !has_media && is_local_command(name) {
+                    Some(handle_control_command(
                         &self.store,
                         &self.models,
                         self.subagents.skills(),
@@ -370,7 +397,11 @@ impl MainAgent {
                         &chat_id,
                         &text,
                         inbound_update_id,
-                    );
+                    ))
+                } else {
+                    None
+                };
+                if let Some(result) = control {
                     let did = match result {
                         Ok(did) => did,
                         Err(err) => {
@@ -656,7 +687,7 @@ impl MainAgent {
                         current.title
                     )
                 };
-                primary.send_text(&chat_id, &message).await?;
+                primary.send_proactive_text(&chat_id, &message).await?;
                 self.store
                     .mark_reminder_sent(claim_key, reminder.version, trigger)?;
             }
@@ -721,7 +752,7 @@ impl MainAgent {
                         "⏰ {lead_minutes} 分钟后开始：{}\n🕒 {start_str}{loc_part}",
                         event.title
                     );
-                    primary.send_text(&chat_id, &msg).await?;
+                    primary.send_proactive_text(&chat_id, &msg).await?;
                     // CRASH SAFETY (`P1-5`): Mark reminder `'sent'` ONLY after channel delivery succeeded!
                     self.store
                         .mark_reminder_sent(&claim_key, event.version, trigger_at_ms)?;
@@ -825,10 +856,12 @@ impl MainAgent {
                     }
                     return self.store.mark_outbound_delivery_sent(id);
                 }
-                ch.send_outbox_text(&chat_id, &reply.text, id).await?;
                 if let Some(receipt) = &reply.briefing {
+                    ch.send_proactive_outbox_text(&chat_id, &reply.text, id)
+                        .await?;
                     self.store.finish_briefing_delivery(id, receipt)?;
                 } else {
+                    ch.send_outbox_text(&chat_id, &reply.text, id).await?;
                     self.store.mark_outbound_delivery_sent(id)?;
                 }
             }
@@ -912,6 +945,7 @@ impl MainAgent {
             &chat_id,
             &untrusted_payload,
             instruction,
+            false,
         )
         .await?;
 
@@ -932,6 +966,17 @@ impl MainAgent {
         channel: Option<&str>,
         chat_id: Option<&str>,
         payload: WorkerHandoffPayload,
+    ) -> Result<()> {
+        self.deliver_worker_handoff_with_urgency(channel, chat_id, payload, false)
+            .await
+    }
+
+    pub(crate) async fn deliver_worker_handoff_with_urgency(
+        &self,
+        channel: Option<&str>,
+        chat_id: Option<&str>,
+        payload: WorkerHandoffPayload,
+        urgent: bool,
     ) -> Result<()> {
         let ch = self.channels.resolve(channel);
         anyhow::ensure!(
@@ -1000,7 +1045,11 @@ impl MainAgent {
         };
         if !progress.text_sent {
             if !progress.text.is_empty() {
-                ch.send_text(&target_chat, &progress.text).await?;
+                if urgent {
+                    ch.send_text(&target_chat, &progress.text).await?;
+                } else {
+                    ch.send_proactive_text(&target_chat, &progress.text).await?;
+                }
             }
             progress.text_sent = true;
             if let Some(ref k) = progress_key {
@@ -1062,6 +1111,7 @@ impl MainAgent {
             &chat_id,
             &untrusted_data,
             "请把这次巡检发现的急事、新日程提案或已确认日程变更用自然简短的人话转告 aumn（新提案与已确认日程变更的确认按钮卡紧跟着会自动发出，只需一句话交代来源和要点）。",
+            !payload.urgent_alerts.is_empty(),
         ).await?;
 
         let mut delivery_error = None;
@@ -1079,7 +1129,13 @@ impl MainAgent {
             let dedup_key = format!("{run_id}:conflict:{idx}");
             if let Err(err) = self
                 .card_router
-                .send_conflict_update_card(ch.as_ref(), &chat_id, &dedup_key, conflict)
+                .send_conflict_update_card_with_notification(
+                    ch.as_ref(),
+                    &chat_id,
+                    &dedup_key,
+                    conflict,
+                    true,
+                )
                 .await
             {
                 if http_status(&err).is_some_and(|s| matches!(s.as_u16(), 404 | 410)) {
@@ -1107,6 +1163,7 @@ impl MainAgent {
         chat_id: &str,
         untrusted: &str,
         instruction: &str,
+        urgent: bool,
     ) -> Result<()> {
         let logical_key = format!("{}:{chat_id}", ch.name());
         let session_key = self.store.current_active_session_key(&logical_key)?;
@@ -1115,7 +1172,11 @@ impl MainAgent {
                 .render_background_report(&session_key, untrusted, instruction)
                 .await?;
             if !text.is_empty() {
-                ch.send_text(chat_id, &text).await?;
+                if urgent {
+                    ch.send_text(chat_id, &text).await?;
+                } else {
+                    ch.send_proactive_text(chat_id, &text).await?;
+                }
             }
             return Ok(());
         };
@@ -1128,7 +1189,11 @@ impl MainAgent {
             }
         };
         if !sent && !text.is_empty() {
-            ch.send_outbox_text(chat_id, &text, id).await?;
+            if urgent {
+                ch.send_outbox_text(chat_id, &text, id).await?;
+            } else {
+                ch.send_proactive_outbox_text(chat_id, &text, id).await?;
+            }
             self.store.mark_outbox_report_text_sent(id)?;
         }
         Ok(())
@@ -1169,6 +1234,13 @@ impl MainAgent {
         Ok(turn.reply)
     }
 
+    fn turn_models(&self, alias: Option<&str>) -> Result<TurnModels<'_>> {
+        let availability = alias
+            .and_then(|name| self.alias_availability.get(name))
+            .unwrap_or(&self.primary_availability);
+        TurnModels::new(&self.models, availability, alias)
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn converse_user_turn_inner(
         &self,
@@ -1204,7 +1276,18 @@ impl MainAgent {
                 .resolve_or_rotate_session(session_key, session_now, effective_idle_ms)?;
         let active_key = session.active_session_key.clone();
 
-        let mut models = TurnModels::new(&self.models, &self.primary_availability)?;
+        let chat_ref = origin_chat_id.as_deref().unwrap_or_else(|| {
+            session_key
+                .split_once(':')
+                .map_or(session_key, |(_, id)| id)
+        });
+        let alias = if channel_name == "telegram" {
+            self.store.telegram_model_override(chat_ref)?
+        } else {
+            None
+        };
+        let alias = alias.as_deref();
+        let mut models = self.turn_models(alias)?;
         let checkpoint = match inbound {
             Some((channel, id)) => self.store.inbound_checkpoint(channel, id)?,
             None => None,
@@ -1239,13 +1322,13 @@ impl MainAgent {
             .await?
         };
         let model = models.builder_model();
-        let chat_ref = origin_chat_id.as_deref().unwrap_or_else(|| {
-            session_key
-                .split_once(':')
-                .map_or(session_key, |(_, id)| id)
-        });
-        let reasoning =
-            resolve_session_reasoning(&self.store, &self.models, channel_name, chat_ref, model)?;
+        let reasoning = resolve_session_reasoning(
+            &self.store,
+            channel_name,
+            chat_ref,
+            model,
+            self.models.foreground_reasoning(alias),
+        )?;
         // Keep `preamble` (and registered tool schemas) 100% static across turns so provider
         // prefix KV-caching hits across `preamble + tools + prior history`!
         let mut preamble = self
@@ -1271,7 +1354,7 @@ impl MainAgent {
         let mut builder = AgentBuilder::new(model.clone())
             .name("aumn-main-assistant")
             .preamble(preamble)
-            .temperature(self.cfg.models.main.temperature)
+            .temperature(self.models.foreground_route(alias).temperature)
             .on_unsupported(OnUnsupported::Ignore)
             .default_max_turns(max_turns);
         if let Some(carryover) = &session.carryover_summary {
@@ -1396,7 +1479,7 @@ impl MainAgent {
                 if let Some(("telegram", id)) = inbound
                     && channel_impl.name() == "telegram"
                     && channel_impl.is_enabled()
-                    && let Err(err) = self.queue_telegram_model_switch(id, using_fallback)
+                    && let Err(err) = self.queue_telegram_model_switch(id, using_fallback, alias)
                 {
                     warn!(%err, "could not queue Telegram model switch notification");
                 }
@@ -1418,7 +1501,12 @@ impl MainAgent {
         Ok((active_key, turn))
     }
 
-    fn queue_telegram_model_switch(&self, update_id: i64, using_fallback: bool) -> Result<()> {
+    fn queue_telegram_model_switch(
+        &self,
+        update_id: i64,
+        using_fallback: bool,
+        alias: Option<&str>,
+    ) -> Result<()> {
         let route = if using_fallback {
             self.cfg
                 .models
@@ -1426,12 +1514,14 @@ impl MainAgent {
                 .as_ref()
                 .context("fallback route was not configured")?
         } else {
-            &self.cfg.models.main
+            self.models.foreground_route(alias)
         };
-        if let Some(delivery_id) =
-            self.store
-                .queue_telegram_model_switch(update_id, using_fallback, &route.model)?
-        {
+        if let Some(delivery_id) = self.store.queue_telegram_model_switch(
+            update_id,
+            using_fallback,
+            &route.provider,
+            &route.model,
+        )? {
             self.store
                 .enqueue_wakeup_event(&NewWakeupEvent::outbox_delivery(&delivery_id, None))?;
         }

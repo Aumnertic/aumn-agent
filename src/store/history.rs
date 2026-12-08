@@ -1,5 +1,5 @@
 use anyhow::Result;
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use super::{Store, model_chat_message_text};
 
@@ -19,7 +19,13 @@ pub(crate) struct HistoryMessage {
 pub(crate) struct CompactionBatch {
     pub through_rowid: i64,
     pub excerpts: String,
-    pub more: bool,
+    pub cutoff: i64,
+}
+
+pub(crate) struct PreparedHistorySummary {
+    pub previous: Option<i64>,
+    pub through_rowid: i64,
+    pub text: String,
 }
 
 pub(crate) struct ChatHistory {
@@ -29,7 +35,12 @@ pub(crate) struct ChatHistory {
 }
 
 impl Store {
-    pub(crate) fn chat_history(&self, session_key: &str, limit: usize) -> Result<ChatHistory> {
+    pub(crate) fn chat_history(
+        &self,
+        session_key: &str,
+        limit: usize,
+        force: bool,
+    ) -> Result<ChatHistory> {
         let conn = self.lock();
         let summary = conn
             .query_row(
@@ -69,7 +80,7 @@ impl Store {
             )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         recent.reverse();
-        if recent.len() < budget {
+        if recent.is_empty() || (!force && recent.len() < budget) {
             return Ok(ChatHistory {
                 summary,
                 recent,
@@ -78,7 +89,9 @@ impl Store {
         }
 
         // Leave room for more conversation, keeping the newest part verbatim.
-        let keep = limit.div_ceil(2).min(recent.len() - 1);
+        let keep = if force { recent.len() } else { limit }
+            .div_ceil(2)
+            .min(recent.len() - 1);
         let mut split = recent.len() - keep;
         if let Some(next_user) = recent[split..]
             .iter()
@@ -89,6 +102,33 @@ impl Store {
         let cutoff = recent[split - 1].rowid;
         recent.drain(..split);
 
+        Ok(ChatHistory {
+            summary,
+            recent,
+            compaction: Some(Self::compaction_batch_in(
+                &conn,
+                session_key,
+                start,
+                cutoff,
+            )?),
+        })
+    }
+
+    pub(crate) fn compaction_batch(
+        &self,
+        session_key: &str,
+        start: i64,
+        cutoff: i64,
+    ) -> Result<CompactionBatch> {
+        Self::compaction_batch_in(&self.lock(), session_key, start, cutoff)
+    }
+
+    fn compaction_batch_in(
+        conn: &Connection,
+        session_key: &str,
+        start: i64,
+        cutoff: i64,
+    ) -> Result<CompactionBatch> {
         let mut stmt = conn.prepare(
             "SELECT rowid, role, content_json FROM chat_messages
              WHERE session_key=?1 AND rowid>?2 AND rowid<=?3
@@ -114,15 +154,22 @@ impl Store {
             through_rowid = rowid;
             excerpts.push_str(&line);
         }
-        Ok(ChatHistory {
-            summary,
-            recent,
-            compaction: Some(CompactionBatch {
-                through_rowid,
-                excerpts,
-                more: through_rowid < cutoff,
-            }),
+        Ok(CompactionBatch {
+            through_rowid,
+            excerpts,
+            cutoff,
         })
+    }
+
+    pub(crate) fn history_usage(&self, session_key: &str) -> Result<(i64, i64, bool)> {
+        Ok(self.lock().query_row(
+            "SELECT COUNT(*), COUNT(*) FILTER(WHERE rowid > COALESCE((
+                 SELECT through_rowid FROM chat_history_compactions WHERE session_key=?1
+             ), 0)), EXISTS(SELECT 1 FROM chat_history_compactions WHERE session_key=?1)
+             FROM chat_messages WHERE session_key=?1 AND role IN ('user', 'assistant', 'background_summary')",
+            [session_key],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?)
     }
 
     pub(crate) fn save_history_summary(
@@ -132,8 +179,17 @@ impl Store {
         through_rowid: i64,
         summary: &str,
     ) -> Result<bool> {
+        Self::save_history_summary_in(&self.lock(), session_key, previous, through_rowid, summary)
+    }
+
+    pub(super) fn save_history_summary_in(
+        conn: &Connection,
+        session_key: &str,
+        previous: Option<i64>,
+        through_rowid: i64,
+        summary: &str,
+    ) -> Result<bool> {
         // Compare-and-swap so concurrent turns cannot replace a newer summary or skip a batch.
-        let conn = self.lock();
         let changed = if let Some(previous) = previous {
             conn.execute(
                 "UPDATE chat_history_compactions SET through_rowid=?3, summary=?4

@@ -13,7 +13,7 @@ use crate::mailbox::{MainEvent, MainMailbox};
 use crate::main_agent::MainAgent;
 use crate::patrol::is_minute_in_window;
 use crate::store::{
-    NewWakeupEvent, PRIORITY_OUTBOX, PRIORITY_TIMER_TASK, PRIORITY_USER_CHAT,
+    NewWakeupEvent, PRIORITY_OUTBOX, PRIORITY_TIMER_TASK, PRIORITY_URGENT_HOOK, PRIORITY_USER_CHAT,
     PRIORITY_WORKER_HANDOFF, Store, WakeupEventRecord, now_ms,
 };
 
@@ -24,6 +24,14 @@ pub struct WakeupUserChatPayload {
     pub user_id: String,
     pub text: String,
     pub inbound_update_id: Option<i64>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredWorkerHandoff {
+    #[serde(flatten)]
+    handoff: WorkerHandoffPayload,
+    #[serde(default)]
+    urgent: bool,
 }
 
 /// Muse-style persistent event-driven dispatcher:
@@ -340,7 +348,10 @@ impl WakeupDispatcher {
                         chat_id,
                         coalesce_key: None,
                         respect_quiet: false,
-                        payload_json: serde_json::to_string(&handoff)?,
+                        payload_json: serde_json::to_string(&StoredWorkerHandoff {
+                            handoff,
+                            urgent: record.priority >= PRIORITY_URGENT_HOOK,
+                        })?,
                         debounce_ms: 0,
                         max_coalesce_ms: 0,
                         available_at_ms: None,
@@ -349,7 +360,8 @@ impl WakeupDispatcher {
                 Ok(())
             }
             "worker_handoff" => {
-                let handoff: WorkerHandoffPayload = serde_json::from_str(&record.payload_json)?;
+                let StoredWorkerHandoff { handoff, urgent } =
+                    serde_json::from_str(&record.payload_json)?;
                 let (mut channel, mut chat_id) = (record.channel.clone(), record.chat_id.clone());
                 if (channel.is_none() || chat_id.is_none())
                     && let Ok(Some(hook)) = self.store.get_hook(&handoff.hook_name)
@@ -362,7 +374,12 @@ impl WakeupDispatcher {
                     }
                 }
                 self.main_agent
-                    .deliver_worker_handoff(channel.as_deref(), chat_id.as_deref(), handoff)
+                    .deliver_worker_handoff_with_urgency(
+                        channel.as_deref(),
+                        chat_id.as_deref(),
+                        handoff,
+                        urgent || record.priority >= PRIORITY_URGENT_HOOK,
+                    )
                     .await
             }
             "outbox_delivery" => {

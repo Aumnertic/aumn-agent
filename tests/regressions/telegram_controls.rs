@@ -1,5 +1,9 @@
 use super::*;
 use aumn_agent::channels::telegram::confirm_pairing;
+use aumn_agent::mailbox::{PatrolEscalationPayload, SubagentOutcome, UrgentAlertItem};
+use aumn_agent::store::SubagentTaskRecord;
+use axum::extract::OriginalUri;
+use rusqlite::OptionalExtension;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Notify;
 
@@ -8,8 +12,13 @@ struct TelegramMock {
     updates: Arc<Mutex<Vec<Value>>>,
     requests: Arc<Mutex<Vec<(String, Value)>>>,
     model_requests: Arc<Mutex<Vec<Value>>>,
+    models_called: Arc<Mutex<Vec<String>>>,
+    failing_model: Arc<Mutex<Option<String>>>,
+    calendar_requests: Arc<Mutex<Vec<(String, HashMap<String, String>)>>>,
+    calendar_responses: Arc<Mutex<HashMap<String, (StatusCode, Value)>>>,
     release_model: Arc<Notify>,
     fail_pair_delivery: Arc<AtomicBool>,
+    fail_new_delivery: Arc<AtomicBool>,
 }
 
 impl TelegramMock {
@@ -17,6 +26,8 @@ impl TelegramMock {
         let app = Router::new()
             .route("/botfake_token/{method}", post(bot_api))
             .route("/v1beta/models/{model}", post(model_api))
+            .route("/v1/events", get(calendar_api))
+            .route("/v1/todos", get(calendar_api))
             .with_state(self.clone());
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let base = format!("http://{}", listener.local_addr()?);
@@ -25,14 +36,15 @@ impl TelegramMock {
     }
 
     fn message(&self, id: i64, chat: i64, user: i64, kind: &str, text: &str) {
+        self.update(id, chat, kind, json!({"from": {"id": user}, "text": text}));
+    }
+
+    fn update(&self, id: i64, chat: i64, kind: &str, mut message: Value) {
+        message["message_id"] = json!(id);
+        message["chat"] = json!({"id": chat, "type": kind});
         self.updates.lock().unwrap().push(json!({
             "update_id": id,
-            "message": {
-                "message_id": id,
-                "chat": {"id": chat, "type": kind},
-                "from": {"id": user},
-                "text": text
-            }
+            "message": message,
         }));
     }
 
@@ -80,14 +92,24 @@ async fn bot_api(
         && body["text"]
             .as_str()
             .is_some_and(|text| text.starts_with("配对码 "));
+    let new_message = method == "sendMessage"
+        && body["text"]
+            .as_str()
+            .is_some_and(|text| text.starts_with("已归档当前会话"));
     mock.requests.lock().unwrap().push((method, body));
-    if pair_message && mock.fail_pair_delivery.swap(false, Ordering::SeqCst) {
+    if (pair_message && mock.fail_pair_delivery.swap(false, Ordering::SeqCst))
+        || (new_message && mock.fail_new_delivery.swap(false, Ordering::SeqCst))
+    {
         return (StatusCode::TOO_MANY_REQUESTS, Json(json!({"ok": false}))).into_response();
     }
     Json(json!({"ok": true, "result": result})).into_response()
 }
 
-async fn model_api(State(mock): State<TelegramMock>, Json(body): Json<Value>) -> Json<Value> {
+async fn model_api(
+    State(mock): State<TelegramMock>,
+    AxumPath(model): AxumPath<String>,
+    Json(body): Json<Value>,
+) -> impl IntoResponse {
     let input = body["contents"]
         .as_array()
         .unwrap()
@@ -95,12 +117,43 @@ async fn model_api(State(mock): State<TelegramMock>, Json(body): Json<Value>) ->
         .unwrap()
         .to_string();
     mock.model_requests.lock().unwrap().push(body);
+    mock.models_called.lock().unwrap().push(model.clone());
+    if input.contains("fail-compaction-batch")
+        || mock
+            .failing_model
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|name| model.starts_with(name))
+    {
+        return (StatusCode::SERVICE_UNAVAILABLE, "fixture model failure").into_response();
+    }
     if input.contains("model-wait") {
         mock.release_model.notified().await;
     }
     Json(
         json!({"candidates":[{"content":{"role":"model","parts":[{"text":"模型回复"}]},"finishReason":"STOP"}]}),
-    )
+    ).into_response()
+}
+
+async fn calendar_api(
+    State(mock): State<TelegramMock>,
+    OriginalUri(uri): OriginalUri,
+    Query(params): Query<HashMap<String, String>>,
+) -> impl IntoResponse {
+    let path = uri.path().to_owned();
+    mock.calendar_requests
+        .lock()
+        .unwrap()
+        .push((path.clone(), params));
+    let (status, response) = mock
+        .calendar_responses
+        .lock()
+        .unwrap()
+        .get(&path)
+        .cloned()
+        .unwrap_or_else(|| (StatusCode::OK, json!({"events":[], "todos":[]})));
+    (status, Json(response))
 }
 
 async fn wait_until(mut ready: impl FnMut() -> bool, seconds: u64) -> Result<()> {
@@ -110,6 +163,565 @@ async fn wait_until(mut ready: impl FnMut() -> bool, seconds: u64) -> Result<()>
         }
     })
     .await?;
+    Ok(())
+}
+
+struct SlashFixture {
+    mock: TelegramMock,
+    cfg: AgentConfig,
+    store: Store,
+    _tmp: TempDir,
+}
+
+impl SlashFixture {
+    async fn new() -> Result<Self> {
+        let mock = TelegramMock::default();
+        let base = mock.start().await?;
+        let tmp = TempDir::new()?;
+        let mut cfg = make_cfg(&tmp, &base)?;
+        cfg.cal.uds_path = None;
+        cfg.channels.telegram = TelegramConfig {
+            bot_token: Some("fake_token".into()),
+            api_base_url: base,
+            allowed_user_ids: vec![777],
+            default_chat_id: "10001".into(),
+            ..TelegramConfig::default()
+        };
+        let store = Store::open(&cfg.db_path)?;
+        Ok(Self {
+            mock,
+            cfg,
+            store,
+            _tmp: tmp,
+        })
+    }
+
+    fn run(&self) -> Result<SlashRuntime> {
+        let tg = Arc::new(TelegramChannel::new(
+            self.cfg.channels.telegram.clone(),
+            self.store.clone(),
+        ));
+        let router = Arc::new(CardRouter::new(
+            self.store.clone(),
+            CalClient::new(&self.cfg.cal)?,
+            &self.cfg.timezone,
+        ));
+        let (tx, rx) = MainMailbox::channel(16);
+        let main = Arc::new(build_main(&self.cfg, self.store.clone(), tg.clone(), &tx));
+        let shutdown = CancellationToken::new();
+        let poller = tokio::spawn(tg.run_inbound_loop(tx.clone(), router, shutdown.clone()));
+        let agent = {
+            let main = main.clone();
+            let stop = shutdown.clone();
+            tokio::spawn(async move { main.run_serial_loop(rx, stop).await })
+        };
+        Ok(SlashRuntime {
+            main,
+            tx,
+            poller,
+            agent,
+            _stop: shutdown.drop_guard(),
+        })
+    }
+
+    fn send(&self, id: i64, chat: i64, text: &str) {
+        self.mock.message(id, chat, 777, "private", text);
+    }
+
+    async fn reply(&self, id: i64) -> Result<String> {
+        let outbox = format!("outbox_reply_telegram_{id}");
+        wait_until(|| self.store.is_outbox_sent(&outbox).unwrap(), 5)
+            .await
+            .with_context(|| format!("waiting for update {id}"))?;
+        self.outbox_text(id)?.context("command reply missing")
+    }
+
+    fn outbox_text(&self, id: i64) -> Result<Option<String>> {
+        let db = rusqlite::Connection::open(&self.cfg.db_path)?;
+        Ok(db.query_row(
+            "SELECT json_extract(payload_json, '$.text') FROM outbound_deliveries WHERE delivery_id=?1",
+            [format!("outbox_reply_telegram_{id}")],
+            |row| row.get(0),
+        ).optional()?)
+    }
+}
+
+struct SlashRuntime {
+    main: Arc<MainAgent>,
+    tx: MailboxSender,
+    poller: tokio::task::JoinHandle<Result<()>>,
+    agent: tokio::task::JoinHandle<Result<()>>,
+    _stop: tokio_util::sync::DropGuard,
+}
+
+impl SlashRuntime {
+    async fn stop(self) -> Result<()> {
+        drop(self._stop);
+        self.poller.await??;
+        self.agent.await??;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn slash_commands_serialize_chat_changes_and_reject_unproved_updates_across_replay()
+-> Result<()> {
+    let mut fixture = SlashFixture::new().await?;
+    fixture
+        .store
+        .append_chat_message("telegram:10001", "user", "archived-only", None, None)?;
+    fixture.store.append_chat_message(
+        "telegram:20002",
+        "user",
+        "different-chat-only",
+        None,
+        None,
+    )?;
+    // A database from before the private provenance column could contain this update.
+    fixture
+        .store
+        .enqueue_inbound_update(&inbound(1, "message", "/clear@aumn_test_bot"))?;
+    fixture.mock.fail_new_delivery.store(true, Ordering::SeqCst);
+    let runtime = fixture.run()?;
+    fixture.send(2, 10001, "/new extra");
+    fixture.mock.message(3, -100, 777, "supergroup", "/clear");
+    fixture.mock.message(4, 10001, 999, "private", "/clear");
+    fixture.send(5, 10001, "/clear@other_bot");
+    fixture.mock.update(
+        6,
+        10001,
+        "private",
+        json!({"from":{"id":777,"is_bot":true},"text":"/clear"}),
+    );
+    fixture.mock.update(
+        7,
+        10001,
+        "private",
+        json!({"from":{"id":777},"text":"/clear","forward_origin":{}}),
+    );
+    fixture.mock.update(
+        8,
+        -100,
+        "group",
+        json!({"from":{"id":777},"caption":"/clear","photo":[{"file_id":"fixture-photo"}]}),
+    );
+    fixture.send(9, 10001, "/new@Aumn_Test_Bot");
+    fixture.send(10, 10001, "input-after-new");
+    fixture.send(11, 10001, "/clear");
+    fixture.send(12, 10001, "input-after-clear");
+    fixture.send(13, 20002, "separate-chat-input");
+
+    assert_eq!(fixture.reply(2).await?, "用法 /new");
+    assert!(fixture.reply(11).await?.contains("不可撤销"));
+    fixture.reply(12).await?;
+    fixture.reply(13).await?;
+    assert!(fixture.store.is_outbox_pending("outbox_reply_telegram_9")?);
+    for id in [1, 3, 4, 5, 6, 7, 8] {
+        assert!(fixture.outbox_text(id)?.is_none());
+        assert!(!fixture.store.is_inbound_update_pending("telegram", id)?);
+    }
+    let prompts = fixture
+        .mock
+        .model_requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>();
+    assert_eq!(prompts.len(), 3);
+    let after_new = prompts
+        .iter()
+        .find(|text| text.contains("input-after-new"))
+        .unwrap();
+    assert!(!after_new.contains("archived-only"));
+    let after_clear = prompts
+        .iter()
+        .find(|text| text.contains("input-after-clear"))
+        .unwrap();
+    assert!(!after_clear.contains("input-after-new") && !after_clear.contains("archived-only"));
+    let other = prompts
+        .iter()
+        .find(|text| text.contains("separate-chat-input"))
+        .unwrap();
+    assert!(other.contains("different-chat-only"));
+    assert_eq!(
+        fixture.store.current_active_session_key("telegram:10001")?,
+        "telegram:10001#s2"
+    );
+    assert_eq!(
+        fixture.store.current_active_session_key("telegram:20002")?,
+        "telegram:20002"
+    );
+
+    runtime.stop().await?;
+    fixture.store = Store::open(&fixture.cfg.db_path)?;
+    fixture.store.set_kv("telegram.update_offset", "0")?;
+    let runtime = fixture.run()?;
+    assert_eq!(runtime.main.recover_pending_outbox(&runtime.tx).await?, 1);
+    fixture.send(14, 10001, "/status");
+    assert!(fixture.reply(14).await?.contains("会话 #2"));
+    fixture.reply(9).await?;
+    let messages = fixture.mock.calls("sendMessage");
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|body| body["text"].as_str().unwrap().starts_with("已归档当前会话"))
+            .count(),
+        2
+    );
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|body| body["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("已清除当前上下文"))
+            .count(),
+        1
+    );
+    assert_eq!(fixture.mock.model_requests.lock().unwrap().len(), 3);
+    runtime.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn slash_compact_stages_all_summary_batches_before_replacing_history() -> Result<()> {
+    let fixture = SlashFixture::new().await?;
+    for n in 0..6 {
+        let role = if n % 2 == 0 { "user" } else { "assistant" };
+        fixture.store.append_chat_message(
+            "telegram:10001",
+            role,
+            &format!("original-{n}"),
+            None,
+            None,
+        )?;
+    }
+    let runtime = fixture.run()?;
+    fixture.send(1, 10001, "/compact extra");
+    assert_eq!(fixture.reply(1).await?, "用法 /compact");
+    assert!(fixture.mock.model_requests.lock().unwrap().is_empty());
+    fixture.send(2, 10001, "/compact");
+    assert!(fixture.reply(2).await?.contains("已压缩"));
+    let raw_db = rusqlite::Connection::open(&fixture.cfg.db_path)?;
+    let summary = || {
+        raw_db.query_row("SELECT through_rowid, summary FROM chat_history_compactions WHERE session_key='telegram:10001'", [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+    };
+    let previous = summary()?;
+    assert!(previous.1.contains("模型回复"));
+    assert_eq!(fixture.store.raw_session_roles("telegram:10001")?.len(), 6);
+    let requests = fixture.mock.model_requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].to_string().contains("待压缩的旧消息"));
+    assert!(requests[0].get("tools").is_none());
+
+    for n in 0..28 {
+        let marker = if n == 7 {
+            "fail-compaction-batch"
+        } else {
+            "future"
+        };
+        fixture.store.append_chat_message(
+            "telegram:10001",
+            "user",
+            &format!("{marker} {}", "甲".repeat(900)),
+            None,
+            None,
+        )?;
+    }
+    fixture.send(3, 10001, "/compact");
+    assert!(fixture.reply(3).await?.contains("已保留原上下文"));
+    assert_eq!(summary()?, previous);
+    assert_eq!(fixture.store.raw_session_roles("telegram:10001")?.len(), 34);
+    let requests = fixture.mock.model_requests.lock().unwrap().clone();
+    assert!(requests.len() >= 3);
+    assert!(!requests[1].to_string().contains("fail-compaction-batch"));
+    assert!(requests[2].to_string().contains("fail-compaction-batch"));
+    runtime.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn slash_model_routes_one_chat_without_affecting_default_failover_state() -> Result<()> {
+    let mut fixture = SlashFixture::new().await?;
+    let mut primary_alias = fixture.cfg.models.main.clone();
+    primary_alias.model = "gemini-3.8-pro".into();
+    let mut fallback = fixture.cfg.models.main.clone();
+    fallback.model = "gemini-3.8-flash-lite".into();
+    fixture
+        .cfg
+        .models
+        .aliases
+        .insert("careful".into(), primary_alias);
+    fixture.cfg.models.main_fallback = Some(fallback);
+    let runtime = fixture.run()?;
+    fixture.send(1, 10001, "/model");
+    let initial = fixture.reply(1).await?;
+    assert!(initial.contains("可用别名 careful") && initial.contains("暂无实际路由记录"));
+    fixture.send(2, 10001, "/model careful");
+    assert!(fixture.reply(2).await?.contains("首选 careful"));
+    fixture.send(3, 10001, "/model unknown");
+    assert!(fixture.reply(3).await?.contains("没有这个模型别名"));
+    assert!(fixture.mock.models_called.lock().unwrap().is_empty());
+
+    fixture.send(4, 10001, "first override");
+    fixture.reply(4).await?;
+    fixture.send(5, 10001, "/status");
+    assert!(
+        fixture
+            .reply(5)
+            .await?
+            .contains("最近实际路由 gemini / gemini-3.8-pro（首选）")
+    );
+    *fixture.mock.failing_model.lock().unwrap() = Some("gemini-3.8-pro".into());
+    fixture.send(6, 10001, "override with unavailable primary");
+    fixture.reply(6).await?;
+    fixture.send(7, 10001, "/status");
+    let status = fixture.reply(7).await?;
+    assert!(status.contains("配置主模型 gemini / gemini-3.8-flash\n"));
+    assert!(status.contains("本聊天首选 careful"));
+    assert!(status.contains("最近实际路由 gemini / gemini-3.8-flash-lite（备用）"));
+    assert!(status.contains("会话共 4 条"));
+
+    fixture.send(8, 20002, "different chat with its own primary");
+    fixture.reply(8).await?;
+    fixture.send(9, 10001, "/model default");
+    assert!(fixture.reply(9).await?.contains("后续回合将使用默认主模型"));
+    fixture.send(10, 10001, "default restored");
+    fixture.reply(10).await?;
+    let called = fixture
+        .mock
+        .models_called
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|model| model.split(':').next().unwrap().to_owned())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        called,
+        [
+            "gemini-3.8-pro",
+            "gemini-3.8-pro",
+            "gemini-3.8-flash-lite",
+            "gemini-3.8-flash",
+            "gemini-3.8-flash"
+        ]
+    );
+    runtime.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn slash_dnd_isolates_chats_and_preserves_urgent_and_command_notifications() -> Result<()> {
+    let fixture = SlashFixture::new().await?;
+    let runtime = fixture.run()?;
+    fixture.send(1, 10001, "/mute on 2h");
+    assert!(fixture.reply(1).await?.contains("主动通知静音至"));
+    let until = fixture.store.get_kv("telegram.dnd_until:10001")?;
+    fixture.send(2, 10001, "/dnd 0m");
+    assert!(fixture.reply(2).await?.contains("用法 /dnd"));
+    assert_eq!(fixture.store.get_kv("telegram.dnd_until:10001")?, until);
+    fixture.send(3, 10001, "/dnd status");
+    fixture.reply(3).await?;
+    assert_eq!(fixture.mock.calls("sendMessage").len(), 3);
+    assert!(
+        fixture
+            .mock
+            .calls("sendMessage")
+            .iter()
+            .all(|msg| msg.get("disable_notification").is_none())
+    );
+    let completed = |chat: &str| MainEvent::SubagentCompleted {
+        delivery_id: None,
+        task_id: "fixture-task".into(),
+        role: "assistant_worker".into(),
+        title: "Routine result".into(),
+        origin_chat_id: Some(format!("telegram:{chat}")),
+        outcome: SubagentOutcome::Completed {
+            summary: "Background result".into(),
+            created_proposals: Vec::new(),
+        },
+    };
+    runtime.main.handle_event(completed("10001")).await?;
+    assert_eq!(
+        fixture.mock.calls("sendMessage").last().unwrap()["disable_notification"],
+        true
+    );
+    runtime.main.handle_event(completed("20002")).await?;
+    assert!(
+        fixture
+            .mock
+            .calls("sendMessage")
+            .last()
+            .unwrap()
+            .get("disable_notification")
+            .is_none()
+    );
+
+    let mut proposal = calendar_event("pending-during-dnd", None);
+    proposal.status = "tentative".into();
+    runtime
+        .main
+        .handle_event(MainEvent::PatrolEscalation {
+            delivery_id: None,
+            run_id: "fixture-run".into(),
+            trigger_kind: "break_glass".into(),
+            payload: PatrolEscalationPayload {
+                summary_for_main: "Urgent finding".into(),
+                urgent_alerts: vec![UrgentAlertItem {
+                    inbox_event_id: 42,
+                    conversation_title: None,
+                    sender_name: None,
+                    reason: "Urgent fixture".into(),
+                }],
+                created_tentative_events: vec![proposal],
+                conflicts_or_updates: Vec::new(),
+            },
+        })
+        .await?;
+    let messages = fixture.mock.calls("sendMessage");
+    assert_eq!(messages.len(), 7);
+    assert!(messages[5].get("disable_notification").is_none());
+    assert_eq!(messages[6]["disable_notification"], true);
+    assert!(messages[6].get("reply_markup").is_some());
+
+    fixture.send(4, 10001, "/mute off");
+    assert_eq!(fixture.reply(4).await?, "免打扰已关闭。");
+    runtime.main.handle_event(completed("10001")).await?;
+    assert!(
+        fixture
+            .mock
+            .calls("sendMessage")
+            .last()
+            .unwrap()
+            .get("disable_notification")
+            .is_none()
+    );
+    fixture.send(5, 10001, "/dnd 1s");
+    fixture.reply(5).await?;
+    let expiry: i64 = fixture
+        .store
+        .get_kv("telegram.dnd_until:10001")?
+        .unwrap()
+        .parse()?;
+    wait_until(|| now_ms() >= expiry, 3).await?;
+    fixture.send(6, 10001, "/dnd");
+    assert_eq!(fixture.reply(6).await?, "免打扰已关闭。");
+    runtime.main.handle_event(completed("10001")).await?;
+    assert!(
+        fixture
+            .mock
+            .calls("sendMessage")
+            .last()
+            .unwrap()
+            .get("disable_notification")
+            .is_none()
+    );
+    runtime.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn slash_reads_use_local_day_and_surface_service_failures_without_a_model() -> Result<()> {
+    let mut fixture = SlashFixture::new().await?;
+    fixture.cfg.timezone = "America/Los_Angeles".into();
+    let tz = jiff::tz::TimeZone::get(&fixture.cfg.timezone)?;
+    let day = jiff::Timestamp::now().to_zoned(tz.clone()).date();
+    let start = day
+        .at(0, 0, 0, 0)
+        .to_zoned(tz.clone())?
+        .timestamp()
+        .as_millisecond();
+    let tomorrow = day
+        .tomorrow()?
+        .at(0, 0, 0, 0)
+        .to_zoned(tz)?
+        .timestamp()
+        .as_millisecond();
+    let mut meeting = calendar_event("today-meeting", Some("Room 4"));
+    meeting.start_at_ms = start + 9 * 3_600_000;
+    meeting.end_at_ms = meeting.start_at_ms + 3_600_000;
+    fixture.mock.calendar_responses.lock().unwrap().extend([
+        ("/v1/events".into(), (StatusCode::OK, json!({"events": [meeting]}))),
+        ("/v1/todos".into(), (StatusCode::OK, json!({"todos": [
+            {"id":"todo-1","title":"Book a room","status":"todo","due_at_ms":meeting.start_at_ms},
+            {"id":"todo-2","title":"Already done","status":"done"},
+        ]}))),
+    ]);
+    for (id, status, chat) in [
+        ("running-task", "running", "10001"),
+        ("finished-task", "completed", "10001"),
+        ("other-task", "running", "20002"),
+    ] {
+        fixture.store.insert_subagent_task(&SubagentTaskRecord {
+            task_id: id.into(),
+            role: "assistant_worker".into(),
+            title: format!("Title {id}"),
+            spec_prompt: "fixture".into(),
+            status: status.into(),
+            origin_chat_id: Some(format!("telegram:{chat}")),
+            result_json: None,
+            error_msg: None,
+            started_at_ms: start,
+            finished_at_ms: (status != "running").then_some(start + 10),
+        })?;
+    }
+    let runtime = fixture.run()?;
+    fixture.send(1, 10001, "/today extra");
+    fixture.send(2, 10001, "/today");
+    fixture.send(3, 10001, "/todo");
+    fixture.send(4, 10001, "/tasks");
+    fixture.send(5, 10001, "/help@Aumn_Test_Bot");
+    assert_eq!(fixture.reply(1).await?, "用法 /today");
+    let agenda = fixture.reply(2).await?;
+    assert!(agenda.contains(&format!("{day}（America/Los_Angeles）")) && agenda.contains("Room 4"));
+    let todo = fixture.reply(3).await?;
+    assert!(todo.contains("Book a room") && !todo.contains("Already done"));
+    let tasks = fixture.reply(4).await?;
+    assert!(
+        tasks.contains("running-task")
+            && tasks.contains("finished-task")
+            && !tasks.contains("other-task")
+    );
+    let help = fixture.reply(5).await?;
+    wait_until(|| !fixture.mock.calls("setMyCommands").is_empty(), 3).await?;
+    let menus = fixture.mock.calls("setMyCommands");
+    assert_eq!(menus[0]["scope"]["type"], "all_private_chats");
+    let commands = menus[0]["commands"].as_array().unwrap();
+    assert_eq!(commands.len(), 15);
+    assert_eq!(commands.len(), help.lines().count());
+    for cmd in commands {
+        let name = cmd["command"].as_str().unwrap();
+        let description = cmd["description"].as_str().unwrap();
+        assert!(
+            help.lines()
+                .any(|line| line.starts_with(&format!("/{name} ")) && line.ends_with(description))
+        );
+    }
+    let requests = fixture.mock.calendar_requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].0, "/v1/events");
+    assert_eq!(requests[0].1["from_ms"], start.to_string());
+    assert_eq!(requests[0].1["to_ms"], tomorrow.to_string());
+    assert_eq!(requests[1].0, "/v1/todos");
+    assert_eq!(requests[1].1["status"], "todo");
+
+    fixture.mock.calendar_responses.lock().unwrap().extend([
+        (
+            "/v1/events".into(),
+            (StatusCode::OK, json!({"unexpected": []})),
+        ),
+        (
+            "/v1/todos".into(),
+            (StatusCode::SERVICE_UNAVAILABLE, json!({"error": "fixture"})),
+        ),
+    ]);
+    fixture.send(6, 10001, "/today");
+    fixture.send(7, 10001, "/todo");
+    assert!(fixture.reply(6).await?.contains("读取今天的日程失败"));
+    assert!(fixture.reply(7).await?.contains("读取待办失败"));
+    assert!(fixture.mock.model_requests.lock().unwrap().is_empty());
+    runtime.stop().await?;
     Ok(())
 }
 

@@ -663,6 +663,7 @@ struct ArchiveBatch {
     date: Date,
     from: ArchiveProgress,
     to: ArchiveProgress,
+    clear_revision: i64,
     evidence: Vec<ArchiveEvidence>,
     existing_daily: String,
     existing_core_docs: BTreeMap<String, String>,
@@ -748,13 +749,16 @@ impl MemoryArchivist {
         let Some(batch) = batch else {
             return Ok(None);
         };
+        if self.store.archive_clear_revision()? != batch.clear_revision {
+            return Ok(None);
+        }
         let plan = if batch.evidence.is_empty() {
             ArchivistPlan::default()
         } else {
             self.plan(&batch).await?
         };
 
-        let mut outcome = ArchiveOutcome {
+        let outcome = ArchiveOutcome {
             trigger: batch.trigger,
             date: batch.date,
             from_chat_rowid: batch.from.chat_rowid,
@@ -763,19 +767,20 @@ impl MemoryArchivist {
             plan,
             applied: None,
         };
-        if !dry_run {
-            let archivist = self.clone();
-            outcome = tokio::task::spawn_blocking(move || archivist.apply(batch, outcome))
-                .await
-                .context("memory archive write task failed")??;
+        if dry_run {
+            return Ok(Some(outcome));
         }
-        Ok(Some(outcome))
+        let archivist = self.clone();
+        tokio::task::spawn_blocking(move || archivist.apply(batch, outcome))
+            .await
+            .context("memory archive write task failed")?
     }
 
     fn batch_at(&self, manual: bool, at_ms: i64) -> Result<Option<ArchiveBatch>> {
         let tz = TimeZone::get(&self.cfg.timezone).unwrap_or(TimeZone::UTC);
         let now = Timestamp::from_millisecond(at_ms)?.to_zoned(tz.clone());
         let date = now.date();
+        let clear_revision = self.store.archive_clear_revision()?;
         let from = self.store.archive_progress()?;
         let date_string = date.to_string();
         let after_nightly_time = parse_hhmm_minutes(&self.cfg.memory.archivist_cron_time)
@@ -831,6 +836,7 @@ impl MemoryArchivist {
             date,
             from,
             to,
+            clear_revision,
             evidence: chat,
             existing_daily,
             existing_core_docs,
@@ -880,7 +886,11 @@ impl MemoryArchivist {
         serde_json::from_str(json).context("invalid memory archivist plan")
     }
 
-    fn apply(&self, batch: ArchiveBatch, outcome: ArchiveOutcome) -> Result<ArchiveOutcome> {
+    fn apply(
+        &self,
+        batch: ArchiveBatch,
+        outcome: ArchiveOutcome,
+    ) -> Result<Option<ArchiveOutcome>> {
         let repo = &self.memory.repo;
         let lock = repo.lock_for_write()?;
         let repo_key = archive_repo_key(repo)?;
@@ -888,10 +898,11 @@ impl MemoryArchivist {
             pending
         } else {
             if self.store.archive_progress()? != batch.from
+                || self.store.archive_clear_revision()? != batch.clear_revision
                 || (batch.trigger == ArchiveTrigger::Idle
                     && !self.chat_is_idle(batch.from.chat_rowid, now_ms())?)
             {
-                return Ok(outcome);
+                return Ok(None);
             }
             repo.ensure_initialized_locked()?;
             let verified = batch
@@ -915,17 +926,20 @@ impl MemoryArchivist {
                 needs_git: repo.should_commit(),
                 changes,
             };
-            self.store.journal_archive(
+            if !self.store.journal_archive(
                 &repo_key,
                 &pending.run_id,
                 &serde_json::to_string(&pending)?,
-            )?;
+                batch.clear_revision,
+            )? {
+                return Ok(None);
+            }
             pending
         };
         let outcome = self.finish_locked(&repo_key, pending)?;
         drop(lock);
         self.refresh_index();
-        Ok(outcome)
+        Ok(Some(outcome))
     }
 
     fn load_pending(&self, repo_key: &str) -> Result<Option<PendingArchive>> {
@@ -1104,7 +1118,88 @@ fn collect_archivist_snapshots(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::channels::controls::control_reply;
+    use crate::store::{ControlChange, SessionEnd};
     use std::process::Command;
+
+    #[test]
+    fn clear_excludes_active_and_inherited_evidence_and_rejects_a_stale_archive_plan() -> Result<()>
+    {
+        let tmp = tempfile::TempDir::new()?;
+        let mut cfg = AgentConfig::default();
+        cfg.memory.repo_path = tmp.path().join("memory");
+        cfg.memory.auto_git_commit = false;
+        let store = Store::open_in_memory()?;
+        let memory = Arc::new(MemorySystem::new(cfg.memory.clone(), store.clone()));
+        memory.repo.ensure_initialized()?;
+        let long_term = memory.repo.path().join("MEMORY.md");
+        fs::write(&long_term, "# Existing long-term memory\n")?;
+        let service =
+            MemoryArchivist::new(cfg.clone(), memory, store.clone(), ModelRegistry::new(cfg));
+        let end = |end| -> Result<()> {
+            let reply = control_reply("telegram", "1", None, "session ended".into())?;
+            store.complete_control_command(
+                "telegram",
+                None,
+                &reply,
+                Some(ControlChange::Session {
+                    chat_id: "1".into(),
+                    end,
+                }),
+            )
+        };
+
+        store.append_chat_message("telegram:1", "user", "explicitly archived", None, None)?;
+        end(SessionEnd::Archive)?;
+        store.append_chat_message("telegram:1#s1", "user", "inherited secret", None, None)?;
+        let now = now_ms() + 1_000;
+        let rotated = store.resolve_or_rotate_session("telegram:1", now, 10)?;
+        assert_eq!(rotated.active_session_key, "telegram:1#s2");
+        assert!(
+            rotated
+                .carryover_summary
+                .unwrap()
+                .contains("inherited secret")
+        );
+        store.append_chat_message("telegram:1#s2", "user", "active secret", None, None)?;
+        store.append_chat_message("telegram:2", "user", "another chat", None, None)?;
+        let batch = service.batch_at(true, now_ms() + 100)?.unwrap();
+        assert!(batch.evidence.iter().any(|row| row.text == "active secret"));
+        let revision = batch.clear_revision;
+        let outcome = ArchiveOutcome {
+            trigger: batch.trigger,
+            date: batch.date,
+            from_chat_rowid: batch.from.chat_rowid,
+            to_chat_rowid: batch.to.chat_rowid,
+            dry_run: false,
+            plan: ArchivistPlan::default(),
+            applied: None,
+        };
+
+        end(SessionEnd::Clear)?;
+        assert!(service.apply(batch, outcome)?.is_none());
+        assert!(!store.journal_archive("test-repo", "stale", "{}", revision)?);
+        // A late append to the closed generation stays excluded by the tombstone.
+        store.append_chat_message("telegram:1#s2", "assistant", "late secret", None, None)?;
+        for evidence in [
+            store.archive_chat(0)?,
+            store.archive_reviewed_today(0, now_ms())?,
+        ] {
+            let texts = evidence
+                .iter()
+                .map(|row| row.text.as_str())
+                .collect::<Vec<_>>();
+            assert_eq!(texts, ["explicitly archived", "another chat"]);
+        }
+        let session = store.get_chat_session("telegram:1")?.unwrap();
+        assert_eq!(session.active_session_key, "telegram:1#s3");
+        assert!(session.carryover_summary.is_none());
+        assert_eq!(
+            fs::read_to_string(long_term)?,
+            "# Existing long-term memory\n"
+        );
+        Ok(())
+    }
 
     #[test]
     fn idle_waits_for_active_chat_and_nightly_fires_once() -> Result<()> {

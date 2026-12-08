@@ -4,6 +4,16 @@ use crate::inbox_client::http_status;
 use crate::mailbox::SubagentOutcome;
 use crate::subagents::StoredSubagentCompletion;
 
+pub(crate) struct ChatTask {
+    pub id: String,
+    pub role: String,
+    pub title: String,
+    pub status: String,
+    pub at_ms: i64,
+    pub running: bool,
+    pub total_in_group: i64,
+}
+
 pub(crate) struct WorkerProposal {
     key: String,
     request: ProposalCalendarRequest,
@@ -97,6 +107,50 @@ fn rejected_proposal(error: &anyhow::Error) -> bool {
 }
 
 impl Store {
+    pub(crate) fn list_telegram_chat_tasks(
+        &self,
+        chat_id: &str,
+        include_legacy: bool,
+        include_unassigned: bool,
+        limit: i64,
+    ) -> Result<Vec<ChatTask>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "WITH scoped AS (
+                 SELECT task_id, role, title, status, COALESCE(finished_at_ms, started_at_ms) AS at_ms,
+                        status='running' AS running
+                 FROM subagent_tasks WHERE origin_chat_id=?1 OR (?2 AND origin_chat_id=?3)
+                   OR (?4 AND origin_chat_id IS NULL)
+             ), ranked AS (
+                 SELECT *, ROW_NUMBER() OVER (PARTITION BY running ORDER BY at_ms DESC, task_id) AS position,
+                        COUNT(*) OVER (PARTITION BY running) AS total
+                 FROM scoped
+             ) SELECT task_id, role, title, status, at_ms, running, total
+               FROM ranked WHERE position<=?5 ORDER BY running DESC, position",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                format!("telegram:{chat_id}"),
+                include_legacy,
+                chat_id,
+                include_unassigned,
+                limit
+            ],
+            |row| {
+                Ok(ChatTask {
+                    id: row.get(0)?,
+                    role: row.get(1)?,
+                    title: row.get(2)?,
+                    status: row.get(3)?,
+                    at_ms: row.get(4)?,
+                    running: row.get(5)?,
+                    total_in_group: row.get(6)?,
+                })
+            },
+        )?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub(crate) fn prepare_worker_proposal(
         &self,
         task_id: &str,

@@ -86,7 +86,7 @@ impl CardRouter {
             updated_at_ms: now,
         })?;
         let msg = self
-            .dispatch_new_card(channel, chat_id, &out, &mut meta)
+            .dispatch_new_card(channel, chat_id, &out, &mut meta, false)
             .await?;
         self.store.update_card_message_id(&card_id, &msg)?;
         Ok(card_id)

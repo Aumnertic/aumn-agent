@@ -65,7 +65,7 @@ impl TelegramChannel {
             );
             tokio::time::timeout(
                 std::time::Duration::from_secs(8),
-                self.send_text_parts(&rec.chat_id, &text, None),
+                self.send_text_parts(&rec.chat_id, &text, None, false),
             )
             .await??;
         }
