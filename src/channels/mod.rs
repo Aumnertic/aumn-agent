@@ -134,6 +134,20 @@ pub trait Channel: Send + Sync {
         Ok(())
     }
     async fn send_card(&self, chat_id: &str, card: &OutboundCard) -> Result<String>;
+    async fn send_proactive_text(&self, chat_id: &str, text: &str) -> Result<String> {
+        self.send_text(chat_id, text).await
+    }
+    async fn send_proactive_outbox_text(
+        &self,
+        chat_id: &str,
+        text: &str,
+        delivery_id: &str,
+    ) -> Result<()> {
+        self.send_outbox_text(chat_id, text, delivery_id).await
+    }
+    async fn send_proactive_card(&self, chat_id: &str, card: &OutboundCard) -> Result<String> {
+        self.send_card(chat_id, card).await
+    }
     async fn edit_card(&self, chat_id: &str, message_id: &str, card: &OutboundCard) -> Result<()>;
     async fn run_inbound_loop(
         self: Arc<Self>,
@@ -325,13 +339,22 @@ impl CardRouter {
         chat_id: &str,
         outbound: &OutboundCard,
         meta: &mut serde_json::Value,
+        proactive: bool,
     ) -> Result<String> {
         if channel.capabilities().native_buttons {
-            channel.send_card(chat_id, outbound).await
+            if proactive {
+                channel.send_proactive_card(chat_id, outbound).await
+            } else {
+                channel.send_card(chat_id, outbound).await
+            }
         } else {
             let (text, options) = render_degraded_card(outbound);
             meta["quick_replies"] = serde_json::to_value(options)?;
-            channel.send_text(chat_id, &text).await
+            if proactive {
+                channel.send_proactive_text(chat_id, &text).await
+            } else {
+                channel.send_text(chat_id, &text).await
+            }
         }
     }
 
@@ -401,7 +424,7 @@ impl CardRouter {
         })?;
 
         let msg_id = self
-            .dispatch_new_card(channel, chat_id, &outbound, &mut meta)
+            .dispatch_new_card(channel, chat_id, &outbound, &mut meta, true)
             .await?;
         self.store.update_card_message_id(&card_id, &msg_id)?;
         Ok(card_id)
@@ -413,6 +436,20 @@ impl CardRouter {
         chat_id: &str,
         dedup_key: &str,
         conflict: &ConflictUpdateItem,
+    ) -> Result<String> {
+        self.send_conflict_update_card_with_notification(
+            channel, chat_id, dedup_key, conflict, false,
+        )
+        .await
+    }
+
+    pub(crate) async fn send_conflict_update_card_with_notification(
+        &self,
+        channel: &dyn Channel,
+        chat_id: &str,
+        dedup_key: &str,
+        conflict: &ConflictUpdateItem,
+        proactive: bool,
     ) -> Result<String> {
         if let Some(existing) = self.store.find_existing_sent_conflict_card(
             channel.name(),
@@ -471,7 +508,7 @@ impl CardRouter {
         })?;
 
         let msg_id = self
-            .dispatch_new_card(channel, chat_id, &outbound, &mut meta)
+            .dispatch_new_card(channel, chat_id, &outbound, &mut meta, proactive)
             .await?;
         self.store.update_card_message_id(&card_id, &msg_id)?;
         Ok(card_id)
@@ -539,7 +576,7 @@ impl CardRouter {
         })?;
 
         let msg_id = self
-            .dispatch_new_card(channel, chat_id, &outbound, &mut meta)
+            .dispatch_new_card(channel, chat_id, &outbound, &mut meta, false)
             .await?;
         self.store.update_card_message_id(&card_id, &msg_id)?;
         Ok(card_id)
@@ -607,7 +644,7 @@ impl CardRouter {
         })?;
 
         let msg_id = self
-            .dispatch_new_card(channel, chat_id, &outbound, &mut meta)
+            .dispatch_new_card(channel, chat_id, &outbound, &mut meta, false)
             .await?;
         self.store.update_card_message_id(&card_id, &msg_id)?;
         Ok(card_id)
@@ -667,7 +704,7 @@ impl CardRouter {
             updated_at_ms: now,
         })?;
         let msg_id = self
-            .dispatch_new_card(channel, chat_id, &outbound, &mut meta)
+            .dispatch_new_card(channel, chat_id, &outbound, &mut meta, false)
             .await?;
         self.store.update_card_message_id(&card_id, &msg_id)?;
         Ok(card_id)

@@ -76,6 +76,7 @@ impl<'a> TurnModels<'a> {
     pub fn new(
         registry: &ModelRegistry,
         primary_availability: &'a PrimaryAvailability,
+        alias: Option<&str>,
     ) -> Result<Self> {
         let fallback = registry.main_fallback_model();
         let fallback_configured = fallback.is_some();
@@ -86,11 +87,11 @@ impl<'a> TurnModels<'a> {
                 None
             }
         });
-        let primary = match registry.main_model() {
+        let primary = match registry.foreground_model(alias) {
             Ok(model) => Some(model),
             Err(error) if !fallback_configured => return Err(error),
             Err(_) => {
-                warn!("could not configure models.main");
+                warn!(?alias, "could not configure primary conversation model");
                 None
             }
         };
@@ -337,7 +338,7 @@ mod tests {
         });
         let registry = ModelRegistry::new(cfg);
         let availability = PrimaryAvailability(Mutex::new(Some(Instant::now())));
-        let mut models = TurnModels::new(&registry, &availability)?;
+        let mut models = TurnModels::new(&registry, &availability, None)?;
         let spec = AgentBuilder::new(models.builder_model().clone())
             .temperature(0.4)
             .reasoning(rig_core::completion::Effort::Low)
@@ -368,7 +369,7 @@ mod tests {
         assert!(!availability.cooling_down());
 
         availability.record(false);
-        let mut models = TurnModels::new(&registry, &availability)?;
+        let mut models = TurnModels::new(&registry, &availability, None)?;
         let error = models
             .call(prepare)
             .await
@@ -380,7 +381,7 @@ mod tests {
             Some(StatusCode::BAD_REQUEST)
         );
         reject_backup.store(false, Ordering::Relaxed);
-        let mut models = TurnModels::new(&registry, &availability)?;
+        let mut models = TurnModels::new(&registry, &availability, None)?;
         models.call(prepare).await?;
         assert!(models.using_fallback());
         let requests = requests.lock().unwrap();

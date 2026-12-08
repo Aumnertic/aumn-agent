@@ -16,13 +16,16 @@ mod sessions;
 mod telegram;
 mod wakeup;
 mod worker;
+pub(crate) use history::PreparedHistorySummary;
 pub use hooks::{HookRecord, HookRunRecord, HookUpsert};
+pub(crate) use sessions::SessionEnd;
 pub use sessions::{ChatSessionState, UnlockedSkillTool};
-pub(crate) use telegram::{KV_TG_OFFSET, STOPPED_CALENDAR_OUTBOX_PREFIX};
+pub(crate) use telegram::{ControlChange, KV_TG_OFFSET, STOPPED_CALENDAR_OUTBOX_PREFIX};
 pub use wakeup::{
     NewWakeupEvent, PRIORITY_OUTBOX, PRIORITY_ROUTINE_HOOK, PRIORITY_TIMER_TASK,
     PRIORITY_URGENT_HOOK, PRIORITY_USER_CHAT, PRIORITY_WORKER_HANDOFF, WakeupEventRecord,
 };
+pub(crate) use worker::ChatTask;
 
 const MIGRATION_0001: &str = include_str!("../migrations/0001_init.sql");
 pub(crate) const MIGRATION_0002: &str = include_str!("../migrations/0002_memory_fts.sql");
@@ -35,7 +38,7 @@ const MIGRATION_0008: &str = include_str!("../migrations/0008_telegram_pairing.s
 const MIGRATION_0009: &str = include_str!("../migrations/0009_v03_muse_kernel.sql");
 const MIGRATION_0010: &str = include_str!("../migrations/0010_v03_bugfixes.sql");
 const MIGRATION_0011: &str = include_str!("../migrations/0011_chat_history_compactions.sql");
-const SCHEMA_VERSION: i64 = 13;
+const SCHEMA_VERSION: i64 = 14;
 
 #[derive(Clone)]
 pub struct Store {
@@ -404,6 +407,11 @@ impl Store {
             }
             if version < 13 {
                 Self::refresh_migrated_builtin_hooks(&tx)?;
+            }
+            if version < 14 {
+                tx.execute_batch(include_str!(
+                    "../migrations/0014_telegram_chat_controls.sql"
+                ))?;
             }
             if version < SCHEMA_VERSION {
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
@@ -1647,12 +1655,18 @@ impl Store {
 
     fn insert_inbound_update(conn: &Connection, rec: &InboundUpdateRecord) -> Result<bool> {
         let private_pair = rec.channel == "telegram" && rec.kind == "private_pair";
-        let kind = if private_pair { "message" } else { &rec.kind };
+        let private_command = rec.channel == "telegram" && rec.kind == "private_command";
+        let kind = if private_pair || private_command {
+            "message"
+        } else {
+            &rec.kind
+        };
         let inserted = conn.execute(
             "INSERT OR IGNORE INTO inbound_updates (
                 channel, update_id, kind, chat_id, user_id, callback_id,
-                payload_text, status, claimed_at_ms, created_at_ms, updated_at_ms, telegram_private_pair
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9, ?10, ?11)",
+                payload_text, status, claimed_at_ms, created_at_ms, updated_at_ms,
+                telegram_private_pair, telegram_private_command
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9, ?10, ?11, ?12)",
             params![
                 rec.channel,
                 rec.update_id,
@@ -1665,6 +1679,7 @@ impl Store {
                 rec.created_at_ms,
                 rec.updated_at_ms,
                 private_pair,
+                private_command,
             ],
         )?;
         Ok(inserted > 0)
@@ -2399,9 +2414,14 @@ impl Store {
     ) -> Result<bool> {
         let conn = self.lock();
         let idle = conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM chat_messages
-                            WHERE rowid > ?1 AND role IN ('user', 'assistant'))
-                    AND COALESCE((SELECT created_at_ms FROM chat_messages ORDER BY rowid DESC LIMIT 1) <= ?2, 0)",
+            "SELECT EXISTS (SELECT 1 FROM chat_messages m
+                            WHERE rowid > ?1 AND role IN ('user', 'assistant')
+                              AND NOT EXISTS (SELECT 1 FROM chat_session_closures c
+                                  WHERE c.session_key=m.session_key AND c.disposition='cleared'))
+                    AND COALESCE((SELECT created_at_ms FROM chat_messages m
+                                  WHERE NOT EXISTS (SELECT 1 FROM chat_session_closures c
+                                      WHERE c.session_key=m.session_key AND c.disposition='cleared')
+                                  ORDER BY rowid DESC LIMIT 1) <= ?2, 0)",
             params![after_rowid, at_ms.saturating_sub(idle_ms)],
             |row| row.get(0),
         )?;
@@ -2414,7 +2434,9 @@ impl Store {
                     THEN COALESCE(CASE WHEN role='user' THEN json_extract(content_json, '$.author_text') END,
                                   json_extract(content_json, '$.text'), content_json)
                     ELSE content_json END, 1, 3000), created_at_ms
-             FROM chat_messages WHERE rowid > ?1 AND role IN ('user', 'assistant')
+             FROM chat_messages m WHERE rowid > ?1 AND role IN ('user', 'assistant')
+               AND NOT EXISTS (SELECT 1 FROM chat_session_closures c
+                   WHERE c.session_key=m.session_key AND c.disposition='cleared')
              ORDER BY rowid LIMIT 160",
             [after_rowid],
         )
@@ -2447,7 +2469,9 @@ impl Store {
                     THEN COALESCE(json_extract(content_json, '$.author_text'),
                                   json_extract(content_json, '$.text'), content_json)
                     ELSE content_json END, 1, 3000), created_at_ms
-             FROM chat_messages WHERE role = 'user' AND created_at_ms BETWEEN ?1 AND ?2
+             FROM chat_messages m WHERE role = 'user' AND created_at_ms BETWEEN ?1 AND ?2
+               AND NOT EXISTS (SELECT 1 FROM chat_session_closures c
+                   WHERE c.session_key=m.session_key AND c.disposition='cleared')
              ORDER BY rowid DESC LIMIT 80",
             [since_ms, through_ms],
         )?;
@@ -2538,12 +2562,29 @@ impl Store {
             .optional()?)
     }
 
-    pub(crate) fn journal_archive(&self, repo_path: &str, run_id: &str, batch: &str) -> Result<()> {
-        self.lock().execute(
-            "INSERT INTO pending_memory_archives (repo_path, run_id, batch_json) VALUES (?1, ?2, ?3)",
-            params![repo_path, run_id, batch],
-        )?;
-        Ok(())
+    pub(crate) fn archive_clear_revision(&self) -> Result<i64> {
+        Ok(self.lock().query_row(
+            "SELECT COALESCE(MAX(rowid), 0) FROM chat_session_closures WHERE disposition='cleared'",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub(crate) fn journal_archive(
+        &self,
+        repo_path: &str,
+        run_id: &str,
+        batch: &str,
+        clear_revision: i64,
+    ) -> Result<bool> {
+        // Check in the same write as the journal, including when the archivist
+        // runs in a separate process. Journaled work can already have reached disk.
+        Ok(self.lock().execute(
+            "INSERT INTO pending_memory_archives (repo_path, run_id, batch_json)
+             SELECT ?1, ?2, ?3 WHERE ?4 = (SELECT COALESCE(MAX(rowid), 0)
+                 FROM chat_session_closures WHERE disposition='cleared')",
+            params![repo_path, run_id, batch, clear_revision],
+        )? == 1)
     }
 
     // ---- Digest Buffer ----
@@ -2859,8 +2900,12 @@ mod tests {
             )?;
         }
         store.set_hook_enabled_once(None, "hub-digest", false)?;
-        store.lock().execute("UPDATE hooks SET builtin=1", [])?;
-        store.lock().pragma_update(None, "user_version", 12)?;
+        store.lock().execute_batch(
+            "UPDATE hooks SET builtin=1;
+             ALTER TABLE inbound_updates DROP COLUMN telegram_private_command;
+             DROP TABLE chat_session_closures;
+             PRAGMA user_version = 12;",
+        )?;
         drop(store);
         let migrated = Store::open(&path)?;
         let known = migrated.get_hook("hub-digest")?.unwrap();

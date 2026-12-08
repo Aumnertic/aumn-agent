@@ -926,6 +926,44 @@ impl ModelRegistry {
         self.route_model(&self.cfg.models.main)
     }
 
+    pub(crate) fn foreground_aliases(&self) -> impl Iterator<Item = &str> {
+        self.cfg
+            .models
+            .aliases
+            .keys()
+            .map(String::as_str)
+            .filter(|name| valid_model_alias(name))
+    }
+
+    pub(crate) fn foreground_alias(&self, name: &str) -> Option<&ModelRouteConfig> {
+        if valid_model_alias(name) {
+            self.cfg.models.aliases.get(name)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn foreground_route(&self, alias: Option<&str>) -> &ModelRouteConfig {
+        alias
+            .and_then(|name| self.foreground_alias(name))
+            .unwrap_or(&self.cfg.models.main)
+    }
+
+    pub(crate) fn foreground_model(&self, alias: Option<&str>) -> Result<DynModel<Completion>> {
+        self.route_model(self.foreground_route(alias))
+    }
+
+    pub(crate) fn foreground_reasoning(&self, alias: Option<&str>) -> Option<Reasoning> {
+        if let Some(route) = alias.and_then(|name| self.foreground_alias(name)) {
+            route
+                .reasoning_effort
+                .as_deref()
+                .and_then(parse_reasoning_effort)
+        } else {
+            self.main_reasoning()
+        }
+    }
+
     pub(crate) fn main_fallback_model(&self) -> Option<Result<DynModel<Completion>>> {
         let route = self.cfg.models.main_fallback.as_ref()?;
         Some(match route.provider.as_str() {
@@ -1005,6 +1043,14 @@ impl ModelRegistry {
             ),
         }
     }
+}
+
+fn valid_model_alias(name: &str) -> bool {
+    !name.is_empty()
+        && name != "default"
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
 pub(crate) const REASONING_OPTIONS: &[(&str, Reasoning)] = &[

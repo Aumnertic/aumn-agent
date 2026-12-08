@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result, ensure};
 use rig_core::{
     DynModel,
     completion::{AssistantContent, CompletionRequest, Message, OnUnsupported},
@@ -9,7 +9,7 @@ use rig_core::{
 use tokio::time::Instant;
 
 use crate::mailbox::wrap_untrusted_background_data;
-use crate::store::Store;
+use crate::store::{PreparedHistorySummary, Store};
 
 const SUMMARY_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_SUMMARY_CALLS: usize = 2;
@@ -29,7 +29,7 @@ pub(super) async fn load_for_turn(
     let deadline = Instant::now() + SUMMARY_TIMEOUT;
     let mut attempted = 0;
     loop {
-        let history = store.chat_history(session_key, limit)?;
+        let history = store.chat_history(session_key, limit, false)?;
         let summary = if let Some(batch) = history.compaction {
             let previous = history.summary.as_ref().map_or("", |summary| &summary.text);
             let summarize_with_model =
@@ -42,7 +42,7 @@ pub(super) async fn load_for_turn(
                 history.summary.map(|previous| previous.through_rowid),
                 batch.through_rowid,
                 &summary,
-            )? || batch.more
+            )? || batch.through_rowid < batch.cutoff
             {
                 continue;
             }
@@ -83,6 +83,41 @@ pub(super) async fn load_for_turn(
     }
 }
 
+pub(super) async fn prepare_compaction(
+    store: &Store,
+    session_key: &str,
+    limit: usize,
+    model: Option<&DynModel<Completion>>,
+) -> Result<Option<PreparedHistorySummary>> {
+    let history = store.chat_history(session_key, limit, true)?;
+    let Some(mut batch) = history.compaction else {
+        return Ok(None);
+    };
+    let model = model.context("no configured history summary model")?;
+    let previous = history
+        .summary
+        .as_ref()
+        .map(|summary| summary.through_rowid);
+    let mut text = history
+        .summary
+        .map_or_else(String::new, |summary| summary.text);
+    let deadline = Instant::now() + SUMMARY_TIMEOUT;
+    loop {
+        ensure!(Instant::now() < deadline, "history compaction timed out");
+        text = model_summary(model, deadline, &text, &batch.excerpts)
+            .await
+            .context("history summary model did not return a summary")?;
+        if batch.through_rowid == batch.cutoff {
+            return Ok(Some(PreparedHistorySummary {
+                previous,
+                through_rowid: batch.through_rowid,
+                text,
+            }));
+        }
+        batch = store.compaction_batch(session_key, batch.through_rowid, batch.cutoff)?;
+    }
+}
+
 async fn summarize(
     model: Option<&DynModel<Completion>>,
     deadline: Instant,
@@ -90,21 +125,8 @@ async fn summarize(
     excerpts: &str,
 ) -> String {
     if let Some(model) = model {
-        let source = wrap_untrusted_background_data(&format!(
-            "已有摘要\n{previous}\n\n待压缩的旧消息\n{excerpts}"
-        ));
-        let request = CompletionRequest::new(source)
-            .preamble(SUMMARY_PREAMBLE)
-            .max_tokens(1024)
-            .on_unsupported(OnUnsupported::Ignore);
-        if let Ok(Ok(reply)) = tokio::time::timeout_at(deadline, model.call(request)).await
-            && reply.error.is_none()
-            && reply.aborted.is_none()
-        {
-            let text = AssistantContent::concat_text(&reply.choice);
-            if !text.trim().is_empty() {
-                return text.trim().chars().take(MAX_SUMMARY_CHARS).collect();
-            }
+        if let Some(text) = model_summary(model, deadline, previous, excerpts).await {
+            return text;
         }
         tracing::warn!("history summary model unavailable; using excerpts");
     }
@@ -116,4 +138,26 @@ async fn summarize(
         .skip(excerpts.chars().count().saturating_sub(recent_chars))
         .collect();
     format!("{earlier}\n\n{tail}").trim().to_owned()
+}
+
+async fn model_summary(
+    model: &DynModel<Completion>,
+    deadline: Instant,
+    previous: &str,
+    excerpts: &str,
+) -> Option<String> {
+    let source = wrap_untrusted_background_data(&format!(
+        "已有摘要\n{previous}\n\n待压缩的旧消息\n{excerpts}"
+    ));
+    let request = CompletionRequest::new(source)
+        .preamble(SUMMARY_PREAMBLE)
+        .max_tokens(1024)
+        .on_unsupported(OnUnsupported::Ignore);
+    let reply = tokio::time::timeout_at(deadline, model.call(request))
+        .await
+        .ok()?
+        .ok()?;
+    let text = AssistantContent::concat_text(&reply.choice);
+    (reply.error.is_none() && reply.aborted.is_none() && !text.trim().is_empty())
+        .then(|| text.trim().chars().take(MAX_SUMMARY_CHARS).collect())
 }

@@ -341,6 +341,7 @@ impl Default for CalConfig {
 pub struct ModelsConfig {
     pub main: ModelRouteConfig,
     pub main_fallback: Option<ModelRouteConfig>,
+    pub aliases: BTreeMap<String, ModelRouteConfig>,
     pub worker: WorkerModelConfig,
     pub patrol: PatrolModelConfig,
     pub acp_coder: AcpCoderConfig,

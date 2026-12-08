@@ -1,8 +1,23 @@
-use anyhow::Result;
-use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use anyhow::{Context, Result};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 use super::{Store, now_ms};
+
+#[derive(Clone, Copy)]
+pub(crate) enum SessionEnd {
+    Archive,
+    Clear,
+}
+
+impl SessionEnd {
+    fn disposition(self) -> &'static str {
+        match self {
+            Self::Archive => "archived",
+            Self::Clear => "cleared",
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnlockedSkillTool {
@@ -68,6 +83,74 @@ fn build_carryover_summary(tx: &Transaction<'_>, old_session_key: &str) -> Resul
 }
 
 impl Store {
+    pub(super) fn end_telegram_session(
+        tx: &Transaction<'_>,
+        chat_id: &str,
+        end: SessionEnd,
+    ) -> Result<()> {
+        let logical_key = format!("telegram:{chat_id}");
+        let (active_key, generation, has_carryover) = tx
+            .query_row(
+                "SELECT active_session_key, generation, carryover_summary IS NOT NULL
+                 FROM chat_sessions WHERE logical_key = ?1",
+                [&logical_key],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, bool>(2)?,
+                    ))
+                },
+            )
+            .optional()?
+            .unwrap_or_else(|| (logical_key.clone(), 0, false));
+        let next = generation
+            .checked_add(1)
+            .context("chat session generation exhausted")?;
+        let next_key = format!("{logical_key}#s{next}");
+        let now = now_ms();
+        Self::close_session(tx, &active_key, end, now)?;
+        if matches!(end, SessionEnd::Clear) && has_carryover && generation > 0 {
+            // Idle rotation copies excerpts from the immediately preceding generation.
+            let source = if generation == 1 {
+                logical_key.clone()
+            } else {
+                format!("{logical_key}#s{}", generation - 1)
+            };
+            Self::close_session(tx, &source, end, now)?;
+        }
+        tx.execute(
+            "INSERT INTO chat_sessions (logical_key, active_session_key, generation, unlocked_tools_json,
+                 carryover_summary, last_active_at_ms, rotated_at_ms, updated_at_ms)
+             VALUES (?1, ?2, ?3, '[]', NULL, ?4, ?4, ?4)
+             ON CONFLICT(logical_key) DO UPDATE SET active_session_key=excluded.active_session_key,
+                 generation=excluded.generation, unlocked_tools_json='[]', carryover_summary=NULL,
+                 last_active_at_ms=excluded.last_active_at_ms, rotated_at_ms=excluded.rotated_at_ms,
+                 updated_at_ms=excluded.updated_at_ms",
+            params![logical_key, next_key, next, now],
+        )?;
+        tx.execute(
+            "DELETE FROM pending_reschedules WHERE channel='telegram' AND chat_id=?1",
+            [chat_id],
+        )?;
+        Ok(())
+    }
+
+    fn close_session(tx: &Transaction<'_>, key: &str, end: SessionEnd, now: i64) -> Result<()> {
+        let inserted = tx.execute(
+            "INSERT INTO chat_session_closures (session_key, disposition, closed_at_ms)
+             VALUES (?1, ?2, ?3) ON CONFLICT(session_key) DO NOTHING",
+            params![key, end.disposition(), now],
+        )?;
+        if inserted == 1 && matches!(end, SessionEnd::Clear) {
+            tx.execute(
+                "DELETE FROM chat_history_compactions WHERE session_key=?1",
+                [key],
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn resolve_or_rotate_session(
         &self,
         logical_key: &str,
@@ -101,12 +184,11 @@ impl Store {
                     (key, generation_num, unlocked, carryover, last_active)
                 }
                 None => {
-                    let legacy_last: Option<i64> = tx
-                        .query_row(
-                            "SELECT MAX(created_at_ms) FROM chat_messages WHERE session_key = ?1",
-                            [logical_key],
-                            |row| row.get(0),
-                        )?;
+                    let legacy_last: Option<i64> = tx.query_row(
+                        "SELECT MAX(created_at_ms) FROM chat_messages WHERE session_key = ?1",
+                        [logical_key],
+                        |row| row.get(0),
+                    )?;
                     let last = legacy_last.unwrap_or(now);
                     tx.execute(
                         "INSERT INTO chat_sessions (
@@ -254,8 +336,14 @@ impl Store {
     }
 
     pub fn current_active_session_key(&self, logical_key: &str) -> Result<String> {
-        let key: Option<String> = self
-            .lock()
+        Self::current_active_session_key_in(&self.lock(), logical_key)
+    }
+
+    pub(super) fn current_active_session_key_in(
+        conn: &Connection,
+        logical_key: &str,
+    ) -> Result<String> {
+        let key: Option<String> = conn
             .query_row(
                 "SELECT active_session_key FROM chat_sessions WHERE logical_key = ?1",
                 [logical_key],
@@ -284,7 +372,13 @@ impl Store {
             )
             .optional()?;
         Ok(row.map(
-            |(active_session_key, generation, unlocked_raw, carryover_summary, last_active_at_ms)| {
+            |(
+                active_session_key,
+                generation,
+                unlocked_raw,
+                carryover_summary,
+                last_active_at_ms,
+            )| {
                 ChatSessionState {
                     logical_key: logical_key.to_string(),
                     active_session_key,

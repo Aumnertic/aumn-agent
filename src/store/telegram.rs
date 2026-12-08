@@ -1,10 +1,14 @@
 use crate::channels::telegram::media::IncomingFile;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use super::{InboundUpdateRecord, OutboundDeliveryRecord, Store, insert_delivery, now_ms};
+use super::{
+    InboundUpdateRecord, OutboundDeliveryRecord, PreparedHistorySummary, SessionEnd, Store,
+    insert_delivery, now_ms,
+};
 use crate::channels::controls::{is_local_command, split_command};
 use crate::main_agent::StoredChatReply;
 
@@ -13,11 +17,76 @@ pub(crate) const STOPPED_CALENDAR_OUTBOX_PREFIX: &str = "outbox_calendar_after_t
 
 type TelegramFile = (i64, i64, IncomingFile, Option<(PathBuf, String)>);
 
+pub(crate) enum ControlChange {
+    Setting {
+        key: String,
+        value: String,
+    },
+    Session {
+        chat_id: String,
+        end: SessionEnd,
+    },
+    Compact {
+        logical_key: String,
+        session_key: String,
+        summary: PreparedHistorySummary,
+    },
+    Model {
+        chat_id: String,
+        alias: Option<String>,
+    },
+    Dnd {
+        chat_id: String,
+        until: Option<i64>,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct TelegramModelRoute {
+    pub provider: String,
+    pub model: String,
+    pub fallback: bool,
+}
+
+fn model_override_key(chat_id: &str) -> String {
+    format!("telegram.model_override:{chat_id}")
+}
+
+fn dnd_key(chat_id: &str) -> String {
+    format!("telegram.dnd_until:{chat_id}")
+}
+
 impl Store {
+    pub(crate) fn telegram_model_override(&self, chat_id: &str) -> Result<Option<String>> {
+        let raw = self.get_kv(&model_override_key(chat_id))?;
+        Ok(raw
+            .map(|raw| serde_json::from_str(&raw))
+            .transpose()?
+            .flatten())
+    }
+
+    pub(crate) fn telegram_dnd_until(&self, chat_id: &str) -> Result<Option<i64>> {
+        let raw = self.get_kv(&dnd_key(chat_id))?;
+        Ok(raw
+            .map(|raw| serde_json::from_str(&raw))
+            .transpose()?
+            .flatten())
+    }
+
+    pub(crate) fn telegram_last_model_route(
+        &self,
+        chat_id: &str,
+    ) -> Result<Option<TelegramModelRoute>> {
+        self.get_kv(&format!("telegram.last_model_route:{chat_id}"))?
+            .map(|raw| Ok(serde_json::from_str(&raw)?))
+            .transpose()
+    }
+
     pub(crate) fn queue_telegram_model_switch(
         &self,
         update_id: i64,
         using_fallback: bool,
+        provider: &str,
         model: &str,
     ) -> Result<Option<String>> {
         let mut conn = self.lock();
@@ -33,6 +102,16 @@ impl Store {
         let Some(chat_id) = chat_id else {
             return Ok(None);
         };
+        let actual_route = TelegramModelRoute {
+            provider: provider.to_owned(),
+            model: model.to_owned(),
+            fallback: using_fallback,
+        };
+        Self::set_kv_in(
+            &tx,
+            &format!("telegram.last_model_route:{chat_id}"),
+            &serde_json::to_string(&actual_route)?,
+        )?;
 
         let key = format!("telegram.main_model_fallback:{chat_id}");
         let changed = if using_fallback {
@@ -311,7 +390,7 @@ impl Store {
         channel: &str,
         id: Option<i64>,
         reply: &OutboundDeliveryRecord,
-        setting: Option<(&str, &str)>,
+        change: Option<ControlChange>,
     ) -> Result<()> {
         let mut conn = self.lock();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -320,8 +399,40 @@ impl Store {
         {
             return Ok(());
         }
-        if let Some((key, value)) = setting {
-            Self::set_kv_in(&tx, key, value)?;
+        match change {
+            Some(ControlChange::Setting { key, value }) => Self::set_kv_in(&tx, &key, &value)?,
+            Some(ControlChange::Session { chat_id, end }) => {
+                Self::end_telegram_session(&tx, &chat_id, end)?
+            }
+            Some(ControlChange::Compact {
+                logical_key,
+                session_key,
+                summary,
+            }) => {
+                ensure!(
+                    Self::current_active_session_key_in(&tx, &logical_key)? == session_key,
+                    "active session changed during compaction"
+                );
+                ensure!(
+                    Self::save_history_summary_in(
+                        &tx,
+                        &session_key,
+                        summary.previous,
+                        summary.through_rowid,
+                        &summary.text
+                    )?,
+                    "history summary changed during compaction"
+                );
+            }
+            Some(ControlChange::Model { chat_id, alias }) => Self::set_kv_in(
+                &tx,
+                &model_override_key(&chat_id),
+                &serde_json::to_string(&alias)?,
+            )?,
+            Some(ControlChange::Dnd { chat_id, until }) => {
+                Self::set_kv_in(&tx, &dnd_key(&chat_id), &serde_json::to_string(&until)?)?
+            }
+            None => {}
         }
         insert_delivery(&tx, reply, false)?;
         tx.commit()?;
@@ -329,14 +440,20 @@ impl Store {
         Ok(())
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn complete_telegram_command(
+    pub(crate) fn is_private_telegram_command(
         &self,
-        id: Option<i64>,
-        reply: &OutboundDeliveryRecord,
-        setting: Option<(&str, &str)>,
-    ) -> Result<()> {
-        self.complete_control_command("telegram", id, reply, setting)
+        id: i64,
+        chat_id: &str,
+        user_id: &str,
+        text: &str,
+    ) -> Result<bool> {
+        Ok(self.lock().query_row(
+            "SELECT EXISTS(SELECT 1 FROM inbound_updates
+             WHERE channel='telegram' AND update_id=?1 AND chat_id=?2 AND user_id=?3
+               AND payload_text=?4 AND status='pending' AND telegram_private_command=1)",
+            params![id, chat_id, user_id, text],
+            |row| row.get(0),
+        )?)
     }
 
     pub(crate) fn issue_telegram_pairing_code(

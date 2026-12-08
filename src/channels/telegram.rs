@@ -15,7 +15,7 @@ use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
-use crate::channels::controls::{BOT_COMMANDS, is_local_command, split_command};
+use crate::channels::controls::{BOT_COMMANDS, is_local_command, private_command, split_command};
 use crate::channels::{CardRouter, Channel, ChannelCapabilities, OutboundCard};
 use crate::config::{AgentConfig, TelegramConfig};
 use crate::mailbox::{MailboxSender, MainEvent};
@@ -197,7 +197,15 @@ impl TelegramChannel {
         }
 
         if let Some(msg) = upd.message {
-            if let Some(file) = file {
+            let command_text = msg
+                .text
+                .as_deref()
+                .or(msg.caption.as_deref())
+                .map(str::trim)
+                .filter(|text| private_command(split_command(text).0).is_some());
+            if let Some(file) = file
+                && command_text.is_none()
+            {
                 let Some(user) = msg
                     .from
                     .filter(|u| !u.is_bot && allowed_ids.contains(&u.id))
@@ -220,8 +228,8 @@ impl TelegramChannel {
             let Some(user) = msg.from else {
                 return Ok(None);
             };
-            let Some(text) = msg
-                .text
+            let Some(text) = command_text
+                .or(msg.text.as_deref())
                 .map(|t| t.trim().to_string())
                 .filter(|t| !t.is_empty())
             else {
@@ -229,7 +237,13 @@ impl TelegramChannel {
             };
             let (command, args) = split_command(&text);
             let pair = command.split('@').next() == Some("/pair");
+            let private = private_command(command).is_some();
             if pair && (msg.chat.kind != "private" || user.is_bot || self.config_path.is_none()) {
+                return Ok(None);
+            }
+            if private
+                && (msg.chat.kind != "private" || user.is_bot || msg.forward_origin.is_some())
+            {
                 return Ok(None);
             }
             if !(pair && args.is_empty()) && !allowed_ids.contains(&user.id) {
@@ -248,6 +262,8 @@ impl TelegramChannel {
                 update_id: upd.update_id,
                 kind: if text == "/pair" {
                     "private_pair"
+                } else if private {
+                    "private_command"
                 } else {
                     "message"
                 }
@@ -340,6 +356,7 @@ impl TelegramChannel {
         chat_id: &str,
         text: &str,
         delivery: Option<&str>,
+        silent: bool,
     ) -> Result<String> {
         let sent = match delivery {
             Some(id) => self.store.outbox_text_parts_sent(id)?,
@@ -355,9 +372,9 @@ impl TelegramChannel {
                 .map_or(rest.len(), |(at, _)| at);
             let (part, remaining) = rest.split_at(end);
             if index >= sent {
-                let env: TgEnvelope<TgSentMessage> = self.post_tg_api(
-                    "sendMessage",
-                    &serde_json::json!({"chat_id": chat_id, "text": part, "disable_web_page_preview": true}),
+                let env = self.post_message(
+                    serde_json::json!({"chat_id": chat_id, "text": part, "disable_web_page_preview": true}),
+                    silent,
                 ).await?;
                 if !env.ok {
                     bail!(
@@ -380,11 +397,64 @@ impl TelegramChannel {
         Ok(last_id)
     }
 
+    fn dnd_active(&self, chat_id: &str) -> Result<bool> {
+        Ok(self
+            .store
+            .telegram_dnd_until(chat_id)?
+            .is_some_and(|until| until > now_ms()))
+    }
+
+    async fn post_message(
+        &self,
+        mut payload: serde_json::Value,
+        silent: bool,
+    ) -> Result<TgEnvelope<TgSentMessage>> {
+        if silent {
+            payload["disable_notification"] = serde_json::Value::Bool(true);
+        }
+        self.post_tg_api("sendMessage", &payload).await
+    }
+
+    async fn send_card_with_notification(
+        &self,
+        chat_id: &str,
+        card: &OutboundCard,
+        silent: bool,
+    ) -> Result<String> {
+        let env = self
+            .post_message(
+                serde_json::json!({
+                    "chat_id": chat_id,
+                    "text": card.text,
+                    "disable_web_page_preview": true,
+                    "reply_markup": Self::build_reply_markup(card),
+                }),
+                silent,
+            )
+            .await?;
+        if !env.ok {
+            bail!(
+                "Telegram send_card failed: {}",
+                env.description.unwrap_or_default()
+            );
+        }
+        Ok(env
+            .result
+            .map(|m| m.message_id.to_string())
+            .unwrap_or_default())
+    }
+
     async fn register_commands(&self) {
-        let commands = BOT_COMMANDS.map(|(command, description)| {
-            serde_json::json!({ "command": command, "description": description })
+        let commands = BOT_COMMANDS
+            .iter()
+            .map(
+                |spec| serde_json::json!({ "command": spec.name, "description": spec.description }),
+            )
+            .collect::<Vec<_>>();
+        let payload = serde_json::json!({
+            "commands": commands,
+            "scope": {"type": "all_private_chats"},
         });
-        let payload = serde_json::json!({ "commands": commands });
         loop {
             if self
                 .post_tg_api::<bool>("setMyCommands", &payload)
@@ -400,12 +470,19 @@ impl TelegramChannel {
 
     async fn normalize_command(&self, text: String) -> Result<Option<String>> {
         let (command, args) = split_command(&text);
-        let Some((name, target)) = command
-            .split_once('@')
-            .filter(|(name, _)| is_local_command(name))
-        else {
+        let Some((name, target)) = command.split_once('@').filter(|(name, _)| {
+            name.strip_prefix('/').is_some_and(|name| {
+                (1..=32).contains(&name.len())
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+            })
+        }) else {
             return Ok(Some(text));
         };
+        if target.is_empty() {
+            return Ok(None);
+        }
         let username = self
             .bot_username
             .get_or_try_init(|| async {
@@ -420,12 +497,16 @@ impl TelegramChannel {
                     .ok_or_else(|| anyhow!("Telegram getMe omitted bot username"))
             })
             .await?;
-        Ok(target.eq_ignore_ascii_case(username).then(|| {
-            if args.is_empty() {
-                name.to_string()
-            } else {
-                format!("{name} {args}")
-            }
+        if !target.eq_ignore_ascii_case(username) {
+            return Ok(None);
+        }
+        if !is_local_command(name) {
+            return Ok(Some(text));
+        }
+        Ok(Some(if args.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{name} {args}")
         }))
     }
 
@@ -520,7 +601,8 @@ impl TelegramChannel {
                 }
             }
         } else {
-            if !is_local_command(split_command(&rec.payload_text).0) {
+            let name = split_command(&rec.payload_text).0;
+            if !is_local_command(name) && private_command(name).is_none() {
                 self.store
                     .bind_inbound_reschedule("telegram", rec.update_id)?;
             }
@@ -639,37 +721,38 @@ impl Channel for TelegramChannel {
     }
 
     async fn send_text(&self, chat_id: &str, text: &str) -> Result<String> {
-        self.send_text_parts(chat_id, text, None).await
+        self.send_text_parts(chat_id, text, None, false).await
     }
 
     async fn send_outbox_text(&self, chat_id: &str, text: &str, delivery_id: &str) -> Result<()> {
-        self.send_text_parts(chat_id, text, Some(delivery_id))
+        self.send_text_parts(chat_id, text, Some(delivery_id), false)
             .await?;
         Ok(())
     }
 
     async fn send_card(&self, chat_id: &str, card: &OutboundCard) -> Result<String> {
-        let env: TgEnvelope<TgSentMessage> = self
-            .post_tg_api(
-                "sendMessage",
-                &serde_json::json!({
-                    "chat_id": chat_id,
-                    "text": card.text,
-                    "disable_web_page_preview": true,
-                    "reply_markup": Self::build_reply_markup(card),
-                }),
-            )
+        self.send_card_with_notification(chat_id, card, false).await
+    }
+
+    async fn send_proactive_text(&self, chat_id: &str, text: &str) -> Result<String> {
+        self.send_text_parts(chat_id, text, None, self.dnd_active(chat_id)?)
+            .await
+    }
+
+    async fn send_proactive_outbox_text(
+        &self,
+        chat_id: &str,
+        text: &str,
+        delivery_id: &str,
+    ) -> Result<()> {
+        self.send_text_parts(chat_id, text, Some(delivery_id), self.dnd_active(chat_id)?)
             .await?;
-        if !env.ok {
-            bail!(
-                "Telegram send_card failed: {}",
-                env.description.unwrap_or_default()
-            );
-        }
-        Ok(env
-            .result
-            .map(|m| m.message_id.to_string())
-            .unwrap_or_default())
+        Ok(())
+    }
+
+    async fn send_proactive_card(&self, chat_id: &str, card: &OutboundCard) -> Result<String> {
+        self.send_card_with_notification(chat_id, card, self.dnd_active(chat_id)?)
+            .await
     }
 
     async fn edit_card(&self, chat_id: &str, message_id: &str, card: &OutboundCard) -> Result<()> {
@@ -824,7 +907,9 @@ impl Channel for TelegramChannel {
                     .await
                 {
                     Ok(Some(rec)) => {
-                        if let Some(file) = file {
+                        if let Some(file) = file
+                            && rec.kind == "message"
+                        {
                             files.insert(rec.update_id, file);
                         }
                         batch_records.push(rec);

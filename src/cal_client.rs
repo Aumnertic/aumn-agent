@@ -256,10 +256,8 @@ fn deserialize_location<'de, D: serde::Deserializer<'de>>(
 
 #[derive(Debug, Deserialize)]
 struct EventsListEnvelope {
-    #[serde(default)]
-    events: Vec<CalendarEvent>,
-    #[serde(default)]
-    items: Vec<CalendarEvent>,
+    events: Option<Vec<CalendarEvent>>,
+    items: Option<Vec<CalendarEvent>>,
 }
 
 impl CalClient {
@@ -347,7 +345,9 @@ impl CalClient {
                 self.request_uds_bytes(sock_path, method, path_and_query, payload, idempotency_key),
             )
             .await
-            .with_context(|| format!("aumn-cal Unix socket request timed out at {path_and_query}"))?;
+            .with_context(|| {
+                format!("aumn-cal Unix socket request timed out at {path_and_query}")
+            })?;
         }
 
         let url = format!("{}{}", self.http_base_url, path_and_query);
@@ -390,7 +390,8 @@ impl CalClient {
         let stream = tokio::net::UnixStream::connect(sock_path)
             .await
             .with_context(|| format!("connect {}", sock_path.display()))?;
-        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
+        let (mut sender, conn) =
+            hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
         let hyper_method = hyper::Method::from_bytes(method.as_str().as_bytes())?;
         let mut req = Request::builder()
             .uri(path_and_query)
@@ -428,7 +429,9 @@ impl CalClient {
     }
 
     pub async fn healthz(&self) -> Result<bool> {
-        let _ = self.request_bytes(Method::GET, "/healthz", None, None).await?;
+        let _ = self
+            .request_bytes(Method::GET, "/healthz", None, None)
+            .await?;
         Ok(true)
     }
 
@@ -447,7 +450,11 @@ impl CalClient {
         self.call_json(Method::GET, &path, None).await
     }
 
-    pub async fn due_reminders(&self, within_mins: u32, use_hook: bool) -> Result<Vec<CalReminder>> {
+    pub async fn due_reminders(
+        &self,
+        within_mins: u32,
+        use_hook: bool,
+    ) -> Result<Vec<CalReminder>> {
         if use_hook && let Some(result) = self.reminder_probe().await? {
             return Ok(result);
         }
@@ -617,15 +624,27 @@ impl CalClient {
         self.cal_event(Method::PATCH, &path, Some(&body)).await
     }
 
-    pub async fn confirm_event(&self, event_id: &str, version: Option<i64>) -> Result<CalendarEvent> {
+    pub async fn confirm_event(
+        &self,
+        event_id: &str,
+        version: Option<i64>,
+    ) -> Result<CalendarEvent> {
         self.transition_event(event_id, "confirm", version).await
     }
 
-    pub async fn dismiss_event(&self, event_id: &str, version: Option<i64>) -> Result<CalendarEvent> {
+    pub async fn dismiss_event(
+        &self,
+        event_id: &str,
+        version: Option<i64>,
+    ) -> Result<CalendarEvent> {
         self.transition_event(event_id, "dismiss", version).await
     }
 
-    pub async fn cancel_event(&self, event_id: &str, version: Option<i64>) -> Result<CalendarEvent> {
+    pub async fn cancel_event(
+        &self,
+        event_id: &str,
+        version: Option<i64>,
+    ) -> Result<CalendarEvent> {
         self.transition_event(event_id, "cancel", version).await
     }
 
@@ -694,8 +713,13 @@ impl CalClient {
             None => self.get_todo(todo_id).await?.version,
         };
         let path = format!("/v1/todos/{}/{action}", url_encode(todo_id));
-        self.call(Method::POST, &path, Some(&json!({"version": version})), None)
-            .await
+        self.call(
+            Method::POST,
+            &path,
+            Some(&json!({"version": version})),
+            None,
+        )
+        .await
     }
 
     async fn cal_event(
@@ -746,11 +770,12 @@ fn parse_calendar_list(val: Value) -> Result<Vec<CalendarEvent>> {
         return Ok(serde_json::from_value(val)?);
     }
     let env: EventsListEnvelope = serde_json::from_value(val)?;
-    Ok(if !env.events.is_empty() {
-        env.events
-    } else {
-        env.items
-    })
+    match (env.events, env.items) {
+        (Some(events), _) if !events.is_empty() => Ok(events),
+        (_, Some(items)) => Ok(items),
+        (Some(events), None) => Ok(events),
+        (None, None) => anyhow::bail!("aumn-cal event list omitted events/items"),
+    }
 }
 
 fn parse_single_calendar_event(val: Value) -> Result<CalendarEvent> {
