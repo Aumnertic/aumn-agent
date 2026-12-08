@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum, error::ErrorKind};
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
@@ -27,6 +27,24 @@ use aumn_agent::store::{Store, now_ms};
 use aumn_agent::subagents::SubagentRuntime;
 use aumn_agent::subagents::providers::{ModelRegistry, ProbeTarget, run_llm_probe};
 use aumn_agent::wakeup::WakeupDispatcher;
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64"
+))]
+mod update;
+
+#[cfg(not(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64"
+)))]
+mod update {
+    pub(super) fn run(_check: bool) -> anyhow::Result<()> {
+        anyhow::bail!("update requires 64-bit Linux x86-64")
+    }
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -102,6 +120,12 @@ enum MemorySubcommands {
 enum Commands {
     /// Initialize ~/.aumn/agent with private settings, bundled skills and prompts
     Init,
+    /// Update the installed executable from the stable GitHub Release channel
+    Update {
+        /// Report whether a newer release is available
+        #[arg(long)]
+        check: bool,
+    },
     /// Migrate profile settings
     Config {
         #[command(subcommand)]
@@ -181,6 +205,17 @@ enum ConfigCommand {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    if let Some(Commands::Update { check }) = cli.command {
+        if cli.config.is_some() {
+            Cli::command()
+                .error(
+                    ErrorKind::ArgumentConflict,
+                    "update cannot be used with --config",
+                )
+                .exit();
+        }
+        return update::run(check);
+    }
     let config_path = AgentConfig::config_path(cli.config.as_deref());
     if matches!(
         cli.command,
@@ -245,7 +280,7 @@ async fn run(
     let cfg = AgentConfig::load(Some(&config_path))?;
 
     match cli.command.unwrap_or(Commands::Serve) {
-        Commands::Init | Commands::Config { .. } | Commands::Doctor => {
+        Commands::Init | Commands::Update { .. } | Commands::Config { .. } | Commands::Doctor => {
             unreachable!("handled before loading the service")
         }
         Commands::Telegram {

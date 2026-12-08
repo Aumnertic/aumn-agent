@@ -11,13 +11,10 @@ fi
 archive="$HOME/$upload"
 releases="$HOME/releases/aumn-agent"
 version="$releases/${digest:0:16}"
-installed=/usr/local/bin/aumn-agent
 incoming=''
-install_tmp=''
 cleanup() {
     rm -f -- "$archive"
     if [[ -n $incoming ]]; then rm -rf -- "$incoming"; fi
-    if [[ -n $install_tmp ]]; then sudo -n rm -f -- "$install_tmp"; fi
 }
 trap cleanup EXIT
 
@@ -43,14 +40,62 @@ else
     mv -T -- "$incoming" "$version"
     incoming=''
 fi
-if [[ ! -f $installed || -L $installed ]] || ! cmp -s -- "$version/aumn-agent" "$installed" \
+version_output=$("$version/aumn-agent" --version)
+
+# Keep the shared installation lock across the final comparison, replacement and checksum.
+sudo -n /bin/bash -p -s -- "$digest" "$version/aumn-agent" <<'INSTALL'
+set -euo pipefail
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+umask 077
+digest=$1
+source_file=$2
+directory=/usr/local/bin
+installed=$directory/aumn-agent
+lock=$directory/.aumn-agent-update.lock
+install_tmp=''
+trap 'if [[ -n $install_tmp ]]; then rm -f -- "$install_tmp"; fi' EXIT
+
+fail() {
+    printf '%s\n' "$1" >&2
+    exit 1
+}
+
+for dir in / /usr /usr/local "$directory"; do
+    [[ -d $dir && ! -L $dir ]] || fail "不安全的安装目录：$dir"
+    read -r uid mode <<< "$(stat -c '%u %a' -- "$dir")"
+    [[ $uid == 0 ]] && (( (8#$mode & 022) == 0 )) || fail "不安全的安装目录权限：$dir"
+done
+
+if [[ ! -e $lock && ! -L $lock ]] && (set -o noclobber; : > "$lock") 2>/dev/null; then
+    chown 0:0 -- "$lock"
+    chmod 0600 -- "$lock"
+fi
+[[ -f $lock && ! -L $lock ]] || fail "无效的安装锁：$lock"
+lock_fields='%u:%g:%a:%h:%d:%i'
+lock_stat=$(stat -c "$lock_fields" -- "$lock")
+[[ $lock_stat == 0:0:600:1:* ]] || fail "无效的安装锁权限：$lock"
+exec {lock_fd}< "$lock"
+[[ $(stat -Lc "$lock_fields" -- "/proc/$$/fd/$lock_fd") == "$lock_stat" ]] \
+    || fail "安装锁已变更：$lock"
+flock -xn "$lock_fd" || fail "安装锁忙：$lock"
+
+verify() {
+    local actual
+    actual=$(sha256sum < "$1")
+    [[ $actual == "$digest  -" ]] || fail "SHA-256 校验失败：$1"
+}
+
+if [[ ! -f $installed || -L $installed ]] || ! cmp -s -- "$source_file" "$installed" \
     || [[ $(stat -c '%u:%g:%a' -- "$installed") != 0:0:755 ]]; then
-    install_tmp=$(sudo -n mktemp -- /usr/local/bin/.aumn-agent-install.XXXXXXXX)
-    sudo -n install -o root -g root -m 0755 -- "$version/aumn-agent" "$install_tmp"
+    install_tmp=$(mktemp -- "$directory/.aumn-agent-install.XXXXXXXX")
+    install -o root -g root -m 0755 -- "$source_file" "$install_tmp"
     verify "$install_tmp"
-    sudo -n mv -Tf -- "$install_tmp" "$installed"
+    mv -Tf -- "$install_tmp" "$installed"
     install_tmp=''
 fi
 verify "$installed"
-"$installed" --version
+INSTALL
+
+installed=/usr/local/bin/aumn-agent
+printf '%s\n' "$version_output"
 printf '已安装 %s\n归档 %s/aumn-agent\nSHA-256 %s\n' "$installed" "$version" "$digest"

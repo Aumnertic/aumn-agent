@@ -43,7 +43,7 @@ aumn-agent update --check
 ## 4. 固定来源、认证与网络边界
 
 1. 固定 `https://api.github.com/repos/Aumnertic/aumn-agent`。先读取该仓库元数据并匹配 `id = 1488098128` 和 `full_name`（大小写不敏感），再 GET 同仓的 `/releases/latest`。两处只接受 `200`，拒绝重定向。GitHub API 请求设 `User-Agent`、`X-GitHub-Api-Version: 2026-03-10`，元数据请求用 `Accept: application/vnd.github+json`。Release 的 ID 为正整数，`published_at` 有值，`draft` 和 `prerelease` 均为 `false`，tag 符合稳定版本格式。两个指定资产各需恰好一个上传完成的条目，ID 为互异正整数，`size` 和 `digest` 符合契约。仅读取固定资产名，其他附件不参与选择。 [GitHub 仓库 API](https://docs.github.com/en/rest/repos/repos#get-a-repository) · [API 版本](https://docs.github.com/en/rest/about-the-rest-api/api-versions)
-2. 两个模式都从进程环境读取 `AUMN_AGENT_UPDATE_TOKEN`。提供仅对此仓有 `Contents: read` 权限的 fine-grained PAT 或 GitHub App 安装令牌。仅在固定 `api.github.com` 请求上发 `Authorization: Bearer …`。缺失或无效值在本地报错，GitHub 的 `401`、`403`、`404` 和 `429` 均以失败返回。凭据由操作者供应给当次调用，无命令行参数、磁盘持久化、`gh` 或通用令牌回退。 [GitHub Release 认证权限](https://docs.github.com/en/rest/releases/releases#get-the-latest-release) · [资产下载认证权限](https://docs.github.com/en/rest/releases/assets#get-a-release-asset)
+2. 两个模式都从进程环境读取 `AUMN_AGENT_UPDATE_TOKEN`。提供仅授权此仓库的 fine-grained PAT 或 GitHub App 安装令牌。仓库身份查询需要 `Metadata: read`，Release 查询和资产下载需要 `Contents: read`。仅在固定 `api.github.com` 请求上发 `Authorization: Bearer …`。缺失或语法无效的值在本地报错，GitHub 的 `401`、`403`、`404` 和 `429` 均以失败返回。凭据由操作者供应给当次调用，无命令行参数、磁盘持久化、`gh` 或通用令牌回退。 [仓库认证权限](https://docs.github.com/en/rest/repos/repos#get-a-repository) · [GitHub Release 认证权限](https://docs.github.com/en/rest/releases/releases#get-the-latest-release) · [资产下载认证权限](https://docs.github.com/en/rest/releases/assets#get-a-release-asset)
 3. 从选定 Release 的资产 ID 构造同仓 `/releases/assets/<id>` 请求，使用 `Accept: application/octet-stream`。接受 `200` 原始正文，或一次 `302` 到 `https://release-assets.githubusercontent.com` 的绝对 URL。只接受一个 `Location`，要求精确主机、有效端口 `443`、无用户信息和片段，目标返回 `200`。向 CDN 新建无认证、Cookie 和 Referer 的请求。忽略响应中的 `url`、`browser_download_url` 与 Release 文本。使用独立 reqwest 客户端，开启 HTTPS 证书和主机名校验，使用编译入的 WebPKI 根，禁用环境代理、自动重定向、压缩解码和自动重试。 [GitHub 资产 `200`/`302` 行为](https://docs.github.com/en/rest/releases/assets#get-a-release-asset) · [Release CDN 域名](https://docs.github.com/en/actions/reference/runners/self-hosted-runners#accessible-domains-by-function)
 4. 先下载 `.sha256`，比对其精确字节数与 API 提供的自身摘要，严格解析第 3 节的单行格式，再比对解析出的摘要与二进制资产 `digest`。一致才请求二进制。二进制流写入同目录私有暂存文件，验证实际字节数和 SHA-256 与两处摘要一致，并确认它至少有完整的 ELF64 小端标头，`e_machine = EM_X86_64`，类型为 `ET_EXEC` 或 `ET_DYN`。CI 负责静态 musl 检查。更新进程全程只读写字节。
 
@@ -65,7 +65,7 @@ aumn-agent update --check
 5. **提交替换。** 最后复核固定目录与目标仍指向已验证 inode，使用同目录 FD 的一次 `renameat` 将新文件原子替换到 `aumn-agent`，然后 `fsync` 该目录。`renameat` 是可见提交点。调用方在任一时刻可打开完整旧版或完整已验证新版，已运行进程仍持有旧 inode。范围限于支持这些语义的本地 Linux 文件系统。只读文件系统、目标挂载点等导致的写入或替换失败直接返回错误。 [Linux `renameat`](https://man7.org/linux/man-pages/man2/rename.2.html) · [Linux `fsync`](https://man7.org/linux/man-pages/man2/fsync.2.html)
 6. **明确失败边界。** 提交前的错误保留安装目标的原 inode 与字节，清理本次未提交的临时文件。已安全落盘的锁和回滚快照可保留。进程被强制终止时可遗留私有暂存文件，后续运行只认固定目标与校验通过的备份，管理员持同锁清理暂存。提交后若目录同步失败，退出 `1` 并明确报告「已替换，持久性未确认」及备份路径与摘要。此时不自动再次改写目标，由操作者在重启前复核磁盘上的目标与备份。
 
-后续实现需让 `install-release.sh` 的最终特权安装阶段持**同一把锁**，覆盖对目标的最后检查、原子替换和最终校验。发布账号继续先持原有 `.publish.lock` 完成归档，再获取公共锁。脚本与 updater 对公共锁采用相同的文件属性检查和有限争用行为。现场仍在使用会绕过公共锁的旧脚本时，须由操作者串行管理两个入口。运行中的 `serve` 无需加入安装锁。该锁约束合作的写方，具备 root 权限的其他进程属于主机信任边界。
+`install-release.sh` 的最终特权安装阶段持**同一把锁**，覆盖对目标的最后检查、原子替换和最终 SHA-256 校验。发布账号继续先持原有 `.publish.lock` 完成归档，再获取公共锁。脚本通过 `sudo -n /bin/bash` 在同一进程内持锁，归档构建的 `--help` 与 `--version` 由发布账号执行。脚本与 updater 对公共锁采用相同的文件属性检查和有限争用行为。现场仍在使用会绕过公共锁的旧脚本时，须由操作者串行管理两个入口。运行中的 `serve` 无需加入安装锁。该锁约束合作的写方，具备 root 权限的其他进程属于主机信任边界。
 
 ## 6. 首次安装、运行与回滚
 
@@ -75,7 +75,7 @@ aumn-agent update --check
 
 ## 7. 实现交付与验收
 
-实现从 CLI 早分发进入独立更新模块，复用锁定的 `reqwest`/Rustls、`sha2` 与 Linux 文件操作依赖。可直接引用锁文件中已有的 `semver` 和 `webpki-root-certs`。部署侧改动限于旧安装脚本的最终互斥阶段。并行 CI 实现第 3 节的接口契约。验收通过本地 HTTP 测试替身、临时目录和故障注入完成。测试注入的传输、目录、权限策略与时钟从测试代码构造，生产 CLI 无源地址或安装目录覆盖入口。
+实现从 CLI 早分发进入独立更新模块，复用锁定的 `reqwest`/Rustls、`sha2`，直接引用锁文件中已有的 `rustix`、`semver` 和 `webpki-root-certs`。锁与备份使用 Linux `renameat2(RENAME_NOREPLACE)` 发布，文件系统须支持该操作。部署侧改动限于旧安装脚本的最终互斥阶段。并行 CI 实现第 3 节的接口契约，首次发布带 updater 的版本时按该节对齐包版本与 tag。本次实现沿用 Cargo 基线版本 `0.2.0`。验收通过本地 HTTP 测试替身、临时目录和故障注入完成。测试注入的传输、目录、权限策略与时钟从测试代码构造，生产 CLI 无源地址或安装目录覆盖入口。
 
 | 验收项 | 可观察结果 |
 | --- | --- |
