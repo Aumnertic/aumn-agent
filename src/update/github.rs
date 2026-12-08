@@ -187,6 +187,7 @@ impl GitHub {
     }
 
     async fn get(&self, url: Url, api_accept: Option<&str>) -> Result<Response> {
+        ensure!(Instant::now() < self.deadline, "HTTP deadline exceeded");
         #[cfg(test)]
         let url = if let Some(origin) = &self.test_origin {
             let mut routed = origin.clone();
@@ -270,6 +271,7 @@ fn client_builder(read_timeout: Duration) -> reqwest::ClientBuilder {
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
+        .pool_max_idle_per_host(0)
         .referer(false)
         .no_gzip()
         .no_brotli()

@@ -1,5 +1,7 @@
 mod github;
 mod install;
+#[cfg(test)]
+mod tests;
 
 use std::cmp::Ordering;
 

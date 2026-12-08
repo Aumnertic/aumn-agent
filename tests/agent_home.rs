@@ -25,6 +25,101 @@ fn output(cmd: &mut Command) -> Result<String> {
     Ok(String::from_utf8(out.stdout)?)
 }
 
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64"
+))]
+#[test]
+fn update_parses_and_errors_without_accessing_the_profile() -> Result<()> {
+    use std::fs::{File, FileTimes};
+    use std::os::unix::fs::MetadataExt;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let dir = TempDir::new()?;
+    let home = dir.path().join("empty-home");
+    let cwd = dir.path();
+    assert!(output(agent(&home, cwd).args(["update", "--help"]))?.contains("--check"));
+    assert_eq!(
+        output(agent(&home, cwd).arg("--version"))?.trim(),
+        concat!("aumn-agent ", env!("CARGO_PKG_VERSION"))
+    );
+    let check = agent(&home, cwd).args(["update", "--check"]).output()?;
+    assert_eq!(check.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&check.stderr).contains("AUMN_AGENT_UPDATE_TOKEN"));
+    assert!(!home.exists());
+
+    let profile = home.join(".aumn/agent");
+    fs::create_dir_all(profile.join("data"))?;
+    let files: [(&str, &[u8]); 4] = [
+        ("agent.toml", b"invalid profile!"),
+        (
+            "secrets.env",
+            b"AUMN_AGENT_UPDATE_TOKEN='would-read-profile'\n",
+        ),
+        ("data/agent.db", b"sqlite fixture"),
+        ("data/agent.db-wal", b"wal fixture"),
+    ];
+    let attributes = |path: &Path| -> Result<_> {
+        let m = fs::metadata(path)?;
+        Ok((
+            m.dev(),
+            m.ino(),
+            m.len(),
+            m.accessed()?,
+            m.modified()?,
+            m.ctime(),
+            m.ctime_nsec(),
+        ))
+    };
+    let mut before = Vec::new();
+    for (name, bytes) in files {
+        let path = profile.join(name);
+        fs::write(&path, bytes)?;
+        File::options()
+            .write(true)
+            .open(&path)?
+            .set_times(FileTimes::new().set_accessed(UNIX_EPOCH + Duration::from_secs(1)))?;
+        before.push(attributes(&path)?);
+    }
+
+    let check = agent(&home, cwd).args(["update", "--check"]).output()?;
+    assert_eq!(check.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&check.stderr);
+    assert!(stderr.contains("set AUMN_AGENT_UPDATE_TOKEN"));
+    assert!(!stderr.contains("would-read-profile"));
+    let invalid = agent(&home, cwd)
+        .env("AUMN_AGENT_UPDATE_TOKEN", "fixture-invalid\nvalue")
+        .args(["update", "--check"])
+        .output()?;
+    assert_eq!(invalid.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&invalid.stderr);
+    assert!(stderr.contains("invalid AUMN_AGENT_UPDATE_TOKEN"));
+    assert!(!stderr.contains("fixture-invalid"));
+    for args in [
+        ["--config", "absent.toml", "update", "--check"],
+        ["update", "--check", "--config", "absent.toml"],
+    ] {
+        let conflict = agent(&home, cwd).args(args).output()?;
+        assert_eq!(conflict.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&conflict.stderr).contains("cannot be used with --config"));
+    }
+    if rustix::process::geteuid() != rustix::fs::Uid::ROOT {
+        let bare = agent(&home, cwd).arg("update").output()?;
+        assert_eq!(bare.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&bare.stderr).contains("effective UID 0"));
+    }
+    assert!(output(agent(&home, cwd).args(["update", "--help"]))?.contains("--check"));
+
+    for ((name, bytes), before) in files.into_iter().zip(before) {
+        let path = profile.join(name);
+        assert_eq!(attributes(&path)?, before);
+        assert_eq!(fs::read(path)?, bytes);
+    }
+    assert_eq!(fs::read_dir(&profile)?.count(), 3);
+    Ok(())
+}
+
 #[test]
 fn profile_is_private_repeatable_and_independent_of_cwd() -> Result<()> {
     let dir = TempDir::new()?;
