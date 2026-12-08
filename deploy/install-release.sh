@@ -88,8 +88,9 @@ verify() {
 if [[ ! -f $installed || -L $installed ]] || ! cmp -s -- "$source_file" "$installed" \
     || [[ $(stat -c '%u:%g:%a' -- "$installed") != 0:0:755 ]]; then
     install_tmp=$(mktemp -- "$directory/.aumn-agent-install.XXXXXXXX")
-    install -o root -g root -m 0755 -- "$source_file" "$install_tmp"
+    install -o root -g root -m 0600 -- "$source_file" "$install_tmp"
     verify "$install_tmp"
+    chmod 0755 -- "$install_tmp"
     mv -Tf -- "$install_tmp" "$installed"
     install_tmp=''
 fi
