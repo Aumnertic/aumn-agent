@@ -74,14 +74,8 @@ impl GitHub {
         let token =
             std::env::var(TOKEN_ENV).map_err(|_| anyhow!("set {TOKEN_ENV} in the environment"))?;
         let authorization = authorization(&token)?;
-        let roots = webpki_root_certs::TLS_SERVER_ROOT_CERTS
-            .iter()
-            .map(|cert| Certificate::from_der(cert.as_ref()))
-            .collect::<reqwest::Result<Vec<_>>>()
-            .map_err(|_| anyhow!("invalid compiled-in TLS trust roots"))?;
-        let client = client_builder(Duration::from_secs(10))
+        let client = client_builder(Duration::from_secs(10))?
             .https_only(true)
-            .tls_certs_only(roots)
             .build()
             .map_err(|_| anyhow!("could not initialize GitHub HTTPS client"))?;
         Ok(Self {
@@ -102,7 +96,7 @@ impl GitHub {
         total: Duration,
     ) -> Self {
         Self {
-            client: client_builder(read).build().unwrap(),
+            client: client_builder(read).unwrap().build().unwrap(),
             authorization: authorization("fixture-token").unwrap(),
             deadline: Instant::now() + total,
             json_timeout: json,
@@ -265,8 +259,15 @@ impl ReleaseMetadata {
     }
 }
 
-fn client_builder(read_timeout: Duration) -> reqwest::ClientBuilder {
-    Client::builder()
+fn client_builder(read_timeout: Duration) -> Result<reqwest::ClientBuilder> {
+    let roots = webpki_root_certs::TLS_SERVER_ROOT_CERTS
+        .iter()
+        .map(|cert| Certificate::from_der(cert.as_ref()))
+        .collect::<reqwest::Result<Vec<_>>>()
+        .map_err(|_| anyhow!("invalid compiled-in TLS trust roots"))?;
+    Ok(Client::builder()
+        .tls_backend_rustls()
+        .tls_certs_only(roots)
         .user_agent(concat!("aumn-agent/", env!("CARGO_PKG_VERSION")))
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -278,7 +279,7 @@ fn client_builder(read_timeout: Duration) -> reqwest::ClientBuilder {
         .no_deflate()
         .no_zstd()
         .connect_timeout(Duration::from_secs(5))
-        .read_timeout(read_timeout)
+        .read_timeout(read_timeout))
 }
 
 fn authorization(token: &str) -> Result<HeaderValue> {
