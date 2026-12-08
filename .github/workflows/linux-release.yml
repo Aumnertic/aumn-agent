@@ -1,0 +1,267 @@
+name: Linux musl release
+
+on:
+  pull_request:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  ASSET: aumn-agent-x86_64-unknown-linux-musl
+  MAX_BINARY_BYTES: '268435456'
+  STABLE_TAG_PATTERN: '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+  LC_ALL: C
+
+jobs:
+  build:
+    if: github.event_name != 'push' || github.event.created
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      commit: ${{ steps.checkout.outputs.commit }}
+    env:
+      TARGET: x86_64-unknown-linux-musl
+      RUSTUP_TOOLCHAIN: '1.100.1'
+      ZIG_VERSION: '0.17.1'
+      ZIG_SHA256: 3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        id: checkout
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check release tag source
+        if: github.event_name == 'push'
+        env:
+          REF_PROTECTED: ${{ github.ref_protected }}
+        run: |
+          if [[ $REF_PROTECTED != true ]]; then
+            echo '::error::Release tags must be covered by an active tag ruleset.'
+            exit 1
+          fi
+          if [[ ! $GITHUB_REF_NAME =~ $STABLE_TAG_PATTERN ]]; then
+            echo '::error::Expected a canonical stable release tag (vMAJOR.MINOR.PATCH).'
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor HEAD refs/remotes/origin/main; then
+            echo '::error::The tagged commit must be in the history of main.'
+            exit 1
+          fi
+
+      - name: Check Cargo package and lockfile versions
+        id: package
+        run: |
+          version=$(python3 - <<'PY'
+          import tomllib
+
+          with open("Cargo.toml", "rb") as manifest:
+              version = tomllib.load(manifest)["package"]["version"]
+          with open("Cargo.lock", "rb") as lockfile:
+              packages = tomllib.load(lockfile)["package"]
+          locked = [
+              package["version"] for package in packages
+              if package["name"] == "aumn-agent" and "source" not in package
+          ]
+          if locked != [version]:
+              raise SystemExit("::error::The aumn-agent versions in Cargo.toml and Cargo.lock differ.")
+          print(version)
+          PY
+          )
+          if [[ $GITHUB_EVENT_NAME == push && $GITHUB_REF_NAME != "v$version" ]]; then
+            printf '::error::Release tag %s must match Cargo version v%s.\n' "$GITHUB_REF_NAME" "$version"
+            exit 1
+          fi
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+
+      - name: Install pinned Rust and Zig
+        working-directory: ${{ runner.temp }}
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target "$TARGET" --no-self-update
+          rustc --version
+          archive="zig-x86_64-linux-$ZIG_VERSION.tar.xz"
+          curl --fail --show-error --silent --location --retry 3 --connect-timeout 15 --max-time 120 \
+            --output "$archive" "https://ziglang.org/download/$ZIG_VERSION/$archive"
+          printf '%s  %s\n' "$ZIG_SHA256" "$archive" | sha256sum --check --strict
+          tar -xJf "$archive"
+          "./${archive%.tar.xz}/zig" version
+          printf '%s\n' "$PWD/${archive%.tar.xz}" >> "$GITHUB_PATH"
+
+      - name: Build static Linux binary
+        env:
+          CC_x86_64_unknown_linux_musl: ${{ github.workspace }}/deploy/zig-musl-cc
+          AR_x86_64_unknown_linux_musl: zig ar
+          CFLAGS_x86_64_unknown_linux_musl: -fsanitize-trap=undefined
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+          # Build the bundled AWS-LC through cc-rs with the same Zig toolchain.
+          AWS_LC_SYS_CMAKE_BUILDER: '0'
+        run: |
+          cargo build --locked --release --target "$TARGET" --bin aumn-agent \
+            --target-dir "$RUNNER_TEMP/target"
+
+      - name: Verify binary and write checksum
+        env:
+          VERSION: ${{ steps.package.outputs.version }}
+        run: |
+          release_dir="$RUNNER_TEMP/release"
+          install -Dm755 -- "$RUNNER_TEMP/target/$TARGET/release/aumn-agent" "$release_dir/$ASSET"
+          cd -- "$release_dir"
+          size=$(stat -c %s -- "$ASSET")
+          if (( size == 0 || size > MAX_BINARY_BYTES )); then
+            echo '::error::Release binary must be between 1 byte and 256 MiB.'
+            exit 1
+          fi
+          format=$(file -b -- "$ASSET")
+          printf '%s\n' "$format"
+          case "$format" in
+            'ELF 64-bit LSB '*executable*'x86-64'*'statically linked'*) ;;
+            'ELF 64-bit LSB '*executable*'x86-64'*'static-pie linked'*) ;;
+            *) echo '::error::Expected a static x86-64 ELF executable.'; exit 1 ;;
+          esac
+          headers=$(readelf --wide --program-headers --dynamic "$ASSET")
+          if grep -Eq '^[[:space:]]*INTERP[[:space:]]|\(NEEDED\)' <<< "$headers"; then
+            echo '::error::The binary requires a dynamic loader or shared libraries.'
+            exit 1
+          fi
+          timeout 15s "./$ASSET" --help > /dev/null
+          actual_version=$(timeout 15s "./$ASSET" --version)
+          if [[ $actual_version != "aumn-agent $VERSION" ]]; then
+            printf '::error::Expected aumn-agent %s, got %s.\n' "$VERSION" "$actual_version"
+            exit 1
+          fi
+          printf '%s\n' "$actual_version"
+          sha256sum -- "$ASSET" > "$ASSET.sha256"
+
+      - name: Upload binary and checksum
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ env.ASSET }}-${{ github.run_attempt }}
+          archive: true
+          path: |
+            ${{ runner.temp }}/release/${{ env.ASSET }}
+            ${{ runner.temp }}/release/${{ env.ASSET }}.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    if: >-
+      github.event_name == 'push' && github.ref_type == 'tag' &&
+      github.event.created && github.ref_protected
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    concurrency:
+      group: linux-musl-release
+      cancel-in-progress: false
+
+    steps:
+      - name: Download this run's verified artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact-id }}
+          digest-mismatch: error
+          path: ${{ runner.temp }}/release
+
+      - name: Publish verified draft release
+        working-directory: ${{ runner.temp }}/release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILT_COMMIT: ${{ needs.build.outputs.commit }}
+        run: |
+          api() {
+            gh api --hostname github.com -H 'Accept: application/vnd.github+json' \
+              -H 'X-GitHub-Api-Version: 2026-03-10' "$@"
+          }
+
+          verify_tag_commit() {
+            local commit
+            commit=$(api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$GITHUB_REF_NAME" | jq -er .sha)
+            if [[ -z $BUILT_COMMIT || $commit != "$BUILT_COMMIT" ]]; then
+              echo '::error::The remote tag no longer points to the built commit.'
+              exit 1
+            fi
+          }
+
+          sha256sum -- "$ASSET" | cmp - "$ASSET.sha256"
+          verify_tag_commit
+          releases="repos/$GITHUB_REPOSITORY/releases"
+          existing=$(api --paginate --slurp "$releases?per_page=100")
+          duplicate=$(jq --arg tag "$GITHUB_REF_NAME" 'any(.[][]; .tag_name == $tag)' <<< "$existing")
+          if [[ $duplicate == true ]]; then
+            echo '::error::This tag already has a release or draft. Review it before retrying.'
+            exit 1
+          fi
+
+          # All published stable releases participate in the version comparison.
+          highest_tag=$(
+            {
+              printf '%s\n' "$GITHUB_REF_NAME"
+              jq -r --arg pattern "$STABLE_TAG_PATTERN" '
+                .[][] | select(.draft == false and .prerelease == false) |
+                .tag_name | select(test($pattern))
+              ' <<< "$existing"
+            } | sort --version-sort | tail -n 1
+          )
+          make_latest=false
+          if [[ $highest_tag == "$GITHUB_REF_NAME" ]]; then
+            make_latest=true
+          fi
+
+          release_id=$(api --method POST "$releases" -f tag_name="$GITHUB_REF_NAME" \
+            -f target_commitish="$BUILT_COMMIT" -F draft=true -F generate_release_notes=true |
+            jq -er --arg tag "$GITHUB_REF_NAME" '
+              select(.draft == true and .tag_name == $tag) |
+              .id | select(type == "number" and . > 0 and . == floor)
+            ')
+          release_path="$releases/$release_id"
+          printf 'Created draft release %s for %s\n' "$release_id" "$GITHUB_REF_NAME"
+
+          for file in "$ASSET" "$ASSET.sha256"; do
+            size=$(stat -c %s -- "$file")
+            api --method POST --silent --input "$file" -H 'Content-Type: application/octet-stream' \
+              -H "Content-Length: $size" "https://uploads.github.com/$release_path/assets?name=$file"
+          done
+
+          draft=$(api "$release_path")
+          if ! jq -e --arg tag "$GITHUB_REF_NAME" --argjson id "$release_id" '
+            .id == $id and .tag_name == $tag and .draft == true and .prerelease == false and
+            (.assets | type == "array" and length == 2 and
+              all(.[]; .id | type == "number" and . > 0 and . == floor) and
+              (map(.id) | unique | length == 2))
+          ' <<< "$draft" > /dev/null; then
+            echo '::error::Expected a stable draft with two distinct release asset IDs.'
+            exit 1
+          fi
+          for file in "$ASSET" "$ASSET.sha256"; do
+            size=$(stat -c %s -- "$file")
+            digest=$(sha256sum -- "$file")
+            if ! jq -e --arg name "$file" --argjson size "$size" --arg digest "sha256:${digest%% *}" '
+              [.assets[] | select(.name == $name and .state == "uploaded" and
+                .size == $size and .digest == $digest)] | length == 1
+            ' <<< "$draft" > /dev/null; then
+              printf '::error::Draft asset %s failed its state, size or digest check.\n' "$file"
+              exit 1
+            fi
+          done
+
+          verify_tag_commit
+          api --method PATCH "$release_path" -F draft=false -f make_latest="$make_latest" |
+            jq -e --arg tag "$GITHUB_REF_NAME" --argjson id "$release_id" '
+              .id == $id and .tag_name == $tag and .draft == false and .prerelease == false and
+              (.published_at | type == "string" and length > 0)
+            ' > /dev/null
+          printf 'Published release %s for %s (make_latest=%s)\n' "$release_id" "$GITHUB_REF_NAME" "$make_latest"
