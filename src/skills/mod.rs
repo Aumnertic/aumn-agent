@@ -23,8 +23,8 @@ use tracing::warn;
 
 use crate::config::SkillsConfig;
 use crate::store::{Store, UnlockedSkillTool, now_ms};
-use crate::tools::AgentToolError;
 use crate::tools::workspace::{ProcessGroupKillGuard, scrub_subprocess_env};
+use crate::tools::{AgentToolError, telegram_messages::SendTelegramMessagesTool};
 
 const FRONTMATTER_MAX_BYTES: u64 = 64 * 1024;
 const SKILL_TOOL_MAX_OUTPUT_BYTES: usize = 64 * 1024;
@@ -40,6 +40,7 @@ const RESIDENT_TOOL_NAMES: &[&str] = &[
     "dispatch_subagent",
     "manage_subagents",
     "manage_hooks",
+    SendTelegramMessagesTool::NAME,
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]

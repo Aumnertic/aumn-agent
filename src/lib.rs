@@ -12,6 +12,7 @@ pub mod mcp;
 pub mod memory;
 pub mod patrol;
 pub mod scheduler;
+mod service_probe;
 pub mod skills;
 pub mod store;
 pub mod subagents;

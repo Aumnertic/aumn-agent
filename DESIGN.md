@@ -167,6 +167,12 @@ model = "gemini-3.8-flash"
 reasoning_effort = "high"
 ```
 
+### 4.5 Telegram 回合内多条回复
+
+主助手可在已认证的 Telegram 对话中调用 `send_telegram_messages`，为当前聊天排入最多四条非空文本，每条最多 4096 字符。回合完成后按工具调用和数组顺序投递，每条占一个气泡。模型的最终文本如有内容，排在这些气泡之后，沿用普通回复的长度切分。
+
+会话历史、入站完成状态和待发回复在同一事务落盘。Telegram 返回消息 ID 后，发件队列记录该条进度，重试从首条未确认的消息继续。Telegram `sendMessage` 没有幂等键。若 Telegram 已接收但响应丢失，或本地在写入进度前退出，恢复时可能重复投递这条未确认消息。
+
 ---
 
 ## 5. `agent.db` 核心表结构
@@ -290,6 +296,8 @@ CREATE TABLE outbound_deliveries (
 
 ## 6. 东京 `tokyo` 独立部署约定
 
+GitHub Actions 构建与 GitHub Release 发布流程见 [Linux x86_64 发布](RELEASE.md)。
+
 - 在 Mac 上运行 `./publish.sh` 即可构建当前工作树并发布 CLI。本机需要 Cargo、`x86_64-unknown-linux-musl` Rust 目标、Zig、jq 和 Rex。首次可用 `rustup target add x86_64-unknown-linux-musl` 安装 Rust 目标。脚本可从 PATH 或 Rex.app 找到 Rex，也可用 `REX_BIN` 指定路径。
 - 发布通过 Rex 的 `gcp` 主机和 `tokyo` 会话传输。服务器校验 SHA-256，在 `~/releases/aumn-agent/<SHA-256 前 16 位>/aumn-agent` 归档，通过 `sudo -n` 原子安装到 `/usr/local/bin/aumn-agent`，然后验证已安装的命令。服务启停由 systemd 单独管理。
 - `aumn-agent init` 在当前账号的 `~/.aumn/agent/` 生成私有目录。首次使用默认配置的命令也会初始化。重复执行 init 会补齐缺失的内置 Skill 和提示词，并保留已编辑的文件。
@@ -297,7 +305,10 @@ CREATE TABLE outbound_deliveries (
 - `data/agent.db` 保存会话、配对、待发通知、任务与调度记录。`data/hooks/` 保存探针状态。`memory/` 是记忆 Git 仓，`workspace/` 是默认工作目录，持久化任务工作树位于 `data/coder-worktrees/`。
 - `skills/<名称>/SKILL.md` 和 `prompts/` 可直接编辑。`mcp/config.toml` 的顶层包含 `enabled`、`approval_mode`、`[[servers]]` 和 `[[rules]]`，其中 stdio 的相对工作目录以 `mcp/` 为基准。该文件存在时提供完整的 MCP 设置。旧的内联 `[mcp]` 可以通过 init 导出到单独的文件。
 - `--config /path/to/agent.toml` 仍可显式选择其他配置。独立配置保留原有的内联 MCP、进程环境与相对路径行为。
-- 用运行 `serve` 的账号执行 `aumn-agent doctor`，检查当前进程的 PATH、配置、目录权限和依赖。Hub 与 Cal 使用只读 API 验证访问权限。报告只显示凭据状态，有失败项时返回非零退出码。
+- 用运行 `serve` 的账号执行 `aumn-agent doctor`，检查当前进程的 PATH、配置、目录权限和依赖。只复查内部服务时运行 `aumn-agent doctor --services-only`。如果 `serve` 带有 `--config`，复查也应选择同一份配置并使用相同的服务账号环境。
+- 两种模式都用实际客户端并行请求 Hub 的配置消费者游标和 Cal 的一分钟 agenda（仅查日程）。每个只读请求设有 5 秒超时和 64 KiB 响应体上限。优先选用配置的 UDS，套接字缺失时使用配置的 HTTP 后备地址。HTTP 后备只接受环回 HTTP 或 HTTPS，请求不跟随重定向。
+- `只读 API 访问通过` 表示该请求成功且响应格式符合预期。报告区分不可达、超时、HTTP 401（凭据）、HTTP 403（访问权限）、HTTP 5xx（服务故障）及异常响应，并给出对应的检查步骤。输出不包含凭据或服务返回内容。
+- `doctor` 以只读方式读取现有数据库中的 `hub-urgent`、`hub-digest`、`cal-reminders`，显示熔断、启用状态、连续失败次数和最近结果。按当前配置应运行的 Hook 若已熔断，即使 API 恢复也会报告失败并返回非零。修复后，先以服务账号复查只读 API，再请主 Agent 调用 `manage_hooks`，对相应 Hook 执行 `enable` 以复位熔断。CLI 检查按需运行，自动熔断和告警复用现有 Hook。
 - `[models.main_fallback]` 可配置备用模型。例如设置 `provider = "codex_oauth"` 和 `model = "gpt-6.2-sol"`，使用 Agent 专用 Codex 登录。备用 Gemini 接入使用自己的 `api_base_url` 和 `AUMN_MAIN_FALLBACK_API_KEY`。当主模型暂时不可用，同一回合续用工具结果，冷却 30 秒后用真实请求检查恢复。Telegram 会话实际切到备用或切回主路时，发件队列会发送一条包含模型名的通知。
 - 达到 `models.main.max_history_messages` 时，会话将较早消息合并为一条摘要并保留近期原文。摘要和覆盖位置保存在 `agent.db`，原始消息仍供检索和归档。
 - `[models.acp_coder]` 默认使用 Codex。默认 `model = "gpt-6.2-sol"`、`reasoning_effort = "max"`。省略 `service_tier` 时，6.2 Sol 用 `ultrafast`，6.2 Astra 用 `fast`。可显式配置 `service_tier` 和 `reasoning_effort`，档位由 Codex 按登录账号的可用权限处理。[Codex 配置参考](https://learn.chatgpt.com/docs/config-file/config-reference)
@@ -315,3 +326,21 @@ service_tier = "fast"
 reasoning_effort = "max"
 allow_outside_workspace = true
 ```
+
+## 7. 主 Agent 定时核查
+
+在可信的 `agent.toml` 中加入任务并重启 `serve`。每项需要唯一的 `id`、五段 `cron`、IANA `timezone` 和核查 `prompt`。`id` 可用 1 至 64 个 ASCII 字母、数字、连字符或下划线。以下任务在上海时间每个工作日 09:15 核查日程。
+
+```toml
+[[scheduler.cron_tasks]]
+id = "weekday-calendar"
+cron = "15 9 * * MON-FRI"
+timezone = "Asia/Shanghai"
+prompt = "核查今天已确认的日程，简要汇报时间安排和冲突。"
+```
+
+- 五段依次为分钟、小时、月中日期、月份和星期，支持通配符、列表、范围和步长。月份和星期支持英文缩写。月中日期和星期都有限制时，默认匹配任意一项。
+- `scheduler.cron_tasks` 默认为空。`scheduler.enabled = false` 会停用定时核查。计划和指令只从本地配置读取。核查使用主模型，以及现有的 `calendar_query`、`inbox_search`、`inbox_context` 只读工具。
+- Scheduler 每 10 秒检查当前分钟。停机或延迟期间已经过去且尚未入队的分钟直接跳过，启动时仍可触发当前分钟。夏令时跳过的本地时间不会触发，回拨时同一个本地分钟对应两个 UTC 时刻，各可触发一次。
+- 持久化唤醒队列以任务 ID 和计划 UTC 毫秒去重，覆盖重复 tick 和重启。重启后按当前配置恢复已入队任务。任务已删除、时刻已不匹配或 Scheduler 已关闭时跳过。失败沿用唤醒队列的重试策略，已生成的报告由发件队列继续投递。
+- 定时核查在巡检静默时段内仍可运行。非空报告通过持久化发件箱发给主通道的默认会话，遵循该会话现有的免打扰设置。

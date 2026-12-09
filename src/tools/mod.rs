@@ -14,6 +14,7 @@ pub use inbox::InboxTool;
 pub mod inspect;
 mod memory;
 pub use memory::{MemoryReadArgs, MemoryReadTool, MemorySearchArgs, MemorySearchTool, MemoryTool};
+pub(crate) mod telegram_messages;
 pub mod workspace;
 pub use workspace::{EditTool, ReadTool, ShellTool, WorkspacePolicy, WriteTool};
 
