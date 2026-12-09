@@ -98,8 +98,21 @@ jobs:
           "./${archive%.tar.xz}/zig" version
           printf '%s\n' "$PWD/${archive%.tar.xz}" >> "$GITHUB_PATH"
 
+      - name: Install Linux sandbox dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap
+          probe_bwrap() {
+            bwrap --ro-bind / / --unshare-pid --die-with-parent --cap-drop ALL \
+              --proc /proc --dev /dev /bin/true
+          }
+          if ! probe_bwrap 2>/dev/null; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+            probe_bwrap
+          fi
+
       - name: Test Linux x86-64
-        run: cargo test --locked --jobs 2
+        run: cargo test --locked --jobs 2 --target-dir "$RUNNER_TEMP/target"
 
       - name: Build static Linux binary
         env:
