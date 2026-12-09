@@ -282,6 +282,7 @@ impl Scheduler {
             channel: None,
             chat_id: None,
             text: format!("{}\n\n{}", kind.title(), text),
+            telegram_messages: Vec::new(),
             briefing: Some(BriefingReceipt { kind, date }),
             reschedule_prompt: false,
             stopped_calendar_update: None,

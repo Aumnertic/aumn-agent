@@ -23,6 +23,23 @@ use crate::store::{InboundUpdateRecord, KV_TG_OFFSET, Store, now_ms};
 
 pub use pairing::confirm_pairing;
 
+pub(crate) const TEXT_CHAR_LIMIT: usize = 4096;
+
+fn text_parts(mut text: &str) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || {
+        if text.is_empty() {
+            return None;
+        }
+        let end = text
+            .char_indices()
+            .nth(TEXT_CHAR_LIMIT)
+            .map_or(text.len(), |(at, _)| at);
+        let (part, remaining) = text.split_at(end);
+        text = remaining;
+        Some(part)
+    })
+}
+
 /// Sanitizes `reqwest::Error` at the Telegram HTTP boundary so neither `Display` nor `Debug`
 /// (`?err`) can EVER leak the `/bot<TELEGRAM_BOT_TOKEN>/...` request URL into logs!
 #[derive(Debug, thiserror::Error)]
@@ -358,41 +375,45 @@ impl TelegramChannel {
         delivery: Option<&str>,
         silent: bool,
     ) -> Result<String> {
+        self.send_text_sequence(chat_id, std::iter::once(text), delivery, silent)
+            .await
+    }
+
+    async fn send_text_sequence<'a>(
+        &self,
+        chat_id: &str,
+        texts: impl Iterator<Item = &'a str> + Send,
+        delivery: Option<&str>,
+        silent: bool,
+    ) -> Result<String> {
         let sent = match delivery {
             Some(id) => self.store.outbox_text_parts_sent(id)?,
             None => 0,
         };
         let mut last_id = String::new();
-        let mut rest = text;
-        let mut index = 0;
-        while !rest.is_empty() {
-            let end = rest
-                .char_indices()
-                .nth(4096)
-                .map_or(rest.len(), |(at, _)| at);
-            let (part, remaining) = rest.split_at(end);
-            if index >= sent {
-                let env = self.post_message(
+        for (index, part) in texts.flat_map(text_parts).enumerate().skip(sent) {
+            let env = self
+                .post_message(
                     serde_json::json!({"chat_id": chat_id, "text": part, "disable_web_page_preview": true}),
                     silent,
-                ).await?;
-                if !env.ok {
-                    bail!(
-                        "Telegram sendMessage failed: {}",
-                        env.description.unwrap_or_default()
-                    );
-                }
-                last_id = env
-                    .result
-                    .ok_or_else(|| anyhow!("Telegram sendMessage omitted message_id"))?
-                    .message_id
-                    .to_string();
-                if let Some(id) = delivery {
-                    self.store.mark_outbox_text_part(id, index)?;
-                }
+                )
+                .await?;
+            if !env.ok {
+                bail!(
+                    "Telegram sendMessage failed: {}",
+                    env.description.unwrap_or_default()
+                );
             }
-            rest = remaining;
-            index += 1;
+            last_id = env
+                .result
+                .ok_or_else(|| anyhow!("Telegram sendMessage omitted message_id"))?
+                .message_id
+                .to_string();
+            // A lost response or a crash before this write can leave an accepted part
+            // unconfirmed. Recovery retries that part because sendMessage has no idempotency key.
+            if let Some(id) = delivery {
+                self.store.mark_outbox_text_part(id, index)?;
+            }
         }
         Ok(last_id)
     }
@@ -727,6 +748,26 @@ impl Channel for TelegramChannel {
     async fn send_outbox_text(&self, chat_id: &str, text: &str, delivery_id: &str) -> Result<()> {
         self.send_text_parts(chat_id, text, Some(delivery_id), false)
             .await?;
+        Ok(())
+    }
+
+    fn supports_outbox_texts(&self) -> bool {
+        true
+    }
+
+    async fn send_outbox_texts(
+        &self,
+        chat_id: &str,
+        texts: &[String],
+        delivery_id: &str,
+    ) -> Result<()> {
+        self.send_text_sequence(
+            chat_id,
+            texts.iter().map(String::as_str),
+            Some(delivery_id),
+            false,
+        )
+        .await?;
         Ok(())
     }
 

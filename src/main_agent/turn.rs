@@ -1,13 +1,13 @@
 use std::sync::Arc;
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use rig_agent::Agent;
 use rig_agent::run::{
     AgentRun, AgentRunStep, ModelTurnOutcome, PendingToolCall, prepare::prepare_request,
 };
 use rig_core::{
     completion::Message,
-    tool::{ToolContext, ToolOutput, ToolResult},
+    tool::{Tool, ToolContext, ToolOutput, ToolResult},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -16,7 +16,12 @@ use crate::config::MainMode;
 use crate::store::{CompletedChatTurn, Store};
 use crate::tools::approval::{ReviewCall, ReviewStatus, ReviewTurn};
 use crate::tools::{
-    CalendarQuickActTool, DispatchSubagentArgs, InboundToolCall, inbox::InboxArgs,
+    CalendarQuickActTool, DispatchSubagentArgs, InboundToolCall,
+    inbox::InboxArgs,
+    telegram_messages::{
+        MAX_TELEGRAM_MESSAGES_PER_TURN, QueuedTelegramMessages, SendTelegramMessagesTool,
+        TelegramReplyBudget,
+    },
     workspace::ShellArgs,
 };
 
@@ -40,6 +45,8 @@ struct SavedTurn {
     main_mode: Option<MainMode>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     media_notices: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    telegram_messages: Vec<String>,
     #[serde(default)]
     observations: Vec<Value>,
 }
@@ -86,6 +93,7 @@ impl SavedTurn {
             effects: Vec::new(),
             main_mode: None,
             media_notices: Vec::new(),
+            telegram_messages: Vec::new(),
             observations: Vec::new(),
         }
     }
@@ -134,6 +142,7 @@ pub(super) struct UserTurn<'a> {
     pub review: Arc<ReviewTurn>,
     pub checkpoint: Option<String>,
     pub attachments: Vec<crate::channels::attachments::Attachment>,
+    pub telegram_messages_enabled: bool,
 }
 
 impl UserTurn<'_> {
@@ -303,6 +312,7 @@ impl UserTurn<'_> {
                     return Ok(CompletedChatTurn {
                         input: turn.user_input,
                         reply: text.trim().to_owned(),
+                        telegram_messages: turn.telegram_messages,
                         attachments: self
                             .attachments
                             .iter()
@@ -381,7 +391,7 @@ impl UserTurn<'_> {
         &self,
         agent: &Agent,
         calendar: &CalendarQuickActTool,
-        turn: &SavedTurn,
+        turn: &mut SavedTurn,
         name: &str,
         args: &str,
         replay_operation: Option<&str>,
@@ -409,8 +419,22 @@ impl UserTurn<'_> {
             }
             context.insert(InboundToolCall(key))?;
         }
+        let queue_telegram =
+            self.telegram_messages_enabled && name == SendTelegramMessagesTool::NAME;
+        if queue_telegram {
+            let remaining =
+                MAX_TELEGRAM_MESSAGES_PER_TURN.saturating_sub(turn.telegram_messages.len());
+            context.insert(TelegramReplyBudget(remaining))?;
+        }
         let tools = agent.tool_server_handle().toolset();
         let result = tools.execute(name, args, &mut context).await;
+        if queue_telegram && result.is_success() {
+            let QueuedTelegramMessages(messages) = context
+                .result()?
+                .context("Telegram tool succeeded without queued messages")?;
+            // The caller checkpoints these messages together with the answered tool call.
+            turn.telegram_messages.extend(messages);
+        }
         if name == "cal"
             && result.is_error()
             && let Some((channel, id)) = self.inbound

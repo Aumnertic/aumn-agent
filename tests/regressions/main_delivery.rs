@@ -1,6 +1,12 @@
 use super::*;
 use tokio::sync::Notify;
 
+#[derive(PartialEq, Eq)]
+pub(super) enum SendMessageFault {
+    Rejected,
+    LostResponse,
+}
+
 #[derive(Default)]
 pub(super) struct Faults {
     pub hold_list: AtomicBool,
@@ -12,9 +18,11 @@ pub(super) struct Faults {
     pub hold_undo_card: AtomicBool,
     pub undo_card_entered: Notify,
     pub release_undo_card: Notify,
-    pub fail_tail: AtomicBool,
+    pub send_messages: Mutex<HashMap<&'static str, SendMessageFault>>,
     pub master: Mutex<Option<CalendarEvent>>,
 }
+
+const TELEGRAM_MESSAGES: [&str; 4] = ["结论\n\n详情", "第二项", "第三项", "第四项"];
 
 pub(super) fn tool_reply(mode: &str, body: &Value) -> Option<Value> {
     let last = body["contents"].as_array()?.last()?.to_string();
@@ -29,6 +37,20 @@ pub(super) fn tool_reply(mode: &str, body: &Value) -> Option<Value> {
             {"functionCall":{"name":"dispatch_subagent","args":{"role":"assistant_worker","title":"batch worker","spec":"report"}}},
             {"functionCall":{"name":"manage_hooks","args":{"op":"upsert","name":"batch-watch","description":"watch this batch","script":"source \"$AUMN_HOOK_RUNTIME\"\nsilent \"ok\"","poll_interval_secs":60,"wake_prompt":"check"}}},
             {"functionCall":{"name":"cal","args":{"op":"list"}}},
+        ]),
+        "telegram_messages" => {
+            let call = |args| json!({"functionCall":{"name":"send_telegram_messages","args":args}});
+            json!([
+                call(json!({"messages":["发错聊天"],"chat_id":"10001"})),
+                call(json!({"messages":TELEGRAM_MESSAGES[..2]})),
+                call(json!({"messages":["整批拒绝", " \n"]})),
+                call(json!({"messages":["测".repeat(4097)]})),
+                call(json!({"messages":TELEGRAM_MESSAGES[2..]})),
+                call(json!({"messages":["超过本轮上限"]})),
+            ])
+        }
+        "telegram_messages_only" => json!([
+            {"functionCall":{"name":"send_telegram_messages","args":{"messages":TELEGRAM_MESSAGES[..2]}}}
         ]),
         "correct_time" if last.contains("10:00") || last.contains("14:00") => {
             let start = if last.contains("14:00") {
@@ -287,7 +309,12 @@ async fn telegram_resumes_long_text_after_its_last_acknowledged_chunk() -> Resul
     let first = build_main(&cfg, store.clone(), tg, &tx);
     let text = format!("{}🦀尾", "测".repeat(4095));
     let ev = queue_reply(&store, "long", &text)?;
-    state.main_faults.fail_tail.store(true, Ordering::SeqCst);
+    state
+        .main_faults
+        .send_messages
+        .lock()
+        .unwrap()
+        .insert("尾", SendMessageFault::Rejected);
     assert!(first.handle_event(ev.clone()).await.is_err());
     assert!(!store.is_outbox_sent("long")?);
     let (reopened, tg) = channel()?;
@@ -302,6 +329,164 @@ async fn telegram_resumes_long_text_after_its_last_acknowledged_chunk() -> Resul
     assert_eq!(sent.len(), 2);
     assert_eq!(sent[1]["text"], "尾");
     assert!(store.is_outbox_sent("long")?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn telegram_turn_messages_keep_their_chat_and_resume_after_partial_delivery() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let state = RegressionMockState::default();
+    let base = start_regression_server(state.clone()).await?;
+    let mut cfg = make_cfg(&tmp, &base)?;
+    configure_telegram(&mut cfg, &base);
+    *state.gemini_mode.lock().unwrap() = "telegram_messages".into();
+    state.main_faults.send_messages.lock().unwrap().extend([
+        (TELEGRAM_MESSAGES[1], SendMessageFault::Rejected),
+        (TELEGRAM_MESSAGES[2], SendMessageFault::LostResponse),
+    ]);
+    let (tx, mut rx) = MainMailbox::channel(16);
+    let open = || -> Result<_> {
+        let store = Store::open(&cfg.db_path)?;
+        let tg = Arc::new(TelegramChannel::new(
+            cfg.channels.telegram.clone(),
+            store.clone(),
+        ));
+        let main = build_main(&cfg, store.clone(), tg.clone(), &tx);
+        Ok((store, tg, main))
+    };
+    let sent_texts = || {
+        state
+            .tg_sent_messages
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|message| {
+                assert_eq!(message["chat_id"], "20002");
+                message["text"].as_str().unwrap().to_owned()
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let (store, tg, main) = open()?;
+    let router = CardRouter::new(store.clone(), CalClient::new(&cfg.cal)?, &cfg.timezone);
+    store.enqueue_inbound_update(&InboundUpdateRecord {
+        chat_id: "20002".into(),
+        ..inbound(101, "message", "分几条发给我")
+    })?;
+    assert_eq!(tg.recover_pending_inbound(&tx, &router).await?, 1);
+    let rejected = main.handle_event(rx.try_recv()?).await.unwrap_err();
+    assert!(rejected.to_string().contains("Too Many Requests"));
+    let outbox_id = "outbox_reply_telegram_101";
+    assert!(!store.is_inbound_update_pending("telegram", 101)?);
+    assert!(store.is_outbox_pending(outbox_id)?);
+    assert_eq!(sent_texts(), TELEGRAM_MESSAGES[..1]);
+    drop((main, tg, router, store));
+
+    let (store, _, main) = open()?;
+    assert_eq!(main.recover_pending_outbox(&tx).await?, 1);
+    let delivery = rx.try_recv()?;
+    let mut onebot = cfg.channels.onebot.clone();
+    onebot.enabled = true;
+    let other_channel = Arc::new(aumn_agent::channels::onebot::OneBotChannel::new(onebot));
+    let without_telegram = build_main(&cfg, store.clone(), other_channel, &tx);
+    let error = without_telegram
+        .handle_event(delivery.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(error.to_string(), "Telegram is unavailable");
+    assert_eq!(sent_texts(), TELEGRAM_MESSAGES[..1]);
+
+    let lost_response = main.handle_event(delivery.clone()).await.unwrap_err();
+    assert!(lost_response.is::<aumn_agent::channels::telegram::TelegramTransportError>());
+    assert!(store.is_outbox_pending(outbox_id)?);
+    assert_eq!(sent_texts(), TELEGRAM_MESSAGES[..3]);
+    main.handle_event(delivery.clone()).await?;
+    main.handle_event(delivery).await?;
+    assert!(store.is_outbox_sent(outbox_id)?);
+    let final_text = "收到回复（ok）";
+    assert_eq!(
+        sent_texts(),
+        [
+            TELEGRAM_MESSAGES[0],
+            TELEGRAM_MESSAGES[1],
+            TELEGRAM_MESSAGES[2],
+            TELEGRAM_MESSAGES[2],
+            TELEGRAM_MESSAGES[3],
+            final_text,
+        ]
+    );
+    assert_eq!(
+        store.load_recent_chat_turns("telegram:20002", 4)?[1],
+        (
+            "assistant".into(),
+            format!("{}\n\n{final_text}", TELEGRAM_MESSAGES.join("\n\n"))
+        )
+    );
+    assert_eq!(state.gemini_requests.lock().unwrap().len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn telegram_turn_messages_survive_checkpoint_resume_without_final_text() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let state = RegressionMockState::default();
+    let base = start_regression_server(state.clone()).await?;
+    let mut cfg = make_cfg(&tmp, &base)?;
+    configure_telegram(&mut cfg, &base);
+    let (tx, _rx) = MainMailbox::channel(16);
+    let open = || -> Result<_> {
+        let store = Store::open(&cfg.db_path)?;
+        let tg = Arc::new(TelegramChannel::new(
+            cfg.channels.telegram.clone(),
+            store.clone(),
+        ));
+        Ok((store.clone(), build_main(&cfg, store, tg, &tx)))
+    };
+    let (store, main) = open()?;
+    let update = inbound(102, "message", "分别发两条");
+    store.enqueue_inbound_update(&update)?;
+    let event = MainEvent::UserChat {
+        channel: update.channel,
+        chat_id: update.chat_id,
+        user_id: update.user_id,
+        text: update.payload_text,
+        inbound_update_id: Some(update.update_id),
+    };
+    *state.gemini_mode.lock().unwrap() = "telegram_messages_only".into();
+    state.fail_final_once.store(true, Ordering::SeqCst);
+    assert!(main.handle_event(event.clone()).await.is_err());
+    assert!(store.is_inbound_update_pending("telegram", 102)?);
+    assert!(state.tg_sent_messages.lock().unwrap().is_empty());
+    drop((main, store));
+
+    let (store, main) = open()?;
+    main.handle_event(event).await?;
+    assert_eq!(
+        state
+            .tg_sent_messages
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|message| message["text"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        TELEGRAM_MESSAGES[..2]
+    );
+    assert!(store.is_outbox_sent("outbox_reply_telegram_102")?);
+    assert_eq!(state.gemini_requests.lock().unwrap().len(), 3);
+
+    *state.gemini_mode.lock().unwrap() = String::new();
+    main.converse_user_turn("telegram:10001", Some("10001".into()), "直接访问模型")
+        .await?;
+    let requests = state.gemini_requests.lock().unwrap();
+    let advertises_messages = |req: &Value| {
+        req["tools"][0]["functionDeclarations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|decl| decl["name"] == "send_telegram_messages")
+    };
+    assert!(advertises_messages(&requests[0]));
+    assert!(!advertises_messages(requests.last().unwrap()));
     Ok(())
 }
 
