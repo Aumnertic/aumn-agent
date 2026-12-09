@@ -431,12 +431,7 @@ async fn run_hook_poller(runner: Arc<HookRunner>, shutdown: CancellationToken) {
             }
         };
         for hook in due {
-            if matches!(hook.name.as_str(), "hub-urgent" | "hub-digest")
-                && !runner.cfg_ref().patrol.enabled
-            {
-                continue;
-            }
-            if hook.name == "cal-reminders" && !runner.cfg_ref().scheduler.enabled {
+            if crate::hooks::hook_schedule_disabled(runner.cfg_ref(), &hook.name).is_some() {
                 continue;
             }
             let Some(guard) = runner.try_acquire_in_flight(&hook.name) else {

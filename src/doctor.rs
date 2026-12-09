@@ -10,9 +10,13 @@ use tokio::process::Command;
 
 use crate::cal_client::CalClient;
 use crate::config::{AcpCoderBackend, AgentConfig, MainMode, McpTransport};
-use crate::hooks::{BUILTIN_HOOK_PATH, is_recognized_builtin_script};
-use crate::inbox_client::{InboxClient, http_status};
+use crate::hooks::{
+    BUILTIN_HOOK_PATH, SERVICE_HOOK_NAMES, SERVICE_HOOK_RECOVERY, hook_schedule_disabled,
+};
+use crate::inbox_client::InboxClient;
 use crate::mcp::expand_env;
+use crate::service_probe::{Failure, ProbeError, ProbeResult, Transport};
+use crate::store::{ServiceHookStatus, read_service_hook_statuses};
 use crate::subagents::acp_coder::AcpCoderRunner;
 use crate::subagents::providers::ModelRegistry;
 use crate::tools::workspace::WorkspacePolicy;
@@ -28,11 +32,13 @@ impl Report {
     fn check(&mut self, label: &str, result: Result<impl std::fmt::Display>, fix: &str) {
         match result {
             Ok(detail) => println!("[PASS] {label} · {detail}"),
-            Err(error) => {
-                self.failures += 1;
-                println!("[FAIL] {label} · {error}. {fix}");
-            }
+            Err(error) => self.fail(label, error, fix),
         }
+    }
+
+    fn fail(&mut self, label: &str, detail: impl std::fmt::Display, fix: &str) {
+        self.failures += 1;
+        println!("[FAIL] {label} · {detail}. {fix}");
     }
 
     fn credential(&mut self, label: &str, configured: bool, fix: &str) {
@@ -58,29 +64,46 @@ impl Report {
 }
 
 pub async fn run(config_path: &Path, profile_environment: Option<Result<()>>) -> Result<()> {
+    run_checks(config_path, profile_environment, false).await
+}
+
+pub async fn run_services(
+    config_path: &Path,
+    profile_environment: Option<Result<()>>,
+) -> Result<()> {
+    run_checks(config_path, profile_environment, true).await
+}
+
+async fn run_checks(
+    config_path: &Path,
+    profile_environment: Option<Result<()>>,
+    services_only: bool,
+) -> Result<()> {
     let mut report = Report::default();
     let path = std::env::var_os("PATH");
-    let path_dirs = path.as_ref().map_or(0, |path| {
-        std::env::split_paths(path)
-            .filter(|dir| {
-                (if dir.as_os_str().is_empty() {
-                    Path::new(".")
-                } else {
-                    dir
-                })
-                .is_dir()
-            })
-            .count()
-    });
     // SAFETY: geteuid has no arguments or memory side effects.
     println!("aumn-agent doctor · UID {}", unsafe { libc::geteuid() });
-    report.check(
-        "PATH",
-        (path_dirs > 0)
-            .then(|| format!("{path_dirs} 个可用搜索目录"))
-            .context("PATH 没有可用搜索目录"),
-        "检查服务账号或 systemd 的 PATH",
-    );
+    if !services_only {
+        let path_dirs = path.as_ref().map_or(0, |path| {
+            std::env::split_paths(path)
+                .filter(|dir| {
+                    (if dir.as_os_str().is_empty() {
+                        Path::new(".")
+                    } else {
+                        dir
+                    })
+                    .is_dir()
+                })
+                .count()
+        });
+        report.check(
+            "PATH",
+            (path_dirs > 0)
+                .then(|| format!("{path_dirs} 个可用搜索目录"))
+                .context("PATH 没有可用搜索目录"),
+            "检查服务账号或 systemd 的 PATH",
+        );
+    }
     match profile_environment {
         Some(result) => report.check(
             "secrets.env",
@@ -92,25 +115,52 @@ pub async fn run(config_path: &Path, profile_environment: Option<Result<()>>) ->
 
     let cfg = match AgentConfig::load(Some(config_path)) {
         Ok(cfg) => {
+            let readable = File::open(config_path)
+                .and_then(|f| f.metadata())
+                .is_ok_and(|metadata| metadata.is_file());
+            let missing = if services_only {
+                "需要已有的可读配置文件"
+            } else {
+                "配置文件缺失或无法读取，以下使用默认配置检查"
+            };
             report.check(
                 "配置",
-                File::open(config_path)
-                    .and_then(|f| f.metadata())
-                    .ok()
-                    .filter(|metadata| metadata.is_file())
-                    .map(|_| config_path.display())
-                    .context("配置文件缺失或无法读取，以下使用默认配置检查"),
+                readable.then(|| config_path.display()).context(missing),
                 "运行 aumn-agent init 或检查 --config",
             );
+            if services_only && !readable {
+                report.skip("内部服务探测", "需要先选定配置");
+                return report.finish();
+            }
             cfg
         }
         Err(error) => {
             report.check("配置", Err::<&str, _>(error), "检查 agent.toml 和 MCP 配置");
-            report.skip("运行依赖", "需要可解析的配置");
+            let label = if services_only {
+                "内部服务探测"
+            } else {
+                "运行依赖"
+            };
+            report.skip(label, "需要可解析的配置");
             return report.finish();
         }
     };
 
+    let hooks = read_service_hook_statuses(&cfg.db_path);
+    if !services_only {
+        check_runtime(&mut report, &cfg, path.as_deref(), hooks.as_deref().ok()).await;
+    }
+    check_services(&mut report, &cfg).await;
+    check_service_hooks(&mut report, &cfg, hooks.as_deref());
+    report.finish()
+}
+
+async fn check_runtime(
+    report: &mut Report,
+    cfg: &AgentConfig,
+    path: Option<&OsStr>,
+    hooks: Option<&[ServiceHookStatus]>,
+) {
     report.check(
         "数据目录（SQLite 和守护进程锁）",
         database_access(&cfg.db_path),
@@ -135,7 +185,7 @@ pub async fn run(config_path: &Path, profile_environment: Option<Result<()>>) ->
         report.skip("Hook 状态目录", "hooks.enabled 已关闭");
     }
 
-    let policy = WorkspacePolicy::background(&cfg);
+    let policy = WorkspacePolicy::background(cfg);
     report.check("前台访问模式", Ok(cfg.workspace.main_mode.as_str()), "");
     let cwd = policy.default_cwd();
     report.check(
@@ -145,11 +195,11 @@ pub async fn run(config_path: &Path, profile_environment: Option<Result<()>>) ->
             .and_then(|dir| writable_dir(dir, false)),
         "检查 workspace.allowed_roots，或运行 aumn-agent init",
     );
-    check_shell(&mut report, &cfg, &policy, cwd.ok().as_deref()).await;
-    check_builtin_python(&mut report, &cfg).await;
-    check_coder(&mut report, &cfg).await;
-    check_mcp(&mut report, &cfg, path.as_deref());
-    check_credentials(&mut report, &cfg);
+    check_shell(report, cfg, &policy, cwd.ok().as_deref()).await;
+    check_builtin_python(report, cfg, hooks).await;
+    check_coder(report, cfg).await;
+    check_mcp(report, cfg, path);
+    check_credentials(report, cfg);
     let models = ModelRegistry::new(cfg.clone());
     let worker_uses_gemini = matches!(
         cfg.models.worker.provider.as_str(),
@@ -190,8 +240,6 @@ pub async fn run(config_path: &Path, profile_environment: Option<Result<()>>) ->
     } else {
         report.skip("命令审查模型可用性", "缺少审查模型凭据");
     }
-    check_services(&mut report, &cfg).await;
-    report.finish()
 }
 
 fn writable_dir(path: &Path, can_create: bool) -> Result<String> {
@@ -288,68 +336,45 @@ async fn check_shell(
     }
 }
 
-async fn check_builtin_python(report: &mut Report, cfg: &AgentConfig) {
+async fn check_builtin_python(
+    report: &mut Report,
+    cfg: &AgentConfig,
+    hooks: Option<&[ServiceHookStatus]>,
+) {
     let label = "python3（内置 Hook 探针）";
-    let result = match builtin_hooks_in_use(cfg) {
-        Ok(false) => {
-            report.skip(label, "未启用内置 Hook 探针");
-            return;
-        }
-        Ok(true) => {
-            run_command(
-                Command::new("python3")
-                    .env_clear()
-                    .env("PATH", BUILTIN_HOOK_PATH)
-                    .args([
-                        "-IS",
-                        "-c",
-                        "import http.client, json, socket, urllib.parse",
-                    ]),
-            )
-            .await
-        }
-        Err(error) => Err(error),
-    };
-    report.check(label, result, "检查 Hook 配置并在系统路径中安装 Python 3");
-}
-
-fn builtin_hooks_in_use(cfg: &AgentConfig) -> Result<bool> {
-    use rusqlite::{Connection, OpenFlags, OptionalExtension};
     if !cfg.hooks.enabled || (!cfg.patrol.enabled && !cfg.scheduler.enabled) {
-        return Ok(false);
+        report.skip(label, "未启用内置 Hook 探针");
+        return;
     }
-    if !cfg.db_path.is_file() {
-        return Ok(cfg.hooks.seed_builtins);
-    }
-    let db = Connection::open_with_flags(&cfg.db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let has_hooks: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='hooks')",
-        [],
-        |row| row.get(0),
-    )?;
-    if !has_hooks {
-        return Ok(cfg.hooks.seed_builtins);
-    }
-    let mut stmt = db.prepare("SELECT script, enabled FROM hooks WHERE name=?1")?;
-    for (name, enabled) in [
-        ("hub-urgent", cfg.patrol.enabled),
-        ("hub-digest", cfg.patrol.enabled),
-        ("cal-reminders", cfg.scheduler.enabled),
-    ] {
-        if enabled {
-            let hook = stmt
-                .query_row([name], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
+    let Some(hooks) = hooks else {
+        report.skip(label, "无法读取内置 Hook 状态");
+        return;
+    };
+    let needed = SERVICE_HOOK_NAMES.into_iter().any(|name| {
+        hook_schedule_disabled(cfg, name).is_none()
+            && hooks
+                .iter()
+                .find(|hook| hook.name == name)
+                .map_or(cfg.hooks.seed_builtins, |hook| {
+                    hook.recognized && hook.enabled && !hook.circuit_open
                 })
-                .optional()?;
-            if hook.map_or(cfg.hooks.seed_builtins, |(script, active)| {
-                active && is_recognized_builtin_script(name, &script)
-            }) {
-                return Ok(true);
-            }
-        }
+    });
+    if !needed {
+        report.skip(label, "未启用内置 Hook 探针");
+        return;
     }
-    Ok(false)
+    let result = run_command(
+        Command::new("python3")
+            .env_clear()
+            .env("PATH", BUILTIN_HOOK_PATH)
+            .args([
+                "-IS",
+                "-c",
+                "import http.client, json, socket, urllib.parse",
+            ]),
+    )
+    .await;
+    report.check(label, result, "检查 Hook 配置并在系统路径中安装 Python 3");
 }
 
 async fn check_coder(report: &mut Report, cfg: &AgentConfig) {
@@ -574,59 +599,137 @@ fn check_credentials(report: &mut Report, cfg: &AgentConfig) {
 
 async fn check_services(report: &mut Report, cfg: &AgentConfig) {
     let inbox = async {
-        InboxClient::validated(&cfg.hub)?
-            .get_cursor(&cfg.hub.consumer_id)
-            .await?;
-        Ok(())
+        let client = InboxClient::validated(&cfg.hub).map_err(|_| ProbeError::configuration())?;
+        client.probe_cursor(&cfg.hub.consumer_id).await
     };
     let cal = async {
-        let response = CalClient::new(&cfg.cal)?.agenda(None, None, false).await?;
-        ensure!(response.is_object(), "invalid Cal agenda response");
-        Ok(())
+        let client = CalClient::new(&cfg.cal).map_err(|_| ProbeError::configuration())?;
+        client.probe_agenda().await
     };
-    let (inbox, cal) = tokio::join!(
-        check_service(inbox, cfg.hub.uds_path.as_deref()),
-        check_service(cal, cfg.cal.uds_path.as_deref()),
-    );
-    report.check(
-        "aumn-hub（收件箱）",
-        inbox,
-        "检查 Hub 地址和 AUMN_HUB_TOKEN。东京服务访问 UDS 需要 aumn-hub 附加组",
-    );
-    report.check(
+    let (inbox, cal) = tokio::join!(inbox, cal);
+    show_service(report, "aumn-hub（收件箱）", "hub", "AUMN_HUB_TOKEN", inbox);
+    show_service(
+        report,
         "aumn-cal（日历和待办）",
+        "cal",
+        "AUMN_CAL_AGENT_TOKEN",
         cal,
-        "检查 Cal 地址和 AUMN_CAL_AGENT_TOKEN。东京服务访问 UDS 需要 aumn-cal 附加组",
     );
 }
 
-async fn check_service(
-    request: impl Future<Output = Result<()>>,
-    uds_path: Option<&Path>,
-) -> Result<&'static str> {
-    let transport = match uds_path {
-        Some(path) => match path.try_exists() {
-            Ok(true) => "UDS",
-            Ok(false) => "HTTP",
-            Err(err) => anyhow::bail!("无法检查 UDS {}（{err}）", path.display()),
-        },
-        None => "HTTP",
+fn show_service(report: &mut Report, label: &str, config: &str, token: &str, result: ProbeResult) {
+    let error = match result {
+        Ok(transport) => {
+            report.check(label, Ok(format!("{transport} · 只读 API 访问通过")), "");
+            return;
+        }
+        Err(error) => error,
     };
-    match tokio::time::timeout(CHECK_TIMEOUT, request).await {
-        Err(_) => anyhow::bail!("{transport} 请求超时"),
-        Ok(Err(error)) => match http_status(&error) {
-            Some(status) => anyhow::bail!("{transport} 返回 HTTP {}", status.as_u16()),
-            None if transport == "UDS"
-                && error.chain().any(|cause| {
-                    cause
-                        .downcast_ref::<std::io::Error>()
-                        .is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
-                }) =>
-            {
-                anyhow::bail!("服务账号连接 UDS 的权限不足")
+    let (issue, fix) = match error.failure {
+        Failure::Configuration => (
+            "配置无效".into(),
+            format!("核对 {config}.http_base_url 以及 {token} 的配置格式"),
+        ),
+        Failure::SocketInspection | Failure::SocketPermission => (
+            if error.failure == Failure::SocketInspection {
+                "无法检查 UDS"
+            } else {
+                "服务账号连接 UDS 的权限不足"
             }
-            None => anyhow::bail!("{transport} 无法完成只读请求"),
-        },
-        Ok(Ok(())) => Ok(transport),
+            .into(),
+            format!("核对 {config}.uds_path、父目录权限和服务账号的附加组"),
+        ),
+        Failure::Unreachable => (
+            "连接不可达".into(),
+            if matches!(error.transport, Some(Transport::Uds)) {
+                format!("核对 {config}.uds_path 和套接字监听状态")
+            } else {
+                format!("核对 {config}.http_base_url、服务监听和 TLS 配置")
+            },
+        ),
+        Failure::Timeout => (
+            "请求超时".into(),
+            "检查服务负载、日志和连接路径，再运行 doctor 复查".into(),
+        ),
+        Failure::Status(reqwest::StatusCode::UNAUTHORIZED) => (
+            "认证失败（HTTP 401）".into(),
+            format!("核对服务账号加载的 {token} 是否有效"),
+        ),
+        Failure::Status(reqwest::StatusCode::FORBIDDEN) => (
+            "授权被拒绝（HTTP 403）".into(),
+            format!("核对 {token} 的 API 权限和服务端访问策略"),
+        ),
+        Failure::Status(status) if status.is_server_error() => (
+            format!("服务故障（HTTP {}）", status.as_u16()),
+            "检查对应服务日志及其依赖，再运行 doctor 复查".into(),
+        ),
+        Failure::Status(status) => (
+            format!("API 返回非预期状态（HTTP {}）", status.as_u16()),
+            format!("核对 {config}.http_base_url 的路径前缀、API 版本和服务日志"),
+        ),
+        Failure::InvalidResponse => (
+            "服务响应格式无效".into(),
+            "核对服务版本、配置的 API 地址和服务日志".into(),
+        ),
+        Failure::ResponseTooLarge => (
+            "服务响应超过 64 KiB 探测上限".into(),
+            "检查服务返回的数据量和 API 配置".into(),
+        ),
+        Failure::Protocol => (
+            "服务响应或连接协议异常".into(),
+            "检查服务日志和 HTTP/TLS 协议配置".into(),
+        ),
+    };
+    let detail = match error.transport {
+        Some(transport) => format!("{transport} · {issue}"),
+        None => issue,
+    };
+    report.fail(label, detail, &fix);
+}
+
+fn check_service_hooks(
+    report: &mut Report,
+    cfg: &AgentConfig,
+    hooks: Result<&[ServiceHookStatus], &anyhow::Error>,
+) {
+    let Ok(hooks) = hooks else {
+        report.fail(
+            "内部服务 Hook 状态",
+            "无法读取 Hook 状态",
+            "检查 db_path、数据库读权限和 SQLite 状态",
+        );
+        return;
+    };
+    for name in SERVICE_HOOK_NAMES {
+        let label = format!("Hook {name}");
+        let Some(hook) = hooks.iter().find(|hook| hook.name == name) else {
+            report.skip(&label, "数据库尚无该 Hook 的记录");
+            continue;
+        };
+        if !hook.recognized {
+            report.skip(&label, "该名称由自定义 Hook 占用");
+            continue;
+        }
+        let state = if hook.circuit_open { "open" } else { "closed" };
+        let enabled = if hook.enabled { "启用" } else { "停用" };
+        let outcome = match hook.last_outcome.as_deref() {
+            Some("wake") => "wake",
+            Some("silent") => "silent",
+            Some("fault") => "fault",
+            _ => "无记录",
+        };
+        let detail = format!(
+            "熔断 {state} · {enabled} · 连续失败 {}/{} · 最近结果 {outcome}",
+            hook.consecutive_failures, hook.max_consecutive_failures
+        );
+        if let Some(reason) = hook_schedule_disabled(cfg, name) {
+            report.skip(&label, &format!("{detail} · {reason}"));
+        } else if hook.circuit_open {
+            report.fail(&label, detail, SERVICE_HOOK_RECOVERY);
+        } else if !hook.enabled {
+            report.skip(&label, &detail);
+        } else {
+            report.check(&label, Ok(detail), "");
+        }
     }
 }

@@ -1,8 +1,59 @@
+use std::path::Path;
+use std::time::Duration;
+
 use anyhow::Result;
-use rusqlite::{OptionalExtension, Row, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 use super::{Store, now_ms};
+use crate::hooks::{SERVICE_HOOK_NAMES, is_recognized_builtin_script};
+
+pub(crate) struct ServiceHookStatus {
+    pub(crate) name: String,
+    pub(crate) recognized: bool,
+    pub(crate) enabled: bool,
+    pub(crate) circuit_open: bool,
+    pub(crate) consecutive_failures: i64,
+    pub(crate) max_consecutive_failures: i64,
+    pub(crate) last_outcome: Option<String>,
+}
+
+pub(crate) fn read_service_hook_statuses(path: &Path) -> Result<Vec<ServiceHookStatus>> {
+    match path.metadata() {
+        Ok(metadata) => anyhow::ensure!(metadata.is_file(), "expected a database file"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    }
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    db.busy_timeout(Duration::from_secs(1))?;
+    let has_hooks: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='hooks')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_hooks {
+        return Ok(Vec::new());
+    }
+    let mut stmt = db.prepare(
+        "SELECT name, script, enabled, circuit_state, consecutive_failures,
+                max_consecutive_failures, last_outcome
+         FROM hooks WHERE name IN (?1, ?2, ?3)",
+    )?;
+    let rows = stmt.query_map(SERVICE_HOOK_NAMES, |row| {
+        let name: String = row.get(0)?;
+        let script: String = row.get(1)?;
+        Ok(ServiceHookStatus {
+            recognized: is_recognized_builtin_script(&name, &script),
+            name,
+            enabled: row.get(2)?,
+            circuit_open: row.get::<_, String>(3)? == "open",
+            consecutive_failures: row.get(4)?,
+            max_consecutive_failures: row.get(5)?,
+            last_outcome: row.get(6)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HookRecord {

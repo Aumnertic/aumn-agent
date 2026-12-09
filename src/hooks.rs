@@ -42,6 +42,19 @@ use crate::tools::{
 
 const MAX_HOOK_STATE_BYTES: u64 = 1024 * 1024;
 pub(crate) const BUILTIN_HOOK_PATH: &str = "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin";
+pub(crate) const SERVICE_HOOK_NAMES: [&str; 3] = ["hub-urgent", "hub-digest", "cal-reminders"];
+pub(crate) const SERVICE_HOOK_RECOVERY: &str = "以服务账号运行 aumn-agent doctor --services-only。只读 API 复查通过后，请主 Agent 用 manage_hooks 的 enable 操作恢复此 Hook";
+
+pub(crate) fn hook_schedule_disabled(cfg: &AgentConfig, name: &str) -> Option<&'static str> {
+    if !cfg.hooks.enabled {
+        return Some("hooks.enabled 已关闭");
+    }
+    match name {
+        "hub-urgent" | "hub-digest" if !cfg.patrol.enabled => Some("patrol.enabled 已关闭"),
+        "cal-reminders" if !cfg.scheduler.enabled => Some("scheduler.enabled 已关闭"),
+        _ => None,
+    }
+}
 
 const HOOK_RUNTIME_SH: &str = r#"# Sourced by aumn-agent Bash Hooks: source "$AUMN_HOOK_RUNTIME"
 __aumn_hook_done=0
@@ -862,14 +875,20 @@ impl HookRunner {
         }
 
         if circuit_tripped {
+            let detail = if hook.trusted_builtin() {
+                SERVICE_HOOK_RECOVERY.to_string()
+            } else {
+                format!(
+                    "最近错误：{}",
+                    error_msg.as_deref().unwrap_or("unknown fault")
+                )
+            };
             let alert = WorkerHandoffPayload {
                 hook_name: hook.name.clone(),
                 run_id: run_id.clone(),
                 summary: format!(
-                    "监控 Hook `{}` 连续失败 {} 次，已自动熔断并停用。\n最近错误：{}",
-                    hook.name,
-                    updated_hook.consecutive_failures,
-                    error_msg.as_deref().unwrap_or("unknown fault")
+                    "监控 Hook `{}` 连续失败 {} 次，已自动熔断并停用。\n{}",
+                    hook.name, updated_hook.consecutive_failures, detail
                 ),
                 created_proposals: Vec::new(),
                 is_circuit_breaker_alert: true,

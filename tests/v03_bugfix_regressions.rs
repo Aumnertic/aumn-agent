@@ -388,7 +388,7 @@ async fn start_bugfix_mock_server(state: BugfixMockState) -> Result<String> {
         )
         .route(
             "/v1/consumers/{name}",
-            get(|State(st): State<BugfixMockState>| async move {
+            get(|State(st): State<BugfixMockState>, AxumPath(name): AxumPath<String>| async move {
                 let mode = st.hub_mode.lock().unwrap().clone();
                 if mode == "503" {
                     return (StatusCode::SERVICE_UNAVAILABLE, "upstream unavailable").into_response();
@@ -396,9 +396,10 @@ async fn start_bugfix_mock_server(state: BugfixMockState) -> Result<String> {
                 if mode == "bad_json" {
                     return (StatusCode::OK, "not-valid-json").into_response();
                 }
-                Json(json!({ "last_event_id": 0 })).into_response()
+                Json(json!({ "consumer_id": name, "last_event_id": 0 })).into_response()
             }),
         )
+        .route("/v1/agenda", get(|| async { Json(json!({ "events": [] })) }))
         .route(
             "/v1/inbox",
             get(|State(st): State<BugfixMockState>, Query(q): Query<HashMap<String, String>>| async move {
@@ -2158,6 +2159,13 @@ async fn p2_4_upstream_503_and_bad_payload_record_fault_and_trip_circuit_breaker
     let broken_hub = store.get_hook("hub-urgent")?.unwrap();
     assert_eq!(broken_hub.circuit_state, "open");
     assert!(!broken_hub.enabled);
+    let wakeups = store.list_wakeup_events(None, 10)?;
+    let [alert] = wakeups.as_slice() else {
+        panic!("expected one circuit alert");
+    };
+    assert!(alert.event_id.starts_with("wake_circuit_"));
+    assert!(alert.payload_json.contains("doctor --services-only"));
+    assert!(alert.payload_json.contains("manage_hooks"));
 
     // 2. Hub returning malformed JSON records Fault on hub-digest.
     *state.hub_mode.lock().unwrap() = "bad_json".into();
@@ -2183,5 +2191,46 @@ async fn p2_4_upstream_503_and_bad_payload_record_fault_and_trip_circuit_breaker
     *state.cal_mode.lock().unwrap() = "wire_reminders".into();
     let explicit = runner.run_hook_once("cal-reminders", true).await?;
     assert!(matches!(explicit.outcome, HookProbeOutcome::Silent { .. }));
+
+    // A healthy read-only probe reports the earlier trip without changing the breaker.
+    let config = tmp.path().join("diagnostic.toml");
+    fs::write(&config, toml::to_string(&cfg)?)?;
+    let doctor = async || {
+        tokio::process::Command::new(env!("CARGO_BIN_EXE_aumn-agent"))
+            .env_clear()
+            .current_dir(tmp.path())
+            .arg("--config")
+            .arg(&config)
+            .args(["doctor", "--services-only"])
+            .kill_on_drop(true)
+            .output()
+            .await
+    };
+    let output = doctor().await?;
+    let stdout = String::from_utf8(output.stdout)?;
+    assert!(!output.status.success(), "{stdout}");
+    assert!(stdout.contains("[PASS] aumn-hub"), "{stdout}");
+    assert!(stdout.contains("[PASS] aumn-cal"), "{stdout}");
+    assert!(
+        stdout
+            .contains("[FAIL] Hook hub-urgent · 熔断 open · 停用 · 连续失败 3/3 · 最近结果 fault"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("[PASS] Hook hub-digest · 熔断 closed"),
+        "{stdout}"
+    );
+    let still_open = store.get_hook("hub-urgent")?.unwrap();
+    assert!(!still_open.enabled && still_open.circuit_state == "open");
+    assert_eq!(still_open.consecutive_failures, 3);
+    assert_eq!(still_open.updated_at_ms, broken_hub.updated_at_ms);
+    assert_eq!(store.list_hook_runs(Some("hub-urgent"), 10)?.len(), 3);
+    assert_eq!(store.list_wakeup_events(None, 10)?.len(), 1);
+
+    store.set_hook_enabled_once(None, "hub-urgent", true)?;
+    let output = doctor().await?;
+    let stdout = String::from_utf8(output.stdout)?;
+    assert!(output.status.success(), "{stdout}");
+    assert!(stdout.contains("[PASS] Hook hub-urgent · 熔断 closed · 启用 · 连续失败 0/3"));
     Ok(())
 }
