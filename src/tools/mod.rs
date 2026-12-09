@@ -1,11 +1,17 @@
 use std::sync::Arc;
 
+pub mod advisor;
+pub use advisor::{AskAdvisorArgs, AskAdvisorTool};
 pub(crate) mod approval;
+pub mod browser;
+pub use browser::{BrowserTool, BrowserToolArgs};
 mod cal;
 pub use cal::CalTool;
 mod calendar;
 pub(crate) use calendar::LegacyTodoPosition;
 pub use calendar::{CalendarQuickActArgs, CalendarQuickActTool};
+pub mod cron;
+pub use cron::{CronTool, CronToolArgs};
 
 pub mod hooks;
 pub use hooks::ManageHooksTool;
@@ -14,7 +20,10 @@ pub use inbox::InboxTool;
 pub mod inspect;
 mod memory;
 pub use memory::{MemoryReadArgs, MemoryReadTool, MemorySearchArgs, MemorySearchTool, MemoryTool};
-pub(crate) mod telegram_messages;
+pub mod tavily;
+pub use tavily::{TavilySearchArgs, TavilySearchTool};
+pub mod tracking;
+pub use tracking::{TrackingTool, TrackingToolArgs};
 pub mod workspace;
 pub use workspace::{EditTool, ReadTool, ShellTool, WorkspacePolicy, WriteTool};
 

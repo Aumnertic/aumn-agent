@@ -1129,6 +1129,18 @@ impl HookRunner {
     ) -> Result<Option<WorkerHandoffPayload>> {
         let items = parse_wake_batch(raw_payload)?;
         let latest = items.last().context("empty hook_wake payload")?.clone();
+        for wake_item in &items {
+            crate::tracking::route_hook_wake_with_inbox(
+                &self.cfg,
+                &self.store,
+                &self.inbox,
+                &wake_item.hook_name,
+                &wake_item.run_id,
+                &wake_item.summary,
+                &wake_item.payload.to_string(),
+            )
+            .await?;
+        }
         let hook = self.store.get_hook(&latest.hook_name)?.with_context(|| {
             format!(
                 "missing hook `{}` during worker verification",
@@ -1184,6 +1196,15 @@ impl HookRunner {
                 }
                 return Ok(None);
             }
+        }
+
+        if !hook.enabled {
+            for item in &items {
+                let _ = self
+                    .store
+                    .update_hook_run_worker_outcome(&item.run_id, "disabled");
+            }
+            return Ok(None);
         }
 
         let verdict = self.run_tier2_worker(&hook, &items).await?;

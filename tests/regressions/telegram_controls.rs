@@ -7,6 +7,8 @@ use rusqlite::OptionalExtension;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Notify;
 
+type CalendarRequestLog = Arc<Mutex<Vec<(String, HashMap<String, String>)>>>;
+
 #[derive(Clone, Default)]
 struct TelegramMock {
     updates: Arc<Mutex<Vec<Value>>>,
@@ -14,7 +16,7 @@ struct TelegramMock {
     model_requests: Arc<Mutex<Vec<Value>>>,
     models_called: Arc<Mutex<Vec<String>>>,
     failing_model: Arc<Mutex<Option<String>>>,
-    calendar_requests: Arc<Mutex<Vec<(String, HashMap<String, String>)>>>,
+    calendar_requests: CalendarRequestLog,
     calendar_responses: Arc<Mutex<HashMap<String, (StatusCode, Value)>>>,
     release_model: Arc<Notify>,
     fail_pair_delivery: Arc<AtomicBool>,

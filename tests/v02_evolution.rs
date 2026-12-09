@@ -83,6 +83,7 @@ mod gemini {
         cfg.memory.repo_path = temp.path().to_path_buf();
         cfg.prompts_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("config/prompts");
         cfg.hooks.state_dir = temp.path().join("hooks");
+        cfg.models.worker.codex_auth_path = temp.path().join("codex_auth.json");
         fs::write(temp.path().join("USER_CONTEXT.md"), "用户上下文标记")?;
         fs::write(temp.path().join("MEMORY.md"), "长期记忆标记")?;
         let models = ModelRegistry::new(cfg.clone());
@@ -169,6 +170,8 @@ mod gemini {
                 "dispatch_subagent",
                 "manage_subagents",
                 "manage_hooks",
+                "cron",
+                "tracking",
             ]
         );
         let thinking = "/generationConfig/thinkingConfig/thinkingLevel";

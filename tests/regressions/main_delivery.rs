@@ -22,7 +22,13 @@ pub(super) struct Faults {
     pub master: Mutex<Option<CalendarEvent>>,
 }
 
-const TELEGRAM_MESSAGES: [&str; 4] = ["结论\n\n详情", "第二项", "第三项", "第四项"];
+const SPLIT_BUBBLES: [&str; 5] = [
+    "结论\n\n```yaml\n---\ntitle: keep\n---\n```",
+    "第二项",
+    "第三项",
+    "第四项",
+    "第五项\n\n超出封顶自动合并",
+];
 
 pub(super) fn tool_reply(mode: &str, body: &Value) -> Option<Value> {
     let last = body["contents"].as_array()?.last()?.to_string();
@@ -38,20 +44,15 @@ pub(super) fn tool_reply(mode: &str, body: &Value) -> Option<Value> {
             {"functionCall":{"name":"manage_hooks","args":{"op":"upsert","name":"batch-watch","description":"watch this batch","script":"source \"$AUMN_HOOK_RUNTIME\"\nsilent \"ok\"","poll_interval_secs":60,"wake_prompt":"check"}}},
             {"functionCall":{"name":"cal","args":{"op":"list"}}},
         ]),
-        "telegram_messages" => {
-            let call = |args| json!({"functionCall":{"name":"send_telegram_messages","args":args}});
-            json!([
-                call(json!({"messages":["发错聊天"],"chat_id":"10001"})),
-                call(json!({"messages":TELEGRAM_MESSAGES[..2]})),
-                call(json!({"messages":["整批拒绝", " \n"]})),
-                call(json!({"messages":["测".repeat(4097)]})),
-                call(json!({"messages":TELEGRAM_MESSAGES[2..]})),
-                call(json!({"messages":["超过本轮上限"]})),
-            ])
-        }
-        "telegram_messages_only" => json!([
-            {"functionCall":{"name":"send_telegram_messages","args":{"messages":TELEGRAM_MESSAGES[..2]}}}
-        ]),
+        "multi_bubble_split" => json!([{
+            "text": format!(
+                "---\n{}\n---\n\n---\n{}\n---\n{}\n---\n{}\n---\n第五项\n---\n超出封顶自动合并\n---",
+                SPLIT_BUBBLES[0], SPLIT_BUBBLES[1], SPLIT_BUBBLES[2], SPLIT_BUBBLES[3]
+            )
+        }]),
+        "two_bubbles" => json!([{
+            "text": "第一条短消息\n---\n第二条短消息"
+        }]),
         "correct_time" if last.contains("10:00") || last.contains("14:00") => {
             let start = if last.contains("14:00") {
                 "2026-12-12 14:00"
@@ -333,16 +334,16 @@ async fn telegram_resumes_long_text_after_its_last_acknowledged_chunk() -> Resul
 }
 
 #[tokio::test]
-async fn telegram_turn_messages_keep_their_chat_and_resume_after_partial_delivery() -> Result<()> {
+async fn multi_bubble_delimiter_replies_keep_their_chat_and_resume_after_partial_delivery() -> Result<()> {
     let tmp = TempDir::new()?;
     let state = RegressionMockState::default();
     let base = start_regression_server(state.clone()).await?;
     let mut cfg = make_cfg(&tmp, &base)?;
     configure_telegram(&mut cfg, &base);
-    *state.gemini_mode.lock().unwrap() = "telegram_messages".into();
+    *state.gemini_mode.lock().unwrap() = "multi_bubble_split".into();
     state.main_faults.send_messages.lock().unwrap().extend([
-        (TELEGRAM_MESSAGES[1], SendMessageFault::Rejected),
-        (TELEGRAM_MESSAGES[2], SendMessageFault::LostResponse),
+        (SPLIT_BUBBLES[1], SendMessageFault::Rejected),
+        (SPLIT_BUBBLES[2], SendMessageFault::LostResponse),
     ]);
     let (tx, mut rx) = MainMailbox::channel(16);
     let open = || -> Result<_> {
@@ -379,7 +380,7 @@ async fn telegram_turn_messages_keep_their_chat_and_resume_after_partial_deliver
     let outbox_id = "outbox_reply_telegram_101";
     assert!(!store.is_inbound_update_pending("telegram", 101)?);
     assert!(store.is_outbox_pending(outbox_id)?);
-    assert_eq!(sent_texts(), TELEGRAM_MESSAGES[..1]);
+    assert_eq!(sent_texts(), SPLIT_BUBBLES[..1]);
     drop((main, tg, router, store));
 
     let (store, _, main) = open()?;
@@ -394,99 +395,144 @@ async fn telegram_turn_messages_keep_their_chat_and_resume_after_partial_deliver
         .await
         .unwrap_err();
     assert_eq!(error.to_string(), "Telegram is unavailable");
-    assert_eq!(sent_texts(), TELEGRAM_MESSAGES[..1]);
+    assert_eq!(sent_texts(), SPLIT_BUBBLES[..1]);
 
     let lost_response = main.handle_event(delivery.clone()).await.unwrap_err();
     assert!(lost_response.is::<aumn_agent::channels::telegram::TelegramTransportError>());
     assert!(store.is_outbox_pending(outbox_id)?);
-    assert_eq!(sent_texts(), TELEGRAM_MESSAGES[..3]);
+    assert_eq!(sent_texts(), SPLIT_BUBBLES[..3]);
     main.handle_event(delivery.clone()).await?;
     main.handle_event(delivery).await?;
     assert!(store.is_outbox_sent(outbox_id)?);
-    let final_text = "收到回复（ok）";
     assert_eq!(
         sent_texts(),
         [
-            TELEGRAM_MESSAGES[0],
-            TELEGRAM_MESSAGES[1],
-            TELEGRAM_MESSAGES[2],
-            TELEGRAM_MESSAGES[2],
-            TELEGRAM_MESSAGES[3],
-            final_text,
+            SPLIT_BUBBLES[0],
+            SPLIT_BUBBLES[1],
+            SPLIT_BUBBLES[2],
+            SPLIT_BUBBLES[2],
+            SPLIT_BUBBLES[3],
+            SPLIT_BUBBLES[4],
         ]
     );
     assert_eq!(
         store.load_recent_chat_turns("telegram:20002", 4)?[1],
-        (
-            "assistant".into(),
-            format!("{}\n\n{final_text}", TELEGRAM_MESSAGES.join("\n\n"))
-        )
+        ("assistant".into(), SPLIT_BUBBLES.join("\n\n"))
     );
-    assert_eq!(state.gemini_requests.lock().unwrap().len(), 2);
-    Ok(())
-}
-
-#[tokio::test]
-async fn telegram_turn_messages_survive_checkpoint_resume_without_final_text() -> Result<()> {
-    let tmp = TempDir::new()?;
-    let state = RegressionMockState::default();
-    let base = start_regression_server(state.clone()).await?;
-    let mut cfg = make_cfg(&tmp, &base)?;
-    configure_telegram(&mut cfg, &base);
-    let (tx, _rx) = MainMailbox::channel(16);
-    let open = || -> Result<_> {
-        let store = Store::open(&cfg.db_path)?;
-        let tg = Arc::new(TelegramChannel::new(
-            cfg.channels.telegram.clone(),
-            store.clone(),
-        ));
-        Ok((store.clone(), build_main(&cfg, store, tg, &tx)))
-    };
-    let (store, main) = open()?;
-    let update = inbound(102, "message", "分别发两条");
-    store.enqueue_inbound_update(&update)?;
-    let event = MainEvent::UserChat {
-        channel: update.channel,
-        chat_id: update.chat_id,
-        user_id: update.user_id,
-        text: update.payload_text,
-        inbound_update_id: Some(update.update_id),
-    };
-    *state.gemini_mode.lock().unwrap() = "telegram_messages_only".into();
-    state.fail_final_once.store(true, Ordering::SeqCst);
-    assert!(main.handle_event(event.clone()).await.is_err());
-    assert!(store.is_inbound_update_pending("telegram", 102)?);
-    assert!(state.tg_sent_messages.lock().unwrap().is_empty());
-    drop((main, store));
-
-    let (store, main) = open()?;
-    main.handle_event(event).await?;
-    assert_eq!(
-        state
-            .tg_sent_messages
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|message| message["text"].as_str().unwrap())
-            .collect::<Vec<_>>(),
-        TELEGRAM_MESSAGES[..2]
-    );
-    assert!(store.is_outbox_sent("outbox_reply_telegram_102")?);
-    assert_eq!(state.gemini_requests.lock().unwrap().len(), 3);
-
-    *state.gemini_mode.lock().unwrap() = String::new();
-    main.converse_user_turn("telegram:10001", Some("10001".into()), "直接访问模型")
-        .await?;
+    // Single-turn inference (no extra tool call roundtrip) and static channel-agnostic toolset!
     let requests = state.gemini_requests.lock().unwrap();
-    let advertises_messages = |req: &Value| {
-        req["tools"][0]["functionDeclarations"]
+    assert_eq!(requests.len(), 1);
+    assert!(
+        !requests[0]["tools"][0]["functionDeclarations"]
             .as_array()
             .unwrap()
             .iter()
             .any(|decl| decl["name"] == "send_telegram_messages")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn cross_channel_multi_bubble_resumes_from_second_bubble_on_generic_channel() -> Result<()> {
+    struct FlakySecondBubbleChannel {
+        sent: Mutex<Vec<(String, String)>>,
+        fail_second_once: AtomicBool,
+    }
+    #[async_trait::async_trait]
+    impl Channel for FlakySecondBubbleChannel {
+        fn name(&self) -> &'static str {
+            "onebot"
+        }
+        fn default_chat_id(&self) -> Option<String> {
+            Some("qq_100".into())
+        }
+        async fn send_text(&self, chat_id: &str, text: &str) -> Result<String> {
+            if text == "第二条短消息" && self.fail_second_once.swap(false, Ordering::SeqCst) {
+                anyhow::bail!("simulated OneBot disconnect on second bubble");
+            }
+            let mut guard = self.sent.lock().unwrap();
+            guard.push((chat_id.to_owned(), text.to_owned()));
+            Ok(format!("msg_{}", guard.len()))
+        }
+        async fn send_card(&self, chat_id: &str, card: &OutboundCard) -> Result<String> {
+            self.send_text(chat_id, &card.text).await
+        }
+        async fn edit_card(
+            &self,
+            _chat_id: &str,
+            _message_id: &str,
+            _card: &OutboundCard,
+        ) -> Result<()> {
+            Ok(())
+        }
+        async fn run_inbound_loop(
+            self: Arc<Self>,
+            _tx: MailboxSender,
+            _router: Arc<CardRouter>,
+            _shutdown: CancellationToken,
+        ) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    let tmp = TempDir::new()?;
+    let state = RegressionMockState::default();
+    let base = start_regression_server(state.clone()).await?;
+    let cfg = make_cfg(&tmp, &base)?;
+    *state.gemini_mode.lock().unwrap() = "two_bubbles".into();
+    let (tx, mut rx) = MainMailbox::channel(16);
+    let ch = Arc::new(FlakySecondBubbleChannel {
+        sent: Mutex::new(Vec::new()),
+        fail_second_once: AtomicBool::new(true),
+    });
+
+    let store = Store::open(&cfg.db_path)?;
+    let main = build_main(&cfg, store.clone(), ch.clone(), &tx);
+    let update = InboundUpdateRecord {
+        channel: "onebot".into(),
+        update_id: 202,
+        kind: "message".into(),
+        chat_id: "qq_100".into(),
+        user_id: "u_100".into(),
+        callback_id: None,
+        payload_text: "分两条发".into(),
+        status: "pending".into(),
+        created_at_ms: now_ms(),
+        updated_at_ms: now_ms(),
     };
-    assert!(advertises_messages(&requests[0]));
-    assert!(!advertises_messages(requests.last().unwrap()));
+    store.enqueue_inbound_update(&update)?;
+    assert!(store.try_claim_inbound_update("onebot", 202)?);
+    let err = main
+        .handle_event(MainEvent::UserChat {
+            channel: "onebot".into(),
+            chat_id: "qq_100".into(),
+            user_id: "u_100".into(),
+            text: "分两条发".into(),
+            inbound_update_id: Some(202),
+        })
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("simulated OneBot disconnect"));
+    assert_eq!(
+        *ch.sent.lock().unwrap(),
+        vec![("qq_100".into(), "第一条短消息".into())]
+    );
+    assert!(store.is_outbox_pending("outbox_reply_onebot_202")?);
+    drop((main, store));
+
+    // Reopen Store & MainAgent after restart: must resume strictly from the second bubble!
+    let store2 = Store::open(&cfg.db_path)?;
+    let main2 = build_main(&cfg, store2.clone(), ch.clone(), &tx);
+    assert_eq!(main2.recover_pending_outbox(&tx).await?, 1);
+    main2.handle_event(rx.try_recv()?).await?;
+    assert!(store2.is_outbox_sent("outbox_reply_onebot_202")?);
+    assert_eq!(
+        *ch.sent.lock().unwrap(),
+        vec![
+            ("qq_100".into(), "第一条短消息".into()),
+            ("qq_100".into(), "第二条短消息".into()),
+        ]
+    );
     Ok(())
 }
 

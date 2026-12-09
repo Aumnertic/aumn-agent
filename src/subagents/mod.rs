@@ -305,10 +305,20 @@ impl SubagentRuntime {
         self.skills
             .append_catalog(&mut preamble, "assistant_worker");
         let max_turns = self.cfg.models.worker.max_tool_turns.max(2);
+        let unlock_handle = Arc::new(std::sync::Mutex::new(None));
+        struct ClearWorkerUnlockSlot(
+            Arc<std::sync::Mutex<Option<rig_agent::tool::server::ToolServerHandle>>>,
+        );
+        impl Drop for ClearWorkerUnlockSlot {
+            fn drop(&mut self) {
+                *self.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+        }
+        let mcp_sink = crate::mcp::McpNamespaceUnlockSink::ephemeral(Arc::clone(&unlock_handle));
         let mcp_tools = tokio::select! {
             biased;
             _ = cancel.cancelled() => anyhow::bail!("worker cancelled"),
-            tools = self.mcp.dynamic_tools_for("assistant_worker", enriched_spec) => tools,
+            tools = self.mcp.dynamic_tools_for_session("assistant_worker", enriched_spec, &[], Some(mcp_sink)) => tools,
         };
 
         let agent = AgentBuilder::new(model)
@@ -348,6 +358,9 @@ impl SubagentRuntime {
             })
             .dynamic_tools(mcp_tools)
             .build();
+        *unlock_handle.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(agent.tool_server_handle().clone());
+        let _clear_worker_unlock = ClearWorkerUnlockSlot(unlock_handle);
 
         let fut = agent.prompt(enriched_spec).max_turns(max_turns).run();
 

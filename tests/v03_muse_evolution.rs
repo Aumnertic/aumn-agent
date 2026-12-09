@@ -1404,7 +1404,7 @@ Use `demo_ping` after loading this skill.
         }
     };
 
-    // Turn 1: Step 1 calls load_skill("demo-cli") -> Step 2 (SAME TURN!) executes `demo_ping` appended at index 11!
+    // Turn 1: Step 1 calls load_skill("demo-cli") -> Step 2 (SAME TURN!) executes `demo_ping` appended at index 14!
     main.handle_event(send_inbound(1, "请解锁并执行测试工具"))
         .await?;
 
@@ -1426,10 +1426,10 @@ Use `demo_ping` after loading this skill.
         );
         let tools_step1 = decl_names(&reqs[0]);
         let tools_step2 = decl_names(&reqs[1]);
-        assert_eq!(tools_step1.len(), 11);
-        assert_eq!(tools_step2.len(), 12);
-        assert_eq!(&tools_step2[..11], &tools_step1[..]);
-        assert_eq!(tools_step2[11], "demo_ping");
+        assert_eq!(tools_step1.len(), 14);
+        assert_eq!(tools_step2.len(), 15);
+        assert_eq!(&tools_step2[..14], &tools_step1[..]);
+        assert_eq!(tools_step2[14], "demo_ping");
     }
 
     // Turn 2 (< 4h): session retains `demo_ping` in its toolset automatically
@@ -1437,11 +1437,11 @@ Use `demo_ping` after loading this skill.
     {
         let reqs = state.gemini_requests.lock().unwrap();
         let tools_turn2 = decl_names(reqs.last().unwrap());
-        assert_eq!(tools_turn2.len(), 12);
-        assert_eq!(tools_turn2[11], "demo_ping");
+        assert_eq!(tools_turn2.len(), 15);
+        assert_eq!(tools_turn2[14], "demo_ping");
     }
 
-    // Simulate > 4 hours of inactivity -> Turn 3 rotates to `#s1`, drops unlocked tools back to 11, and attaches carryover_summary
+    // Simulate > 4 hours of inactivity -> Turn 3 rotates to `#s1`, drops unlocked tools back to 14, and attaches carryover_summary
     let conn = rusqlite::Connection::open(tmp.path().join("agent.db"))?;
     conn.execute(
         "UPDATE chat_sessions SET last_active_at_ms = ?1 WHERE logical_key = 'telegram:10001'",
@@ -1454,7 +1454,7 @@ Use `demo_ping` after loading this skill.
         let reqs = state.gemini_requests.lock().unwrap();
         let turn3 = reqs.last().unwrap();
         let tools_turn3 = decl_names(turn3);
-        assert_eq!(tools_turn3.len(), 11, "rotation must reset unlocked tools");
+        assert_eq!(tools_turn3.len(), 14, "rotation must reset unlocked tools");
         assert!(!tools_turn3.contains(&"demo_ping".to_string()));
         let req3_str = serde_json::to_string(turn3)?;
         assert!(req3_str.contains("上一段会话要点衔接"));

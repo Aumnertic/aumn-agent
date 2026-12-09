@@ -14,6 +14,7 @@ mod history;
 mod hooks;
 mod sessions;
 mod telegram;
+mod tracking;
 mod wakeup;
 mod worker;
 pub(crate) use history::PreparedHistorySummary;
@@ -22,6 +23,11 @@ pub use hooks::{HookRecord, HookRunRecord, HookUpsert};
 pub(crate) use sessions::SessionEnd;
 pub use sessions::{ChatSessionState, UnlockedSkillTool};
 pub(crate) use telegram::{ControlChange, KV_TG_OFFSET, STOPPED_CALENDAR_OUTBOX_PREFIX};
+pub use tracking::{
+    AppendTrackedUpdateOutcome, NewTrackedItem, NewTrackedItemUpdate, ScheduledCronTaskRecord,
+    TrackedItemRecord, TrackedItemSubscription, TrackedItemUpdateRecord, TrackingResearchRun,
+    ValidatedProposedTrackedUpdate, is_tracked_item_visible_to,
+};
 pub use wakeup::{
     NewWakeupEvent, PRIORITY_OUTBOX, PRIORITY_ROUTINE_HOOK, PRIORITY_TIMER_TASK,
     PRIORITY_URGENT_HOOK, PRIORITY_USER_CHAT, PRIORITY_WORKER_HANDOFF, WakeupEventRecord,
@@ -39,7 +45,7 @@ const MIGRATION_0008: &str = include_str!("../migrations/0008_telegram_pairing.s
 const MIGRATION_0009: &str = include_str!("../migrations/0009_v03_muse_kernel.sql");
 const MIGRATION_0010: &str = include_str!("../migrations/0010_v03_bugfixes.sql");
 const MIGRATION_0011: &str = include_str!("../migrations/0011_chat_history_compactions.sql");
-const SCHEMA_VERSION: i64 = 14;
+const SCHEMA_VERSION: i64 = 15;
 
 #[derive(Clone)]
 pub struct Store {
@@ -48,6 +54,14 @@ pub struct Store {
     inbound_progress: Arc<tokio::sync::Notify>,
     telegram_stop: Arc<tokio::sync::Notify>,
     wakeup_notify: Arc<tokio::sync::Notify>,
+}
+
+impl std::fmt::Debug for Store {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Store")
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -143,7 +157,7 @@ pub(crate) struct ArchiveEvidence {
 pub(crate) struct CompletedChatTurn {
     pub input: String,
     pub reply: String,
-    pub telegram_messages: Vec<String>,
+    pub messages: Vec<String>,
     pub attachments: Vec<serde_json::Value>,
 }
 
@@ -415,6 +429,9 @@ impl Store {
                     "../migrations/0014_telegram_chat_controls.sql"
                 ))?;
             }
+            if version < 15 {
+                Self::migrate_to_v15(&tx)?;
+            }
             if version < SCHEMA_VERSION {
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             }
@@ -428,6 +445,25 @@ impl Store {
             telegram_stop: Arc::new(tokio::sync::Notify::new()),
             wakeup_notify: Arc::new(tokio::sync::Notify::new()),
         })
+    }
+
+    fn migrate_to_v15(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+        let existing_cols = {
+            let mut stmt = tx.prepare("PRAGMA table_info(inbound_updates)")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        if !existing_cols.iter().any(|c| c == "inbound_lane") {
+            tx.execute_batch(
+                "ALTER TABLE inbound_updates ADD COLUMN inbound_lane TEXT NOT NULL DEFAULT 'agent'
+                   CHECK (inbound_lane IN ('callback', 'direct', 'barrier', 'agent'));",
+            )?;
+        }
+        if !existing_cols.iter().any(|c| c == "callback_receipt") {
+            tx.execute_batch("ALTER TABLE inbound_updates ADD COLUMN callback_receipt TEXT;")?;
+        }
+        tx.execute_batch(include_str!("../migrations/0015_cron_and_tracking.sql"))?;
+        Ok(())
     }
 
     fn migrate_to_v4(tx: &rusqlite::Transaction<'_>) -> Result<()> {
@@ -1282,21 +1318,14 @@ impl Store {
                 params![user.id, serde_json::to_string(&turn.attachments)?],
             )?;
         }
-        let reply = turn
-            .telegram_messages
-            .iter()
-            .chain(std::iter::once(&turn.reply))
-            .filter(|text| !text.is_empty())
-            .map(String::as_str)
-            .collect::<Vec<_>>()
-            .join("\n\n");
-        Self::insert_chat_message(&tx, session, "assistant", &reply, None, None)?;
+        Self::insert_chat_message(&tx, session, "assistant", &turn.reply, None, None)?;
         if let Some(delivery) = outbox {
             insert_delivery(&tx, delivery, false)?;
         }
         tx.commit()?;
         if id.is_some() {
             self.inbound_progress.notify_one();
+            self.wakeup_notify.notify_waiters();
         }
         Ok(())
     }
@@ -1577,6 +1606,7 @@ impl Store {
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub(crate) fn queue_reschedule_prompt(
         &self,
         channel: &str,
@@ -1586,15 +1616,62 @@ impl Store {
         event_version: i64,
         delivery: &OutboundDeliveryRecord,
     ) -> Result<()> {
+        self.queue_reschedule_prompt_for_update(
+            channel,
+            chat_id,
+            user_id,
+            event_id,
+            event_version,
+            delivery,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn queue_reschedule_prompt_for_update(
+        &self,
+        channel: &str,
+        chat_id: &str,
+        user_id: &str,
+        event_id: &str,
+        event_version: i64,
+        delivery: &OutboundDeliveryRecord,
+        inbound_update_id: Option<i64>,
+    ) -> Result<()> {
         let mut conn = self.lock();
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now = now_ms();
+        if let Some(rs_uid) = inbound_update_id {
+            // Freeze the earlier reschedule binding (or 'null') on any pending dialogue
+            // turns queued BEFORE this reschedule button/quick-reply in update order.
+            tx.execute(
+                "UPDATE inbound_updates AS i
+                 SET reschedule_json = COALESCE(
+                     (SELECT json_object('request_id', p.request_id, 'event_id', p.event_id, 'event_version', p.event_version)
+                      FROM pending_reschedules p
+                      WHERE p.channel = i.channel
+                        AND p.chat_id = i.chat_id
+                        AND p.user_id = i.user_id
+                        AND p.expires_at_ms > ?5),
+                     'null'
+                 )
+                 WHERE i.channel = ?1
+                   AND i.chat_id = ?2
+                   AND i.user_id = ?3
+                   AND i.status = 'pending'
+                   AND i.inbound_lane IN ('agent', 'direct')
+                   AND i.update_id < ?4
+                   AND i.reschedule_json IS NULL",
+                params![channel, chat_id, user_id, rs_uid, now],
+            )?;
+        }
         insert_delivery(&tx, delivery, false)?;
         tx.execute(
             "INSERT INTO pending_reschedules (channel, chat_id, user_id, request_id, event_id, expires_at_ms, event_version)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT (channel, chat_id, user_id) DO UPDATE SET request_id=excluded.request_id,
                 event_id=excluded.event_id, expires_at_ms=excluded.expires_at_ms, event_version=excluded.event_version",
-            params![channel, chat_id, user_id, delivery.delivery_id, event_id, now_ms() + 30 * 60_000, event_version],
+            params![channel, chat_id, user_id, delivery.delivery_id, event_id, now + 30 * 60_000, event_version],
         )?;
         tx.commit()?;
         Ok(())
@@ -1663,9 +1740,136 @@ impl Store {
         Self::insert_inbound_update(&self.lock(), rec)
     }
 
+    fn has_degraded_quick_reply_in(
+        conn: &Connection,
+        channel: &str,
+        chat_id: &str,
+        text: &str,
+        update_id: Option<i64>,
+    ) -> bool {
+        if channel == "telegram" {
+            return false;
+        }
+        if let Some(uid) = update_id {
+            let key = format!("inbound:{channel}:{uid}:quick_reply");
+            if conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM inbound_tool_results WHERE operation_key = ?1)",
+                    [&key],
+                    |r| r.get::<_, bool>(0),
+                )
+                .unwrap_or(false)
+            {
+                return true;
+            }
+        }
+        let Some(cmd) = crate::channels::parse_quick_reply_command(text) else {
+            return false;
+        };
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT card_id, payload_json
+             FROM channel_cards
+             WHERE channel = ?1 AND chat_id = ?2 AND message_id != ''
+               AND status IN ('open', 'confirmed', 'dismissed')
+             ORDER BY updated_at_ms DESC, rowid DESC
+             LIMIT 10",
+        ) else {
+            return false;
+        };
+        let Ok(rows) = stmt.query_map(params![channel, chat_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        }) else {
+            return false;
+        };
+        let mut active: Vec<(String, Vec<serde_json::Value>)> = Vec::new();
+        for (card_id, payload_json) in rows.flatten() {
+            let Ok(meta) = serde_json::from_str::<serde_json::Value>(&payload_json) else {
+                continue;
+            };
+            let Some(options) = meta.get("quick_replies").and_then(|v| v.as_array()) else {
+                continue;
+            };
+            if !options.is_empty() {
+                active.push((card_id, options.clone()));
+            }
+        }
+        if active.is_empty() {
+            return false;
+        }
+        if let Some(tag) = cmd.tag {
+            let tag_lower = tag.to_ascii_lowercase();
+            active
+                .iter()
+                .filter(|(card_id, _)| card_id.to_ascii_lowercase().ends_with(&tag_lower))
+                .any(|(_, options)| {
+                    options
+                        .iter()
+                        .any(|opt| opt["num"].as_u64() == Some(cmd.num as u64))
+                })
+        } else if active.len() > 1 {
+            true
+        } else {
+            active[0]
+                .1
+                .iter()
+                .any(|opt| opt["num"].as_u64() == Some(cmd.num as u64))
+        }
+    }
+
+    pub(crate) fn is_direct_inbound_chat_event(
+        &self,
+        channel: &str,
+        chat_id: &str,
+        text: &str,
+        inbound_update_id: Option<i64>,
+    ) -> bool {
+        let has_media = channel == "telegram"
+            && inbound_update_id
+                .and_then(|id| self.has_telegram_files(id).ok())
+                .unwrap_or(false);
+        if crate::channels::controls::is_direct_user_command(text, has_media) {
+            return true;
+        }
+        let conn = self.lock();
+        if let Some(uid) = inbound_update_id
+            && conn
+                .query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM inbound_updates
+                        WHERE channel = ?1 AND update_id = ?2
+                          AND status = 'pending' AND inbound_lane = 'direct'
+                    )",
+                    params![channel, uid],
+                    |r| r.get::<_, bool>(0),
+                )
+                .unwrap_or(false)
+        {
+            return true;
+        }
+        !has_media
+            && Self::has_degraded_quick_reply_in(&conn, channel, chat_id, text, inbound_update_id)
+    }
+
     fn insert_inbound_update(conn: &Connection, rec: &InboundUpdateRecord) -> Result<bool> {
         let private_pair = rec.channel == "telegram" && rec.kind == "private_pair";
         let private_command = rec.channel == "telegram" && rec.kind == "private_command";
+        let mut lane = crate::channels::controls::classify_inbound_lane(
+            &rec.kind,
+            &rec.payload_text,
+            false,
+        );
+        if lane == "agent"
+            && rec.kind == "message"
+            && Self::has_degraded_quick_reply_in(
+                conn,
+                &rec.channel,
+                &rec.chat_id,
+                &rec.payload_text,
+                Some(rec.update_id),
+            )
+        {
+            lane = "direct";
+        }
         let kind = if private_pair || private_command {
             "message"
         } else {
@@ -1675,8 +1879,8 @@ impl Store {
             "INSERT OR IGNORE INTO inbound_updates (
                 channel, update_id, kind, chat_id, user_id, callback_id,
                 payload_text, status, claimed_at_ms, created_at_ms, updated_at_ms,
-                telegram_private_pair, telegram_private_command
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9, ?10, ?11, ?12)",
+                telegram_private_pair, telegram_private_command, inbound_lane
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9, ?10, ?11, ?12, ?13)",
             params![
                 rec.channel,
                 rec.update_id,
@@ -1690,6 +1894,7 @@ impl Store {
                 rec.updated_at_ms,
                 private_pair,
                 private_command,
+                lane,
             ],
         )?;
         Ok(inserted > 0)
@@ -1715,43 +1920,145 @@ impl Store {
             let mut stmt = tx.prepare(
                 "SELECT channel, update_id, CASE WHEN telegram_private_pair THEN 'private_pair' ELSE kind END,
                         chat_id, user_id, callback_id,
-                        payload_text, status, created_at_ms, updated_at_ms
+                        payload_text, status, created_at_ms, updated_at_ms, inbound_lane
                  FROM inbound_updates AS i
                  WHERE channel = ?1 AND status = 'pending' AND claimed_at_ms IS NULL AND retry_after_ms <= ?2
-                   AND NOT EXISTS (SELECT 1 FROM inbound_updates AS prior
-                       WHERE prior.channel=i.channel AND prior.chat_id=i.chat_id
-                         AND prior.status='pending' AND prior.update_id<i.update_id)
+                   AND NOT EXISTS (
+                       SELECT 1 FROM inbound_updates AS prior
+                       WHERE prior.channel = i.channel
+                         AND prior.chat_id = i.chat_id
+                         AND prior.status = 'pending'
+                         AND prior.update_id < i.update_id
+                         AND CASE i.inbound_lane
+                               WHEN 'callback' THEN
+                                 (prior.inbound_lane = 'callback'
+                                  AND prior.claimed_at_ms IS NULL
+                                  AND prior.retry_after_ms <= ?2)
+                                 OR (i.payload_text LIKE 'c:%:rs'
+                                     AND prior.inbound_lane = 'callback'
+                                     AND prior.payload_text LIKE 'c:%:rs')
+                               WHEN 'direct' THEN
+                                 prior.inbound_lane = 'barrier'
+                                 OR (prior.inbound_lane = 'direct' AND prior.claimed_at_ms IS NULL)
+                               ELSE 1
+                             END
+                   )
                  ORDER BY update_id ASC",
             )?;
             let rows = stmt.query_map(params![channel, now_ms()], |row| {
-                Ok(InboundUpdateRecord {
-                    channel: row.get(0)?,
-                    update_id: row.get(1)?,
-                    kind: row.get(2)?,
-                    chat_id: row.get(3)?,
-                    user_id: row.get(4)?,
-                    callback_id: row.get(5)?,
-                    payload_text: row.get(6)?,
-                    status: row.get(7)?,
-                    created_at_ms: row.get(8)?,
-                    updated_at_ms: row.get(9)?,
-                })
+                Ok((
+                    InboundUpdateRecord {
+                        channel: row.get(0)?,
+                        update_id: row.get(1)?,
+                        kind: row.get(2)?,
+                        chat_id: row.get(3)?,
+                        user_id: row.get(4)?,
+                        callback_id: row.get(5)?,
+                        payload_text: row.get(6)?,
+                        status: row.get(7)?,
+                        created_at_ms: row.get(8)?,
+                        updated_at_ms: row.get(9)?,
+                    },
+                    row.get::<_, String>(10)?,
+                ))
             })?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
         if !pending.is_empty() {
             let now = now_ms();
-            for rec in &pending {
+            // Claim at most one non-callback update per `(chat_id, inbound_lane)` per transaction;
+            // `recover_pending_inbound` loops immediately so queued batches dispatch in strict
+            // `update_id ASC` order while callbacks and direct commands bypass in-flight or queued
+            // agent turns.
+            let mut claimed_chat_lanes = std::collections::HashSet::new();
+            let mut filtered = Vec::with_capacity(pending.len());
+            for (rec, lane) in pending {
+                if lane == "callback"
+                    || claimed_chat_lanes.insert((rec.chat_id.clone(), lane))
+                {
+                    tx.execute(
+                        "UPDATE inbound_updates
+                         SET claimed_at_ms = ?3, updated_at_ms = ?3
+                         WHERE channel = ?1 AND update_id = ?2 AND status = 'pending'",
+                        params![channel, rec.update_id, now],
+                    )?;
+                    filtered.push(rec);
+                }
+            }
+            tx.commit()?;
+            return Ok(filtered);
+        }
+        tx.commit()?;
+        Ok(Vec::new())
+    }
+
+    pub fn claim_unclaimed_inbound_messages(
+        &self,
+        channel: &str,
+    ) -> Result<Vec<InboundUpdateRecord>> {
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now = now_ms();
+        let pending = {
+            let mut stmt = tx.prepare(
+                "SELECT channel, update_id, kind, chat_id, user_id, callback_id,
+                        payload_text, status, created_at_ms, updated_at_ms, inbound_lane
+                 FROM inbound_updates AS i
+                 WHERE channel = ?1
+                   AND kind = 'message'
+                   AND telegram_private_pair = 0
+                   AND status = 'pending'
+                   AND claimed_at_ms IS NULL
+                   AND retry_after_ms <= ?2
+                   AND NOT EXISTS (
+                       SELECT 1 FROM inbound_updates AS prior
+                       WHERE prior.channel = i.channel
+                         AND prior.chat_id = i.chat_id
+                         AND prior.status = 'pending'
+                         AND prior.update_id < i.update_id
+                         AND CASE i.inbound_lane
+                               WHEN 'direct' THEN
+                                 prior.inbound_lane = 'barrier'
+                                 OR (prior.inbound_lane = 'direct' AND prior.claimed_at_ms IS NULL)
+                               ELSE 1
+                             END
+                   )
+                 ORDER BY update_id ASC",
+            )?;
+            let rows = stmt.query_map(params![channel, now], |row| {
+                Ok((
+                    InboundUpdateRecord {
+                        channel: row.get(0)?,
+                        update_id: row.get(1)?,
+                        kind: row.get(2)?,
+                        chat_id: row.get(3)?,
+                        user_id: row.get(4)?,
+                        callback_id: row.get(5)?,
+                        payload_text: row.get(6)?,
+                        status: row.get(7)?,
+                        created_at_ms: row.get(8)?,
+                        updated_at_ms: row.get(9)?,
+                    },
+                    row.get::<_, String>(10)?,
+                ))
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let mut claimed_chat_lanes = std::collections::HashSet::new();
+        let mut filtered = Vec::with_capacity(pending.len());
+        for (rec, lane) in pending {
+            if claimed_chat_lanes.insert((rec.chat_id.clone(), lane)) {
                 tx.execute(
                     "UPDATE inbound_updates
                      SET claimed_at_ms = ?3, updated_at_ms = ?3
                      WHERE channel = ?1 AND update_id = ?2 AND status = 'pending'",
                     params![channel, rec.update_id, now],
                 )?;
+                filtered.push(rec);
             }
         }
         tx.commit()?;
-        Ok(pending)
+        Ok(filtered)
     }
 
     pub fn try_claim_inbound_update(&self, channel: &str, update_id: i64) -> Result<bool> {
@@ -1760,9 +2067,26 @@ impl Store {
             "UPDATE inbound_updates AS i
              SET claimed_at_ms = ?3, updated_at_ms = ?3
              WHERE channel = ?1 AND update_id = ?2 AND status = 'pending' AND claimed_at_ms IS NULL AND retry_after_ms <= ?3
-               AND NOT EXISTS (SELECT 1 FROM inbound_updates AS prior
-                 WHERE prior.channel=i.channel AND prior.chat_id=i.chat_id
-                   AND prior.status='pending' AND prior.update_id<i.update_id)",
+               AND NOT EXISTS (
+                 SELECT 1 FROM inbound_updates AS prior
+                 WHERE prior.channel = i.channel
+                   AND prior.chat_id = i.chat_id
+                   AND prior.status = 'pending'
+                   AND prior.update_id < i.update_id
+                   AND CASE i.inbound_lane
+                         WHEN 'callback' THEN
+                           (prior.inbound_lane = 'callback'
+                            AND prior.claimed_at_ms IS NULL
+                            AND prior.retry_after_ms <= ?3)
+                           OR (i.payload_text LIKE 'c:%:rs'
+                               AND prior.inbound_lane = 'callback'
+                               AND prior.payload_text LIKE 'c:%:rs')
+                         WHEN 'direct' THEN
+                           prior.inbound_lane = 'barrier'
+                           OR (prior.inbound_lane = 'direct' AND prior.claimed_at_ms IS NULL)
+                         ELSE 1
+                       END
+               )",
             params![channel, update_id, now],
         )?;
         Ok(rows > 0)
@@ -1778,17 +2102,97 @@ impl Store {
         Ok(())
     }
 
+    pub(crate) fn reclassify_inbound_update_to_agent(
+        &self,
+        channel: &str,
+        update_id: i64,
+    ) -> Result<()> {
+        self.lock().execute(
+            "UPDATE inbound_updates
+             SET inbound_lane = 'agent', updated_at_ms = ?3
+             WHERE channel = ?1 AND update_id = ?2 AND status = 'pending'",
+            params![channel, update_id, now_ms()],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn notify_inbound_progress(&self) {
+        self.inbound_progress.notify_one();
+    }
+
     pub(crate) async fn inbound_advanced(&self) {
         self.inbound_progress.notified().await;
     }
 
     pub(crate) fn is_next_chat_update(&self, channel: &str, chat: &str, id: i64) -> Result<bool> {
         Ok(self.lock().query_row(
-            "SELECT COALESCE(MIN(update_id)=?3,0) FROM inbound_updates
-             WHERE channel=?1 AND chat_id=?2 AND status='pending'",
+            "SELECT EXISTS(
+                SELECT 1 FROM inbound_updates AS i
+                WHERE i.channel=?1 AND i.chat_id=?2 AND i.update_id=?3 AND i.status='pending'
+                  AND NOT EXISTS (
+                    SELECT 1 FROM inbound_updates AS prior
+                    WHERE prior.channel = i.channel
+                      AND prior.chat_id = i.chat_id
+                      AND prior.status = 'pending'
+                      AND prior.update_id < i.update_id
+                      AND CASE i.inbound_lane
+                            WHEN 'direct' THEN prior.inbound_lane IN ('direct', 'barrier')
+                            ELSE 1
+                          END
+                  )
+             )",
             params![channel, chat, id],
             |row| row.get(0),
         )?)
+    }
+
+    pub fn inbound_update_status(&self, channel: &str, update_id: i64) -> Result<Option<String>> {
+        Ok(self
+            .lock()
+            .query_row(
+                "SELECT status FROM inbound_updates WHERE channel = ?1 AND update_id = ?2",
+                params![channel, update_id],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn inbound_callback_receipt(
+        &self,
+        channel: &str,
+        update_id: i64,
+    ) -> Result<Option<String>> {
+        Ok(self
+            .lock()
+            .query_row(
+                "SELECT callback_receipt FROM inbound_updates WHERE channel = ?1 AND update_id = ?2 AND status = 'done'",
+                params![channel, update_id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
+    pub fn complete_inbound_callback(
+        &self,
+        channel: &str,
+        update_id: i64,
+        receipt: &str,
+    ) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE inbound_updates
+             SET status = 'done', claimed_at_ms = NULL, callback_receipt = ?3, updated_at_ms = ?4
+             WHERE channel = ?1 AND update_id = ?2",
+            params![channel, update_id, receipt, now_ms()],
+        )?;
+        conn.execute(
+            "DELETE FROM inbound_tool_results WHERE operation_key GLOB ?1",
+            [format!("inbound:{channel}:{update_id}:*")],
+        )?;
+        drop(conn);
+        self.inbound_progress.notify_one();
+        Ok(())
     }
 
     pub(crate) fn fail_inbound_attempt(
@@ -1905,6 +2309,24 @@ impl Store {
         Ok(())
     }
 
+    pub(crate) fn upsert_tool_result(&self, key: &str, value: &impl Serialize) -> Result<()> {
+        self.lock().execute(
+            "INSERT INTO inbound_tool_results(operation_key,result_json) VALUES (?1,?2)
+             ON CONFLICT(operation_key) DO UPDATE SET result_json=excluded.result_json",
+            params![key, serde_json::to_string(value)?],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn clear_started_tool_result(&self, key: &str) -> Result<()> {
+        self.lock().execute(
+            "DELETE FROM inbound_tool_results
+             WHERE operation_key=?1 AND json_extract(result_json,'$.state')='started'",
+            [key],
+        )?;
+        Ok(())
+    }
+
     pub(crate) fn prepare_inbound_calendar_write(
         &self,
         channel: &str,
@@ -1930,6 +2352,24 @@ impl Store {
             "SELECT EXISTS (
                 SELECT 1 FROM inbound_updates
                 WHERE channel = ?1 AND update_id = ?2 AND status = 'pending'
+            )",
+            params![channel, update_id],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn is_inbound_update_pending_and_claimed(
+        &self,
+        channel: &str,
+        update_id: i64,
+    ) -> Result<bool> {
+        Ok(self.lock().query_row(
+            "SELECT EXISTS (
+                SELECT 1 FROM inbound_updates
+                WHERE channel = ?1
+                  AND update_id = ?2
+                  AND status = 'pending'
+                  AND claimed_at_ms IS NOT NULL
             )",
             params![channel, update_id],
             |row| row.get(0),
@@ -1985,6 +2425,10 @@ impl Store {
                 "DELETE FROM inbound_tool_results WHERE operation_key GLOB ?1",
                 [format!("inbound:{channel}:{update_id}:*")],
             )?;
+        }
+        drop(conn);
+        if status != "pending" {
+            self.inbound_progress.notify_one();
         }
         Ok(())
     }

@@ -467,9 +467,6 @@ async fn start_regression_server(state: RegressionMockState) -> Result<String> {
                 if mode == "always_400" || (has_fn_resp && st.fail_final_once.swap(false, Ordering::SeqCst)) {
                     return (StatusCode::BAD_REQUEST, Json(json!({"error":{"code":400,"message":"bad request","status":"INVALID_ARGUMENT"}}))).into_response();
                 }
-                if mode == "telegram_messages_only" && has_fn_resp {
-                    return Json(json!({"candidates":[{"content":{"role":"model","parts":[{"text":" "}]},"finishReason":"STOP"}]})).into_response();
-                }
                 if matches!(mode.as_str(), "dispatch_waiting_worker" | "dispatch_coder") && !has_fn_resp {
                     let role = if mode == "dispatch_coder" { "acp_coder" } else { "assistant_worker" };
                     return Json(json!({"candidates":[{"content":{"role":"model","parts":[{"functionCall":{

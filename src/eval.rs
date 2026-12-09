@@ -43,6 +43,14 @@ pub struct EvalExpectation {
     pub expect_conflict_update: bool,
     #[serde(default)]
     pub required_keywords_in_output: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub should_research: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub should_append_update: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub should_notify: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_notify_at_rfc3339: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -104,6 +112,9 @@ impl EvalCase {
             "invalid expected proposal range"
         );
         ensure!(!self.case_id.trim().is_empty(), "empty case ID");
+        if let Some(latest) = &self.expected.latest_notify_at_rfc3339 {
+            let _: Timestamp = latest.parse().context("invalid latest_notify_at_rfc3339")?;
+        }
         self.now_rfc3339.parse().context("invalid now_rfc3339")
     }
 }

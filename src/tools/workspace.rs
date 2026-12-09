@@ -42,6 +42,9 @@ pub(crate) const SENSITIVE_SUBPROCESS_ENV_KEYS: &[&str] = &[
     "CLOUDFLARE_API_TOKEN",
     "CF_API_TOKEN",
     "CF_ACCESS_CLIENT_SECRET",
+    "DEEPSEEK_API_KEY",
+    "AUMN_ADVISOR_API_KEY",
+    "TAVILY_API_KEY",
 ];
 
 pub(crate) fn scrub_subprocess_env(cmd: &mut Command) {
@@ -64,6 +67,7 @@ pub struct WorkspacePolicy {
     shell_timeout: Duration,
     max_shell_timeout: Duration,
     max_output_bytes: usize,
+    receipt_store: Option<Store>,
 }
 
 impl WorkspacePolicy {
@@ -135,7 +139,17 @@ impl WorkspacePolicy {
             shell_timeout: Duration::from_secs(cfg.workspace.shell_timeout_secs.max(1)),
             max_shell_timeout: Duration::from_secs(cfg.workspace.max_shell_timeout_secs.max(1)),
             max_output_bytes: cfg.workspace.max_output_bytes.max(1024),
+            receipt_store: None,
         }
+    }
+
+    pub fn with_store(mut self, store: Store) -> Self {
+        self.receipt_store = Some(store);
+        self
+    }
+
+    pub(crate) fn store(&self) -> Option<&Store> {
+        self.receipt_store.as_ref()
     }
 
     pub(crate) fn is_background(&self) -> bool {
@@ -144,6 +158,10 @@ impl WorkspacePolicy {
 
     pub(crate) fn protected_paths(&self) -> &[PathBuf] {
         &self.private_paths
+    }
+
+    pub(crate) fn max_output_bytes(&self) -> usize {
+        self.max_output_bytes
     }
 
     fn access_scope(&self) -> &str {
@@ -243,7 +261,7 @@ impl WorkspacePolicy {
         Ok(canonical)
     }
 
-    fn resolve_write_path(&self, raw: &str) -> Result<PathBuf> {
+    pub(crate) fn resolve_write_path(&self, raw: &str) -> Result<PathBuf> {
         let expanded = expand_tilde(Path::new(raw));
         let abs = if expanded.is_absolute() {
             expanded

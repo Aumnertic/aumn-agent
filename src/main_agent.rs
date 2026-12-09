@@ -39,9 +39,9 @@ use crate::store::{
 use crate::subagents::providers::ModelRegistry;
 use crate::subagents::{StoredSubagentCompletion, SubagentRuntime};
 use crate::tools::{
-    CalTool, CalendarQuickActTool, DispatchSubagentTool, EditTool, InboxTool, ManageHooksTool,
-    ManageSubagentsTool, MemoryTool, ReadTool, ShellTool, WorkspacePolicy, WriteTool,
-    format_ms_in_tz, telegram_messages::SendTelegramMessagesTool,
+    AskAdvisorTool, BrowserTool, CalTool, CalendarQuickActTool, CronTool, DispatchSubagentTool,
+    EditTool, InboxTool, ManageHooksTool, ManageSubagentsTool, MemoryTool, ReadTool, ShellTool,
+    TavilySearchTool, TrackingTool, WorkspacePolicy, WriteTool, format_ms_in_tz,
 };
 
 use self::models::{ModelsUnavailable, PrimaryAvailability, TurnModels};
@@ -62,14 +62,26 @@ pub struct StoredPatrolEscalation {
     pub payload: PatrolEscalationPayload,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DirectChatOutcome {
+    Handled,
+    RerouteToAgentLane,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredChatReply {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) channel: Option<String>,
     pub chat_id: Option<String>,
     pub text: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) telegram_messages: Vec<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        alias = "telegram_messages"
+    )]
+    pub(crate) messages: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) tracked_item_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) briefing: Option<BriefingReceipt>,
     #[serde(default)]
@@ -88,22 +100,34 @@ impl StoredChatReply {
     }
 }
 
-// Keep commands and replies ordered within a chat. Reminder lookups and
-// background notifications can wait on other services independently.
+// Keep dependent commands and replies ordered within a chat while allowing
+// non-Agent local commands (`DirectControl`), reminder lookups, and background
+// notifications to execute without waiting behind an in-flight Agent turn.
 #[derive(Clone, Eq, Hash, PartialEq)]
 enum MailboxLane {
     Chat(String, String),
+    DirectControl(String, String),
     Reminders,
     Notifications,
     StoppedCalendar,
 }
 
 impl MailboxLane {
-    fn for_event(event: &MainEvent) -> Self {
+    fn for_event(store: &Store, event: &MainEvent) -> Self {
         match event {
             MainEvent::UserChat {
-                channel, chat_id, ..
-            } => Self::Chat(channel.clone(), chat_id.clone()),
+                channel,
+                chat_id,
+                text,
+                inbound_update_id,
+                ..
+            } => {
+                if store.is_direct_inbound_chat_event(channel, chat_id, text, *inbound_update_id) {
+                    Self::DirectControl(channel.clone(), chat_id.clone())
+                } else {
+                    Self::Chat(channel.clone(), chat_id.clone())
+                }
+            }
             MainEvent::ReminderDue { .. } | MainEvent::CalReminderDue { .. } => Self::Reminders,
             MainEvent::OutboxReady { delivery_id }
                 if delivery_id.starts_with(STOPPED_CALENDAR_OUTBOX_PREFIX) =>
@@ -221,6 +245,26 @@ impl MainAgent {
         self
     }
 
+    pub(crate) fn models_ref(&self) -> &ModelRegistry {
+        &self.models
+    }
+
+    pub(crate) fn inbox_ref(&self) -> &InboxClient {
+        &self.inbox
+    }
+
+    pub(crate) fn cal_ref(&self) -> &CalClient {
+        &self.cal
+    }
+
+    pub(crate) fn memory_ref(&self) -> &Arc<crate::memory::MemorySystem> {
+        self.subagents.memory()
+    }
+
+    pub(crate) fn channels_ref(&self) -> &ChannelRegistry {
+        &self.channels
+    }
+
     /// Queue a bounded snapshot for the running mailbox consumer.
     pub async fn recover_pending_outbox(&self, mailbox_tx: &MailboxSender) -> Result<usize> {
         if !self.channels.any_enabled() {
@@ -289,14 +333,25 @@ impl MainAgent {
         let mut waiting: HashMap<MailboxLane, VecDeque<MainEvent>> = HashMap::new();
         let mut running = FuturesUnordered::new();
         let capacity = mailbox.capacity().max(2);
-        let mut outstanding = 0;
+        let mut outstanding = 0usize;
         let mut open = true;
         while open || outstanding > 0 {
             tokio::select! {
                 biased;
                 _ = shutdown.cancelled() => break,
-                Some(lane) = running.next(), if !running.is_empty() => {
-                    outstanding -= 1;
+                Some(done) = running.next(), if !running.is_empty() => {
+                    let (lane, rerouted): (MailboxLane, Option<(MailboxLane, MainEvent)>) = done;
+                    if let Some((chat_lane, rerouted_event)) = rerouted {
+                        match waiting.entry(chat_lane.clone()) {
+                            Entry::Occupied(mut entry) => entry.get_mut().push_back(rerouted_event),
+                            Entry::Vacant(entry) => {
+                                entry.insert(VecDeque::new());
+                                running.push(self.handle_in_lane(chat_lane, rerouted_event));
+                            }
+                        }
+                    } else {
+                        outstanding -= 1;
+                    }
                     if let Some(event) = waiting.get_mut(&lane).and_then(VecDeque::pop_front) {
                         running.push(self.handle_in_lane(lane, event));
                     } else {
@@ -306,7 +361,7 @@ impl MainAgent {
                 event = mailbox.recv(), if open && outstanding < capacity => {
                     let Some(event) = event else { open = false; continue; };
                     outstanding += 1;
-                    let lane = MailboxLane::for_event(&event);
+                    let lane = MailboxLane::for_event(&self.store, &event);
                     match waiting.entry(lane.clone()) {
                         Entry::Occupied(mut entry) => entry.get_mut().push_back(event),
                         Entry::Vacant(entry) => {
@@ -320,11 +375,201 @@ impl MainAgent {
         Ok(())
     }
 
-    async fn handle_in_lane(&self, lane: MailboxLane, event: MainEvent) -> MailboxLane {
+    async fn handle_in_lane(
+        &self,
+        lane: MailboxLane,
+        event: MainEvent,
+    ) -> (MailboxLane, Option<(MailboxLane, MainEvent)>) {
+        if let MailboxLane::DirectControl(_, _) = &lane
+            && let MainEvent::UserChat {
+                channel,
+                chat_id,
+                user_id,
+                text,
+                inbound_update_id,
+            } = event
+        {
+            let outcome = self
+                .handle_direct_user_chat(
+                    channel.clone(),
+                    chat_id.clone(),
+                    user_id.clone(),
+                    text.clone(),
+                    inbound_update_id,
+                )
+                .await;
+            let rerouted = match outcome {
+                Ok(DirectChatOutcome::Handled) => None,
+                Ok(DirectChatOutcome::RerouteToAgentLane) => Some((
+                    MailboxLane::Chat(channel.clone(), chat_id.clone()),
+                    MainEvent::UserChat {
+                        channel,
+                        chat_id,
+                        user_id,
+                        text,
+                        inbound_update_id,
+                    },
+                )),
+                Err(err) => {
+                    error!(?err, "MainAgent failed handling direct control event");
+                    self.backoff_pending_inbound_on_error(&channel, inbound_update_id);
+                    None
+                }
+            };
+            self.store.notify_inbound_progress();
+            return (lane, rerouted);
+        }
+
+        let err_inbound = match &event {
+            MainEvent::UserChat {
+                channel,
+                inbound_update_id,
+                ..
+            } => Some((channel.clone(), *inbound_update_id)),
+            _ => None,
+        };
         if let Err(err) = self.handle_event(event).await {
             error!(?err, "MainAgent failed handling mailbox event");
+            if let Some((ref ch, uid)) = err_inbound {
+                self.backoff_pending_inbound_on_error(ch, uid);
+            }
         }
-        lane
+        if err_inbound.is_some() {
+            self.store.notify_inbound_progress();
+        }
+        (lane, None)
+    }
+
+    fn backoff_pending_inbound_on_error(&self, channel: &str, inbound_update_id: Option<i64>) {
+        if let Some(uid) = inbound_update_id
+            && self
+                .store
+                .is_inbound_update_pending_and_claimed(channel, uid)
+                .unwrap_or(false)
+        {
+            let _ = self.store.fail_inbound_attempt(channel, uid, 6);
+        }
+    }
+
+    pub(crate) async fn handle_direct_user_chat(
+        &self,
+        channel: String,
+        chat_id: String,
+        user_id: String,
+        text: String,
+        inbound_update_id: Option<i64>,
+    ) -> Result<DirectChatOutcome> {
+        if let Some(uid) = inbound_update_id {
+            if self.store.inbound_update_status(&channel, uid)?.as_deref() == Some("done") {
+                let outbox_id = format!("outbox_reply_{channel}_{uid}");
+                if self.store.is_outbox_pending(&outbox_id)? {
+                    self.deliver_outbox(&outbox_id).await?;
+                }
+                return Ok(DirectChatOutcome::Handled);
+            }
+            if !self.store.is_next_chat_update(&channel, &chat_id, uid)? {
+                self.store.release_inbound_update_claim(&channel, uid)?;
+                return Ok(DirectChatOutcome::Handled);
+            }
+        }
+        let ch = self.channels.resolve(Some(&channel));
+        if !ch.is_user_authorized(&user_id)? {
+            warn!(
+                channel = %channel,
+                user_id = %user_id,
+                chat_id = %chat_id,
+                "dropping direct UserChat from unauthorized or revoked user"
+            );
+            if let Some(uid) = inbound_update_id {
+                self.store
+                    .mark_inbound_update_status(&channel, uid, "failed")?;
+            }
+            return Ok(DirectChatOutcome::Handled);
+        }
+        let has_media = channel == "telegram"
+            && inbound_update_id
+                .map(|id| self.store.has_telegram_files(id))
+                .transpose()?
+                .unwrap_or(false);
+        let (name, args) = split_command(&text);
+        let control = if let Some(spec) = private_command(name) {
+            let verified = match inbound_update_id {
+                Some(id) if channel == "telegram" && ch.name() == "telegram" => self
+                    .store
+                    .is_private_telegram_command(id, &chat_id, &user_id, &text)?,
+                _ => false,
+            };
+            if !verified {
+                if let Some(id) = inbound_update_id {
+                    self.store
+                        .mark_inbound_update_status(&channel, id, "failed")?;
+                }
+                return Ok(DirectChatOutcome::Handled);
+            }
+            Some(
+                self.handle_telegram_command(&chat_id, spec, args, inbound_update_id)
+                    .await,
+            )
+        } else if !has_media && is_local_command(name) {
+            Some(handle_control_command(
+                &self.store,
+                &self.models,
+                self.subagents.skills(),
+                &channel,
+                &chat_id,
+                &text,
+                inbound_update_id,
+            ))
+        } else {
+            None
+        };
+        if let Some(result) = control {
+            let did = match result {
+                Ok(did) => did,
+                Err(err) => {
+                    if let Some(id) = inbound_update_id {
+                        self.store.fail_inbound_attempt(&channel, id, 6)?;
+                    }
+                    return Err(err);
+                }
+            };
+            self.deliver_outbox(&did).await?;
+            return Ok(DirectChatOutcome::Handled);
+        }
+        if !has_media
+            && !ch.capabilities().native_buttons
+            && let Some(matched) = self
+                .card_router
+                .try_match_quick_reply(
+                    ch.as_ref(),
+                    &chat_id,
+                    &user_id,
+                    &text,
+                    None,
+                    inbound_update_id,
+                )
+                .await?
+        {
+            if let Some(did) = matched.reschedule_delivery_id {
+                self.deliver_outbox(&did).await?;
+            } else if !matched.card_message_sent && !matched.toast.is_empty() {
+                let _ = ch.send_text(&chat_id, &matched.toast).await?;
+            }
+            if let Some(uid) = inbound_update_id {
+                self.store
+                    .mark_inbound_update_status(&channel, uid, "done")?;
+            }
+            return Ok(DirectChatOutcome::Handled);
+        }
+        if let Some(uid) = inbound_update_id {
+            self.store
+                .reclassify_inbound_update_to_agent(&channel, uid)?;
+            if !self.store.is_next_chat_update(&channel, &chat_id, uid)? {
+                self.store.release_inbound_update_claim(&channel, uid)?;
+                return Ok(DirectChatOutcome::Handled);
+            }
+        }
+        Ok(DirectChatOutcome::RerouteToAgentLane)
     }
 
     pub async fn handle_event(&self, event: MainEvent) -> Result<()> {
@@ -347,11 +592,18 @@ impl MainAgent {
                 text,
                 inbound_update_id,
             } => {
-                if let Some(uid) = inbound_update_id
-                    && !self.store.is_next_chat_update(&channel, &chat_id, uid)?
-                {
-                    self.store.release_inbound_update_claim(&channel, uid)?;
-                    return Ok(());
+                if let Some(uid) = inbound_update_id {
+                    if self.store.inbound_update_status(&channel, uid)?.as_deref() == Some("done") {
+                        let outbox_id = format!("outbox_reply_{channel}_{uid}");
+                        if self.store.is_outbox_pending(&outbox_id)? {
+                            return self.deliver_outbox(&outbox_id).await;
+                        }
+                        return Ok(());
+                    }
+                    if !self.store.is_next_chat_update(&channel, &chat_id, uid)? {
+                        self.store.release_inbound_update_claim(&channel, uid)?;
+                        return Ok(());
+                    }
                 }
                 let ch = self.channels.resolve(Some(&channel));
                 if !ch.is_user_authorized(&user_id)? {
@@ -465,7 +717,7 @@ impl MainAgent {
                             inbound_update_id.map(|id| (channel.as_str(), id)),
                         )
                         .await?;
-                    let outbox = if turn.reply.is_empty() && turn.telegram_messages.is_empty() {
+                    let outbox = if turn.messages.is_empty() {
                         None
                     } else {
                         let id = inbound_update_id.map_or_else(
@@ -478,12 +730,18 @@ impl MainAgent {
                                 }
                             },
                         );
+                        let (single_text, multi_messages) = if turn.messages.len() == 1 {
+                            (turn.messages[0].clone(), Vec::new())
+                        } else {
+                            (String::new(), turn.messages.clone())
+                        };
                         Some(
                             StoredChatReply {
                                 channel: Some(channel.clone()),
                                 chat_id: Some(chat_id.clone()),
-                                text: turn.reply.clone(),
-                                telegram_messages: turn.telegram_messages.clone(),
+                                text: single_text,
+                                messages: multi_messages,
+                                tracked_item_id: None,
                                 briefing: None,
                                 reschedule_prompt: false,
                                 stopped_calendar_update: None,
@@ -552,7 +810,8 @@ impl MainAgent {
                                         "模型暂时不可用，这条消息已保留，恢复后会继续处理。"
                                     }
                                     .into(),
-                                    telegram_messages: Vec::new(),
+                                    messages: Vec::new(),
+                                    tracked_item_id: None,
                                     briefing: None,
                                     reschedule_prompt: false,
                                     stopped_calendar_update: None,
@@ -830,19 +1089,24 @@ impl MainAgent {
                     self.store.mark_outbound_delivery_sent(id)?;
                     return Ok(());
                 }
-                let ch = if reply.telegram_messages.is_empty() {
+                let ch = if reply.messages.is_empty() {
                     self.channels.resolve(reply.channel.as_deref())
                 } else {
                     anyhow::ensure!(
-                        reply.channel.as_deref() == Some("telegram")
-                            && reply.chat_id.as_ref().is_some_and(|id| !id.is_empty()),
-                        "Telegram turn delivery requires the original chat"
+                        reply.chat_id.as_ref().is_some_and(|cid| !cid.is_empty()),
+                        "multi-message turn delivery requires the original chat"
                     );
-                    Arc::clone(
-                        self.channels
-                            .get("telegram")
-                            .context("Telegram is unavailable")?,
-                    )
+                    if let Some(ch_name) = reply.channel.as_deref().filter(|s| !s.is_empty()) {
+                        Arc::clone(self.channels.get(ch_name).with_context(|| {
+                            if ch_name == "telegram" {
+                                "Telegram is unavailable".to_owned()
+                            } else {
+                                format!("outbound channel `{ch_name}` is unavailable")
+                            }
+                        })?)
+                    } else {
+                        self.channels.resolve(None)
+                    }
                 };
                 anyhow::ensure!(
                     ch.is_enabled(),
@@ -880,16 +1144,39 @@ impl MainAgent {
                     self.store.finish_briefing_delivery(id, receipt)?;
                 } else {
                     if id.starts_with(cron::OUTBOX_PREFIX) {
+                        if let Some(item_id) = reply.tracked_item_id.as_deref()
+                            && !self.store.is_tracked_item_active(item_id)?
+                        {
+                            self.store.mark_outbound_delivery_sent(id)?;
+                            return Ok(());
+                        }
                         ch.send_proactive_outbox_text(&chat_id, &reply.text, id)
                             .await?;
-                    } else if reply.telegram_messages.is_empty() {
+                    } else if id.starts_with(crate::tracking::OUTBOX_TRACKING_PREFIX)
+                        || reply.tracked_item_id.is_some()
+                    {
+                        let assoc_item = match reply.tracked_item_id.clone() {
+                            Some(item_id) => Some(item_id),
+                            None => self.store.tracked_item_id_for_delivery(id)?,
+                        };
+                        if let Some(item_id) = assoc_item.as_deref()
+                            && !self.store.is_tracked_item_active(item_id)?
+                        {
+                            self.store.mark_outbound_delivery_sent(id)?;
+                            return Ok(());
+                        }
+                        ch.send_proactive_outbox_text(&chat_id, &reply.text, id)
+                            .await?;
+                        self.store.mark_tracking_research_delivered(id)?;
+                    } else if reply.messages.is_empty() {
                         ch.send_outbox_text(&chat_id, &reply.text, id).await?;
                     } else {
-                        let mut texts = reply.telegram_messages;
+                        let mut texts = reply.messages;
                         if !reply.text.is_empty() {
                             texts.push(reply.text);
                         }
-                        ch.send_outbox_texts(&chat_id, &texts, id).await?;
+                        ch.send_outbox_texts(&self.store, &chat_id, &texts, id)
+                            .await?;
                     }
                     self.store.mark_outbound_delivery_sent(id)?;
                 }
@@ -1007,6 +1294,12 @@ impl MainAgent {
         payload: WorkerHandoffPayload,
         urgent: bool,
     ) -> Result<()> {
+        if !payload.is_circuit_breaker_alert
+            && let Ok(Some(hook)) = self.store.get_hook(&payload.hook_name)
+            && !hook.enabled
+        {
+            return Ok(());
+        }
         let ch = self.channels.resolve(channel);
         anyhow::ensure!(
             ch.is_enabled(),
@@ -1315,7 +1608,26 @@ impl MainAgent {
         } else {
             None
         };
-        let alias = alias.as_deref();
+        let alias = alias.as_deref().filter(|name| {
+            if self.models.foreground_alias(name).is_none() {
+                return false;
+            }
+            let has_working_fallback = self
+                .models
+                .main_fallback_model()
+                .is_some_and(|res| res.is_ok());
+            if !has_working_fallback
+                && self.models.foreground_model(Some(name)).is_err()
+                && self.models.main_model().is_ok()
+            {
+                warn!(
+                    alias = %name,
+                    "persisted model alias is unavailable and no working main_fallback is configured; falling back to models.main"
+                );
+                return false;
+            }
+            true
+        });
         let mut models = self.turn_models(alias)?;
         let checkpoint = match inbound {
             Some((channel, id)) => self.store.inbound_checkpoint(channel, id)?,
@@ -1326,7 +1638,8 @@ impl MainAgent {
             Some((channel, id)) => self.store.bind_main_mode(channel, id, mode)?,
             None => mode,
         };
-        let workspace = Arc::new(WorkspacePolicy::foreground(&self.cfg, mode));
+        let workspace =
+            Arc::new(WorkspacePolicy::foreground(&self.cfg, mode).with_store(self.store.clone()));
         let attachments = match inbound {
             Some((_, id)) => channel_impl.attachments(id, &workspace).await?,
             None => Vec::new(),
@@ -1374,34 +1687,6 @@ impl MainAgent {
         let stamped_user_input = stamp_user_turn(&self.cfg.timezone, user_input);
 
         let max_turns = self.cfg.models.main.max_tool_turns.max(2);
-        let mcp_tools = self
-            .subagents
-            .mcp()
-            .dynamic_tools_for("main", user_input)
-            .await;
-
-        let mut builder = AgentBuilder::new(model.clone())
-            .name("aumn-main-assistant")
-            .preamble(preamble)
-            .temperature(self.models.foreground_route(alias).temperature)
-            .on_unsupported(OnUnsupported::Ignore)
-            .default_max_turns(max_turns);
-        if let Some(carryover) = &session.carryover_summary {
-            builder = builder.context(carryover.clone());
-        }
-        if let Some(request) = &pending_reschedule {
-            builder = builder.context(format!(
-                "应用状态。用户刚从日程卡片选择了改期，目标 ID 为 {}。仅当本轮用户亲自给出明确的新时间时，使用此 ID 执行改期。否则按本轮用户实际要求回复。",
-                serde_json::to_string(&request.event_id)?
-            ));
-        }
-
-        let calendar = self.calendar_tool_for_channel(
-            Arc::clone(channel_impl),
-            origin_chat_id.clone(),
-            pending_reschedule,
-            inbound,
-        );
         let unlock_handle = Arc::new(Mutex::new(None));
         struct ClearUnlockSlot(Arc<Mutex<Option<rig_agent::tool::server::ToolServerHandle>>>);
         impl Drop for ClearUnlockSlot {
@@ -1410,7 +1695,13 @@ impl MainAgent {
             }
         }
         let mut restored_skill_tools = Vec::new();
+        let mut unlocked_mcp_namespaces = Vec::new();
         for item in &session.unlocked_tools {
+            if item.skill_name == crate::mcp::MCP_NAMESPACE_SENTINEL {
+                unlocked_mcp_namespaces
+                    .push(crate::mcp::normalize_mcp_namespace_unlock_key(&item.tool_name).into());
+                continue;
+            }
             match self.subagents.skills().build_dynamic_tool_for_role(
                 &item.skill_name,
                 &item.tool_name,
@@ -1425,6 +1716,62 @@ impl MainAgent {
                 ),
             }
         }
+        let mcp_tools = self
+            .subagents
+            .mcp()
+            .dynamic_tools_for_session(
+                "main",
+                user_input,
+                &unlocked_mcp_namespaces,
+                Some(crate::mcp::McpNamespaceUnlockSink::for_session(
+                    self.store.clone(),
+                    session_key.to_string(),
+                    active_key.clone(),
+                    &unlocked_mcp_namespaces,
+                    Arc::clone(&unlock_handle),
+                )),
+            )
+            .await;
+
+        let mut builder = AgentBuilder::new(model.clone())
+            .name("aumn-main-assistant")
+            .preamble(preamble)
+            .temperature(self.models.foreground_route(alias).temperature)
+            .on_unsupported(OnUnsupported::Ignore)
+            .default_max_turns(max_turns);
+        if let Some(carryover) = &session.carryover_summary {
+            builder = builder.context(carryover.clone());
+        }
+        if self.cfg.tracking.enabled {
+            let scoped_channel = origin_chat_id.as_ref().map(|_| channel_name);
+            let relevant_tracked = self
+                .store
+                .relevant_tracked_items_for_turn(
+                    user_input,
+                    scoped_channel,
+                    origin_chat_id.as_deref(),
+                    self.cfg.tracking.context_max_items,
+                )
+                .unwrap_or_default();
+            if let Some(tracked_ctx) =
+                crate::tracking::render_tracked_items_context(&relevant_tracked, &self.cfg.timezone)
+            {
+                builder = builder.context(tracked_ctx);
+            }
+        }
+        if let Some(request) = &pending_reschedule {
+            builder = builder.context(format!(
+                "应用状态。用户刚从日程卡片选择了改期，目标 ID 为 {}。仅当本轮用户亲自给出明确的新时间时，使用此 ID 执行改期。否则按本轮用户实际要求回复。",
+                serde_json::to_string(&request.event_id)?
+            ));
+        }
+
+        let calendar = self.calendar_tool_for_channel(
+            Arc::clone(channel_impl),
+            origin_chat_id.clone(),
+            pending_reschedule,
+            inbound,
+        );
         let subagent_origin = origin_chat_id.as_ref().map(|cid| {
             if cid.contains(':') {
                 cid.clone()
@@ -1433,11 +1780,7 @@ impl MainAgent {
             }
         });
 
-        let telegram_messages_enabled = matches!(inbound, Some(("telegram", _)))
-            && channel_impl.name() == "telegram"
-            && channel_impl.is_enabled()
-            && channel_impl.supports_outbox_texts()
-            && origin_chat_id.as_ref().is_some_and(|id| !id.is_empty());
+        let origin_channel_opt = origin_chat_id.as_ref().map(|_| channel_name.to_string());
         let mut builder = Self::with_reasoning(builder, reasoning)
             // Keep resident tools in a stable order for prefix KV-caching.
             .tool(ShellTool {
@@ -1483,11 +1826,44 @@ impl MainAgent {
             .tool(ManageHooksTool {
                 store: self.store.clone(),
                 runner: Arc::clone(&self.hook_runner),
-                origin_channel: origin_chat_id.as_ref().map(|_| channel_name.to_string()),
-                origin_chat_id,
+                origin_channel: origin_channel_opt.clone(),
+                origin_chat_id: origin_chat_id.clone(),
             });
-        if telegram_messages_enabled {
-            builder = builder.tool(SendTelegramMessagesTool);
+        if self.cfg.scheduler.enabled && self.cfg.scheduler.cron_tool {
+            builder = builder.tool(CronTool {
+                store: self.store.clone(),
+                default_timezone: self.cfg.timezone.clone(),
+                static_tasks: self.cfg.scheduler.cron_tasks.clone(),
+                origin_channel: origin_channel_opt.clone(),
+                origin_chat_id: origin_chat_id.clone(),
+            });
+        }
+        if self.cfg.tracking.enabled {
+            builder = builder.tool(TrackingTool {
+                store: self.store.clone(),
+                timezone: self.cfg.timezone.clone(),
+                origin_channel: origin_channel_opt,
+                origin_chat_id,
+                scheduler_enabled: self.cfg.scheduler.enabled,
+                static_cron_tasks: self.cfg.scheduler.cron_tasks.clone(),
+                hooks_enabled: self.cfg.hooks.enabled,
+                patrol_enabled: self.cfg.patrol.enabled,
+                hooks_seed_builtins: self.cfg.hooks.seed_builtins,
+            });
+        }
+        if self.cfg.browser.enabled {
+            builder = builder.tool(BrowserTool {
+                cfg: self.cfg.browser.clone(),
+                policy: Arc::clone(&workspace),
+            });
+        }
+        if self.models.is_advisor_available() {
+            builder = builder.tool(AskAdvisorTool {
+                models: self.models.clone(),
+            });
+        }
+        if self.cfg.tavily.is_configured() {
+            builder = builder.tool(TavilySearchTool::new(self.cfg.tavily.clone()));
         }
         let agent = builder
             .dynamic_tools(mcp_tools)
@@ -1506,7 +1882,6 @@ impl MainAgent {
             review,
             checkpoint,
             attachments,
-            telegram_messages_enabled,
         }
         .run(
             &agent,
@@ -1532,10 +1907,19 @@ impl MainAgent {
         };
         let mut turn = result.context("MainAgent user turn failed")?;
         if !receipts.is_empty() {
+            let receipt_block = receipts.join("\n");
             if !turn.reply.is_empty() {
                 turn.reply.push_str("\n\n");
             }
-            turn.reply.push_str(&receipts.join("\n"));
+            turn.reply.push_str(&receipt_block);
+            if let Some(last) = turn.messages.last_mut() {
+                if !last.is_empty() {
+                    last.push_str("\n\n");
+                }
+                last.push_str(&receipt_block);
+            } else {
+                turn.messages.push(receipt_block);
+            }
         }
         Ok((active_key, turn))
     }

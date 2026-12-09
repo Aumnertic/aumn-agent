@@ -167,11 +167,11 @@ model = "gemini-3.8-flash"
 reasoning_effort = "high"
 ```
 
-### 4.5 Telegram 回合内多条回复
+### 4.5 跨通道回合内多条回复
 
-主助手可在已认证的 Telegram 对话中调用 `send_telegram_messages`，为当前聊天排入最多四条非空文本，每条最多 4096 字符。回合完成后按工具调用和数组顺序投递，每条占一个气泡。模型的最终文本如有内容，排在这些气泡之后，沿用普通回复的长度切分。
+主助手无需绑定特定通道的发消息工具（保持跨通道统一的静态工具表与 Prefix KV-Cache）。需要分多条气泡发送时，模型在回复正文的围栏代码块（```` ``` ```` / `~~~`）之外以独立成行的 `---` 分隔各条消息；程序侧统一解析切分（忽略代码块内的 `---` 与空白片段，单轮最多拆分为 5 条气泡，超出部分自动合并入末条气泡以防误刷屏），走通用的 `Channel::send_outbox_texts` 按顺序投递，单条超过通道长度上限（如 Telegram 4096 字符）时继续按上限分段。
 
-会话历史、入站完成状态和待发回复在同一事务落盘。Telegram 返回消息 ID 后，发件队列记录该条进度，重试从首条未确认的消息继续。Telegram `sendMessage` 没有幂等键。若 Telegram 已接收但响应丢失，或本地在写入进度前退出，恢复时可能重复投递这条未确认消息。
+会话历史（以双换行归并保存清爽正文）、入站完成状态和待发回复在同一事务落盘。每条气泡（及超长分段）确认送达后，发件队列通过 `mark_outbox_text_part` 记录进度，故障或重启恢复时从首条未确认的消息断点续发。对于无投递幂等键的通道接口（如 Telegram `sendMessage`），若服务端已接收但响应在本地落盘前丢失，恢复时可能重发该条未确认片段。
 
 ---
 
@@ -344,3 +344,44 @@ prompt = "核查今天已确认的日程，简要汇报时间安排和冲突。"
 - Scheduler 每 10 秒检查当前分钟。停机或延迟期间已经过去且尚未入队的分钟直接跳过，启动时仍可触发当前分钟。夏令时跳过的本地时间不会触发，回拨时同一个本地分钟对应两个 UTC 时刻，各可触发一次。
 - 持久化唤醒队列以任务 ID 和计划 UTC 毫秒去重，覆盖重复 tick 和重启。重启后按当前配置恢复已入队任务。任务已删除、时刻已不匹配或 Scheduler 已关闭时跳过。失败沿用唤醒队列的重试策略，已生成的报告由发件队列继续投递。
 - 定时核查在巡检静默时段内仍可运行。非空报告通过持久化发件箱发给主通道的默认会话，遵循该会话现有的免打扰设置。
+- `scheduler.cron_tool` 默认为 `true`（存量配置加载即生效，`aumn-agent config migrate` 也会自动补齐），主 Agent 挂载 `cron` 工具，支持用户在对话中动态 `create`、`list`、`get` 与 `cancel` 五段 cron 任务（持久化于 `scheduled_cron_tasks`）。动态任务默认采用当前配置的时区与发起会话的目标通道/聊天 ID，到点同样投递至 `wakeup_events` 并支持关联跨会话跟踪项自动联动取消。
+
+## 8. 入站四通道异步事件分发
+
+- 入站队列 `inbound_updates` 按事件是否依赖主 Agent 推理划分为四条通道（`inbound_lane`）：
+  - `callback`：已有日程/待办卡片按钮操作与私聊 `/pair`，在入站分发器内直接执行并写入 `callback_receipt`；
+  - `direct`：无需模型推理的本地命令（`/skills`、`/thinking`、`/model`、`/dnd`、`/mute`、`/tasks`、`/today`、`/todo`、`/status`、`/help`）以及无原生按钮通道上的活跃降级卡片数字快回，绕过同一聊天中正在运行或排队的 `agent` 回合，进入按 `(channel, chat_id)` 保序的 `DirectControl` 独立 FIFO 通道立即返回；
+  - `barrier`：会话边界与摘要命令（`/new`、`/clear`、`/compact`），与同聊天前序对话和本地设置严格保序；
+  - `agent`：常规自然语言与多模态回合，进入主 Agent 唤醒队列。
+- `/stop` 继续在入站落库阶段立即定位并中断当前运行中的 `agent` 回合（不受早先重试中的回调行遮蔽）。同一 `update_id` 重投时直接复用已落库的 `outbound_deliveries` 或 `callback_receipt` 回执，零额外模型与下游写操作。
+
+## 9. 跨会话跟踪项与后台研究策略
+
+- `tracking.enabled` 默认为 `true`（存量配置加载即生效，`aumn-agent config migrate` 也会自动补齐），主 Agent 挂载 `tracking` 工具，使用 `tracked_items` 与只追加子表 `tracked_item_updates` 管理跨会话事项：
+  - 时间线按 `(effective_at_ms DESC, seq DESC)` 倒序读取；追加进展与重算顶层 `current_state` 在同一 SQLite 事务内原子完成，迟到的旧通知可按实际 `effective_at` 补入历史位置而不覆盖更新的更正结论；
+  - 按 `(item_id, source_kind, source_event_id)` 唯一索引幂等去重，每条进展保留可追溯的 `source_ref`；
+  - 每轮对话检索当前聊天少量活跃相关项摘要，以 `<active_tracked_items>` 注入当轮上下文，跨越 `/new`、`/clear`、历史压缩与进程重启。
+- 后台跟进通过 `tracked_item_subscriptions` 绑定共享 Hook（如 `hub-digest` 关键词/会话过滤，合并唤醒批次内逐条匹配）、专属 Hook 或联动 `cron` 计划：
+  - 默认采用 `debounced_batch_and_due`（防抖合并批查 + 到期兜底复查）策略：合并群内短时连续更正、避让前台活跃聊天，无论是 Hook 触发还是关联 `cron` 到点复查均由只读 Rig Worker 核查进展并在 `tracking_research_runs` 审计记录追加条数、`notify` / `skip` / `inactive_abort` 决定及实际送达状态（普通进展静默入库，截止变更或需决策时提醒）；
+  - 调用 `set_status(status="completed", reason)` 结项时，同一事务停用无其他活跃订阅者的非内置专属 Hook、取消关联 `cron` 与排队唤醒并解除共享 Hook 订阅；已在途的后台核查在启动前、落库前与入发件箱前均复核 `active` 状态，迟到结果零写入、零打扰。
+
+## 10. 外部工具暴露模式、多模态与模型协同扩展
+
+- **MCP 三种暴露方式（`mcp.exposure_mode`）**：
+  - `direct`（默认）：会话构建时直接挂载角色可见的 `mcp__<server>__<tool>`；
+  - `namespace`：首轮暴露 `load_tool_namespace`（以及各服务 `resident_tools` 指定的常驻函数），调用后通过 Rig `ToolServerHandle::add_dynamic_tool` 在主 Agent 或 `assistant_worker` 当轮动态挂载其余按需函数并记入当前会话（同会话后续轮次直接单轮调用）；
+  - `search`：暴露 `tool_search`、`tool_describe`、`tool_call` 三把元工具按需检索 schema 并校验必填项、类型与枚举参数后转发。三种模式共享统一的 stdio/HTTP 凭据展开、同名工具消歧、断线重连以及角色与 `McpApprovalMode` 审批门禁。
+- **浏览器、联网搜索、贴纸模态与顾问协同**：
+  - `browser.enabled = true`（或配置 `AUMN_BROWSER_ENABLED` / `EGO_BROWSER_ENABLED`、`AUMN_BROWSER_BIN` / `EGO_BROWSER_BIN`、`AUMN_BROWSER_SERVER_NAME` / `EGO_BROWSER_SERVER_NAME`）时挂载 `browser` 工具，封装 `ego-browser nodejs -e` SDK（支持 `open`、`snapshot`、`click`、`fill`、`screenshot`、`finish`），剥离敏感环境变量、对超大 DOM 快照做 JSON 内限长与管道排空防死锁，并限制截图写入工作区允许根目录；
+  - 配置 `tavily.api_key`（或 `TAVILY_API_KEY`）时挂载 `web_search`（`TavilySearchTool`）；
+  - Telegram `Message.sticker` 自动将静态 `.webp` 作为内联图片模态输入，矢量动画 `.tgs` 与视频贴纸 `.webm` 提取 `thumbnail` 缩略图并嗅探真实图片魔数，同时附带 `emoji` 与 `set_name` 语义元数据（无缩略图时优雅降级为纯元数据描述）；
+  - `[models.main_fallback]` 支持 `provider = "deepseek"`（设置 `DEEPSEEK_API_KEY` 时自动生成后备路由并暴露 `/model deepseek` 手动切换别名）以保持主模型 503 切换时的中文对话语气一致；当默认 Codex OAuth（`codex_auth.json` -> `gpt-6.2-astra`）已就绪，或显式配置 `[models.advisor]` / `AUMN_ADVISOR_API_KEY`（设 `provider = "disabled"` 可关闭）时，主 Agent 自动挂载 `ask_advisor` 工具，向强推理顾问模型请教复杂架构与排错推演后再以自身语气回复用户。
+
+## 11. 跨通道 `---` 多气泡切分与一站式交互配置中心
+
+- **跨通道 `---` 多气泡回复**：主 Agent 不暴露通道耦合的发消息工具（保持全通道统一的工具 Schema 前缀），而是在出箱与通道层通过 `split_reply_messages` 将 CommonMark 围栏代码块（```` ``` ```` / `~~~`）与缩进代码块之外**独立成行的 `---`** 解析为多条顺序气泡（单轮最多 5 条，超出自动合并至末条），经 `Channel::send_outbox_texts` 与 `mark_outbox_text_part` 持久化游标支持逐段断点续发与单段超长自动分块。
+- **交互式配置中心（`aumn-agent config`）**：
+  - `aumn-agent config`（默认无子命令）启动基于原生 `termios` 的 10 大分类方向键交互面板（支持 `/` 中英文及键名实时检索、枚举单选、列表编辑、密钥隐藏输入与脱敏变更预览）；
+  - `aumn-agent config wizard` 提供 6 步核心配置快速引导向导；
+  - `aumn-agent config show`（别名 `list`）、`get`、`set`（支持 `--stdin` 与 `--prompt` 隐藏输入）、`unset`（别名 `reset`）与 `migrate` 支持命令行及脚本管理；
+  - 标准 Profile 模式下自动将普通配置、`0600 secrets.env` 凭据与 `0600 mcp/config.toml` 无损分流落盘（保留 TOML 与 `.env` 原有注释，乐观并发防覆盖，保存前执行全量 Schema / 时区 / Cron / URL / Auth 隔离校验），显式 `--config` 则严格保持与 `~/.aumn/agent` 隔离。

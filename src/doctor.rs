@@ -9,7 +9,7 @@ use anyhow::{Context, Result, ensure};
 use tokio::process::Command;
 
 use crate::cal_client::CalClient;
-use crate::config::{AcpCoderBackend, AgentConfig, MainMode, McpTransport};
+use crate::config::{AcpCoderBackend, AgentConfig, MainMode, McpTransport, ModelRouteConfig};
 use crate::hooks::{
     BUILTIN_HOOK_PATH, SERVICE_HOOK_NAMES, SERVICE_HOOK_RECOVERY, hook_schedule_disabled,
 };
@@ -18,10 +18,12 @@ use crate::mcp::expand_env;
 use crate::service_probe::{Failure, ProbeError, ProbeResult, Transport};
 use crate::store::{ServiceHookStatus, read_service_hook_statuses};
 use crate::subagents::acp_coder::AcpCoderRunner;
-use crate::subagents::providers::ModelRegistry;
+use crate::subagents::providers::{
+    ModelRegistry, ProviderKind, classify_provider, valid_model_alias,
+};
 use crate::tools::workspace::WorkspacePolicy;
 
-const CHECK_TIMEOUT: Duration = Duration::from_secs(5);
+const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Default)]
 struct Report {
@@ -199,14 +201,13 @@ async fn check_runtime(
     check_builtin_python(report, cfg, hooks).await;
     check_coder(report, cfg).await;
     check_mcp(report, cfg, path);
+    check_browser(report, cfg, path);
     check_credentials(report, cfg);
     let models = ModelRegistry::new(cfg.clone());
-    let worker_uses_gemini = matches!(
-        cfg.models.worker.provider.as_str(),
-        "gemini" | "ai_studio" | "ai_studio_gemini"
-    );
+    let worker_kind = classify_provider(&cfg.models.worker.provider);
     let ready = models.worker_model().is_ok()
-        && (worker_uses_gemini || models.codex_auth().credentials_configured());
+        && (worker_kind != ProviderKind::CodexOAuth
+            || models.codex_auth().credentials_configured());
     report.credential(
         "命令审查模型凭据",
         ready,
@@ -535,6 +536,42 @@ fn program_is_executable(name: &str, cwd: &Path, path: Option<&OsStr>) -> bool {
         })
 }
 
+fn check_browser(report: &mut Report, cfg: &AgentConfig, path: Option<&OsStr>) {
+    let label = "ego-browser（浏览器工具）";
+    if !cfg.browser.enabled {
+        report.skip(label, "browser.enabled 已关闭");
+        return;
+    }
+    let ready = (|| {
+        if let Some(server) = cfg
+            .browser
+            .server_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            ensure!(
+                server.len() <= 64
+                    && server
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')),
+                "browser.server_name 格式无效"
+            );
+        }
+        let bin = crate::config::expand_tilde(Path::new(&cfg.browser.ego_browser_bin));
+        ensure!(
+            program_is_executable(&bin.to_string_lossy(), Path::new("."), path),
+            "找不到可执行的 ego-browser 命令"
+        );
+        Ok("启动命令可用")
+    })();
+    report.check(
+        label,
+        ready,
+        "检查 browser.ego_browser_bin（或 AUMN_BROWSER_BIN / EGO_BROWSER_BIN）与 PATH",
+    );
+}
+
 fn check_credentials(report: &mut Report, cfg: &AgentConfig) {
     let configured = |value: &Option<String>| {
         value
@@ -542,35 +579,165 @@ fn check_credentials(report: &mut Report, cfg: &AgentConfig) {
             .is_some_and(|value| !value.trim().is_empty())
     };
     let models = ModelRegistry::new(cfg.clone());
+    let codex_ready = models.codex_auth().credentials_configured();
+    let route_ready = |route: &ModelRouteConfig, built_ok: bool| {
+        built_ok && (classify_provider(&route.provider) != ProviderKind::CodexOAuth || codex_ready)
+    };
     report.credential(
         "主模型配置与凭据",
-        models.main_model().is_ok(),
-        "检查 models.main，Gemini 可使用 GEMINI_API_KEY",
+        route_ready(&cfg.models.main, models.main_model().is_ok()),
+        "检查 models.main（Gemini 可配置 GEMINI_API_KEY，DeepSeek 可配置 DEEPSEEK_API_KEY，Codex OAuth 运行 aumn-agent auth login）",
     );
-    match models.main_fallback_model() {
-        Some(model) => report.credential(
-            "备用模型配置与凭据",
-            model.is_ok(),
-            "检查 models.main_fallback，Gemini 备用密钥使用 AUMN_MAIN_FALLBACK_API_KEY",
+    match (&cfg.models.main_fallback, models.main_fallback_model()) {
+        (Some(route), _) if classify_provider(&route.provider) == ProviderKind::Disabled => {
+            report.skip("备用模型", "models.main_fallback 已禁用");
+        }
+        (Some(route), Some(model)) => {
+            let fix = match classify_provider(&route.provider) {
+                ProviderKind::DeepSeek => {
+                    "检查 models.main_fallback，DeepSeek 备用密钥可配置 DEEPSEEK_API_KEY 或 AUMN_MAIN_FALLBACK_API_KEY"
+                }
+                ProviderKind::CodexOAuth => {
+                    "检查 models.main_fallback，以服务账号运行 aumn-agent auth login"
+                }
+                ProviderKind::OpenAi => {
+                    "检查 models.main_fallback，OpenAI 兼容备用密钥可配置 AUMN_MAIN_FALLBACK_API_KEY 或 OPENAI_API_KEY"
+                }
+                ProviderKind::Gemini => {
+                    "检查 models.main_fallback，Gemini 备用密钥使用 AUMN_MAIN_FALLBACK_API_KEY"
+                }
+                ProviderKind::Disabled | ProviderKind::Unknown => {
+                    "检查 models.main_fallback.provider（支持 deepseek、gemini、openai、codex_oauth）及对应凭据（如 DEEPSEEK_API_KEY / AUMN_MAIN_FALLBACK_API_KEY）"
+                }
+            };
+            report.credential(
+                "备用模型配置与凭据",
+                route_ready(route, model.is_ok()),
+                fix,
+            );
+        }
+        _ => report.skip(
+            "备用模型",
+            "未配置 models.main_fallback（可在 secrets.env 设置 DEEPSEEK_API_KEY 自动启用 DeepSeek 备用模型）",
         ),
-        None => report.skip("备用模型", "未配置 models.main_fallback"),
     }
-    let uses_gemini =
-        |provider: &str| matches!(provider, "gemini" | "ai_studio" | "ai_studio_gemini");
-    let uses_codex = |provider: &str| matches!(provider, "codex_oauth" | "chatgpt" | "codex");
+    match &cfg.models.advisor {
+        Some(route) if classify_provider(&route.provider) == ProviderKind::Disabled => {
+            report.skip("顾问模型", "models.advisor 已禁用");
+        }
+        Some(route) => {
+            let fix = match classify_provider(&route.provider) {
+                ProviderKind::CodexOAuth => {
+                    "检查 models.advisor，以服务账号运行 aumn-agent auth login"
+                }
+                ProviderKind::DeepSeek => {
+                    "检查 models.advisor，配置 AUMN_ADVISOR_API_KEY 或 DEEPSEEK_API_KEY"
+                }
+                ProviderKind::Gemini => {
+                    "检查 models.advisor，配置 AUMN_ADVISOR_API_KEY 或 GEMINI_API_KEY"
+                }
+                ProviderKind::OpenAi => {
+                    "检查 models.advisor，配置 AUMN_ADVISOR_API_KEY 或 OPENAI_API_KEY"
+                }
+                ProviderKind::Disabled | ProviderKind::Unknown => {
+                    "检查 models.advisor.provider（支持 codex_oauth、openai、deepseek、gemini）及对应凭据（如 AUMN_ADVISOR_API_KEY）"
+                }
+            };
+            report.credential(
+                "顾问模型配置与凭据",
+                route_ready(route, models.advisor_model().is_ok()),
+                fix,
+            );
+        }
+        None if models.is_advisor_available() => {
+            report.credential(
+                "顾问模型配置与凭据",
+                true,
+                "以服务账号运行 aumn-agent auth login 或配置 AUMN_ADVISOR_API_KEY",
+            );
+        }
+        None => report.skip(
+            "顾问模型",
+            "未显式配置 models.advisor 且未登录 Codex OAuth（ask_advisor 未挂载）",
+        ),
+    }
+    for (name, route) in &cfg.models.aliases {
+        if !valid_model_alias(name) {
+            report.fail(
+                "模型别名配置",
+                "存在格式无效的 models.aliases 键名（不可为 default，仅允许 ASCII 字母、数字、-、_）",
+                "检查 agent.toml 中的 [models.aliases.*]",
+            );
+            continue;
+        }
+        let kind = classify_provider(&route.provider);
+        if kind == ProviderKind::Disabled {
+            report.skip(&format!("模型别名 [{name}]"), "已禁用");
+            continue;
+        }
+        let fix = match kind {
+            ProviderKind::CodexOAuth => {
+                "检查 models.aliases，以服务账号运行 aumn-agent auth login"
+            }
+            ProviderKind::DeepSeek => {
+                "检查 models.aliases，配置 api_key 或 DEEPSEEK_API_KEY"
+            }
+            ProviderKind::Gemini => {
+                "检查 models.aliases，配置 api_key 或 GEMINI_API_KEY"
+            }
+            ProviderKind::OpenAi => {
+                "检查 models.aliases，配置 model 与 api_key（或 OPENAI_API_KEY）"
+            }
+            ProviderKind::Disabled | ProviderKind::Unknown => {
+                "检查 models.aliases.*.provider（支持 gemini、deepseek、openai、codex_oauth）及对应凭据"
+            }
+        };
+        report.credential(
+            &format!("模型别名 [{name}] 配置与凭据"),
+            route_ready(route, models.foreground_model(Some(name)).is_ok()),
+            fix,
+        );
+    }
+    if cfg.patrol.enabled {
+        let patrol_kind = classify_provider(&cfg.models.patrol.provider);
+        let patrol_ready = models.patrol_model().is_ok()
+            && (patrol_kind != ProviderKind::CodexOAuth || codex_ready);
+        let fix = match patrol_kind {
+            ProviderKind::Gemini => "检查 models.patrol，配置 GEMINI_API_KEY",
+            ProviderKind::DeepSeek => "检查 models.patrol，配置 DEEPSEEK_API_KEY",
+            ProviderKind::OpenAi => "检查 models.patrol，配置 model 与 OPENAI_API_KEY",
+            ProviderKind::CodexOAuth => "检查 models.patrol，以服务账号运行 aumn-agent auth login",
+            ProviderKind::Disabled | ProviderKind::Unknown => {
+                "检查 models.patrol.provider（支持 gemini、deepseek、openai、codex_oauth）及对应凭据"
+            }
+        };
+        report.credential("后台巡检模型凭据", patrol_ready, fix);
+    } else {
+        report.skip("后台巡检模型", "patrol.enabled 已关闭");
+    }
+    let uses_codex = |provider: &str| classify_provider(provider) == ProviderKind::CodexOAuth;
     if cfg.models.acp_coder.backend == AcpCoderBackend::Codex
-        || !uses_gemini(&cfg.models.worker.provider)
-        || (cfg.patrol.enabled && !uses_gemini(&cfg.models.patrol.provider))
+        || uses_codex(&cfg.models.worker.provider)
+        || (cfg.patrol.enabled && uses_codex(&cfg.models.patrol.provider))
         || uses_codex(&cfg.models.main.provider)
         || cfg
             .models
             .main_fallback
             .as_ref()
             .is_some_and(|route| uses_codex(&route.provider))
+        || match &cfg.models.advisor {
+            Some(route) => uses_codex(&route.provider),
+            None => models.is_advisor_available(),
+        }
+        || cfg
+            .models
+            .aliases
+            .values()
+            .any(|route| uses_codex(&route.provider))
     {
         report.credential(
             "Codex OAuth（订阅模型与编码）",
-            models.codex_auth().credentials_configured(),
+            codex_ready,
             "以服务账号运行 aumn-agent auth login",
         );
     } else {

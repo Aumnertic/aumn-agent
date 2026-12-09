@@ -254,9 +254,19 @@ impl Store {
             tx.execute(
                 "UPDATE wakeup_events
                  SET payload_json = ?2, priority = ?3, respect_quiet = ?4,
-                     available_at_ms = ?5, updated_at_ms = ?6
+                     available_at_ms = ?5, updated_at_ms = ?6,
+                     channel = COALESCE(channel, ?7), chat_id = COALESCE(chat_id, ?8)
                  WHERE event_id = ?1",
-                params![existing_id, merged_payload, prio, quiet, next_avail, now],
+                params![
+                    existing_id,
+                    merged_payload,
+                    prio,
+                    quiet,
+                    next_avail,
+                    now,
+                    event.channel,
+                    event.chat_id,
+                ],
             )?;
             tx.commit()?;
             self.wakeup_notify.notify_waiters();
@@ -351,10 +361,49 @@ impl Store {
                              AND p.chat_id = w.chat_id
                          )
                        )
+                       AND NOT (
+                         w.priority < ?4
+                         AND w.chat_id IS NOT NULL
+                         AND (
+                           (w.event_id >= 'track_research:' AND w.event_id < 'track_research;')
+                           OR (
+                             w.event_id >= 'cron:'
+                             AND w.event_id < 'cron;'
+                             AND EXISTS (
+                               SELECT 1 FROM scheduled_cron_tasks AS ct
+                               WHERE ct.tracked_item_id IS NOT NULL
+                                 AND w.event_id >= ('cron:' || ct.task_id || ':')
+                                 AND w.event_id < ('cron:' || ct.task_id || ';')
+                             )
+                           )
+                         )
+                         AND (
+                           EXISTS (
+                             SELECT 1 FROM wakeup_events AS fg
+                             WHERE fg.source_kind = 'user_chat'
+                               AND fg.status IN ('pending', 'processing')
+                               AND fg.chat_id = w.chat_id
+                               AND (w.channel IS NULL OR fg.channel IS NULL OR fg.channel = w.channel)
+                           )
+                           OR EXISTS (
+                             SELECT 1 FROM inbound_updates AS iu
+                             WHERE iu.status = 'pending'
+                               AND iu.claimed_at_ms IS NOT NULL
+                               AND iu.inbound_lane IN ('agent', 'barrier')
+                               AND iu.chat_id = w.chat_id
+                               AND (w.channel IS NULL OR iu.channel = w.channel)
+                           )
+                         )
+                       )
                      ORDER BY w.priority DESC, w.available_at_ms ASC, w.created_at_ms ASC
                      LIMIT 1"
                 ),
-                params![now, i64::from(in_quiet_hours), min_priority],
+                params![
+                    now,
+                    i64::from(in_quiet_hours),
+                    min_priority,
+                    PRIORITY_URGENT_HOOK
+                ],
                 read_wakeup,
             )
             .optional()?;

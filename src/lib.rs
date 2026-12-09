@@ -17,4 +17,5 @@ pub mod skills;
 pub mod store;
 pub mod subagents;
 pub mod tools;
+pub mod tracking;
 pub mod wakeup;

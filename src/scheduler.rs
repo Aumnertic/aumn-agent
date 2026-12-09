@@ -1,4 +1,5 @@
 pub(crate) mod cron;
+pub use cron::validate_and_next_occurrence_ms;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -73,7 +74,7 @@ impl Scheduler {
             info!("Scheduler disabled in config");
             return;
         }
-        if !self.cfg.scheduler.cron_tasks.is_empty() {
+        {
             let sched = Arc::clone(self);
             let shutdown = shutdown.clone();
             tokio::spawn(async move {
@@ -112,6 +113,13 @@ impl Scheduler {
                 }
             }
         });
+    }
+
+    pub fn enqueue_due_cron_at(&self, now_ms: i64) -> Result<usize> {
+        if !self.cfg.scheduler.enabled {
+            return Ok(0);
+        }
+        cron::enqueue_due_all(&self.cfg.scheduler.cron_tasks, &self.store, now_ms)
     }
 
     pub async fn tick_once(&self) -> Result<()> {
@@ -296,7 +304,8 @@ impl Scheduler {
             channel: None,
             chat_id: None,
             text: format!("{}\n\n{}", kind.title(), text),
-            telegram_messages: Vec::new(),
+            messages: Vec::new(),
+            tracked_item_id: None,
             briefing: Some(BriefingReceipt { kind, date }),
             reschedule_prompt: false,
             stopped_calendar_update: None,

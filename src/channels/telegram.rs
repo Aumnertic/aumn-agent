@@ -119,6 +119,8 @@ struct TgMessage {
     video: Option<FileRef>,
     video_note: Option<FileRef>,
     document: Option<FileRef>,
+    #[serde(default)]
+    sticker: Option<media::TgSticker>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -153,10 +155,14 @@ struct TgChat {
 impl TelegramChannel {
     pub fn new(cfg: TelegramConfig, store: Store) -> Self {
         let timeout = Duration::from_secs(cfg.poll_timeout_secs.saturating_add(15));
-        let http = reqwest::Client::builder()
-            .timeout(timeout)
-            .build()
-            .unwrap_or_default();
+        let mut builder = reqwest::Client::builder().timeout(timeout);
+        if reqwest::Url::parse(&cfg.api_base_url)
+            .ok()
+            .is_some_and(|u| matches!(u.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")))
+        {
+            builder = builder.no_proxy();
+        }
+        let http = builder.build().unwrap_or_default();
         Self {
             cfg,
             config_path: None,
@@ -595,13 +601,28 @@ impl TelegramChannel {
             return Ok(());
         }
         if rec.kind == "callback" {
+            if let Some(receipt) = self
+                .store
+                .inbound_callback_receipt("telegram", rec.update_id)?
+            {
+                if let Some(cb_id) = rec.callback_id.as_deref() {
+                    let _ = self.answer_callback_query(cb_id, &receipt).await;
+                }
+                return Ok(());
+            }
             match card_router
-                .handle_callback(self, &rec.user_id, &rec.payload_text, mailbox_tx)
+                .handle_callback_for_update(
+                    self,
+                    &rec.user_id,
+                    &rec.payload_text,
+                    mailbox_tx,
+                    Some(rec.update_id),
+                )
                 .await
             {
                 Ok(toast) => {
                     self.store
-                        .mark_inbound_update_status("telegram", rec.update_id, "done")?;
+                        .complete_inbound_callback("telegram", rec.update_id, &toast)?;
                     if let Some(cb_id) = rec.callback_id.as_deref() {
                         let _ = self.answer_callback_query(cb_id, &toast).await;
                     }
@@ -622,6 +643,17 @@ impl TelegramChannel {
                 }
             }
         } else {
+            if self.store.inbound_update_status("telegram", rec.update_id)?.as_deref() == Some("done") {
+                let outbox_id = format!("outbox_reply_telegram_{}", rec.update_id);
+                if self.store.is_outbox_pending(&outbox_id)? {
+                    let _ = mailbox_tx
+                        .send(MainEvent::OutboxReady {
+                            delivery_id: outbox_id,
+                        })
+                        .await;
+                }
+                return Ok(());
+            }
             let name = split_command(&rec.payload_text).0;
             if !is_local_command(name) && private_command(name).is_none() {
                 self.store
@@ -644,6 +676,59 @@ impl TelegramChannel {
             }
         }
         Ok(())
+    }
+
+    /// Re-delivers or executes an inbound update idempotently, reusing any persisted receipt
+    /// (`outbound_deliveries` or `callback_receipt`) when `update_id` was already completed.
+    pub async fn redeliver_or_recover_inbound(
+        &self,
+        rec: &InboundUpdateRecord,
+        mailbox_tx: &MailboxSender,
+        card_router: &CardRouter,
+    ) -> Result<Option<String>> {
+        self.store.enqueue_inbound_update(rec)?;
+        if rec.kind == "callback"
+            && let Some(receipt) = self
+                .store
+                .inbound_callback_receipt("telegram", rec.update_id)?
+        {
+            if let Some(cb_id) = rec.callback_id.as_deref() {
+                let _ = self.answer_callback_query(cb_id, &receipt).await;
+            }
+            return Ok(Some(receipt));
+        }
+        if rec.kind != "callback"
+            && self
+                .store
+                .inbound_update_status("telegram", rec.update_id)?
+                .as_deref()
+                == Some("done")
+        {
+            let outbox_id = format!("outbox_reply_telegram_{}", rec.update_id);
+            if self.store.is_outbox_pending(&outbox_id)? {
+                mailbox_tx
+                    .send(MainEvent::OutboxReady {
+                        delivery_id: outbox_id.clone(),
+                    })
+                    .await?;
+            }
+            return Ok(self
+                .store
+                .get_outbound_delivery(&outbox_id)?
+                .map(|d| d.payload_json));
+        }
+        self.recover_pending_inbound(mailbox_tx, card_router).await?;
+        if rec.kind == "callback" {
+            Ok(self
+                .store
+                .inbound_callback_receipt("telegram", rec.update_id)?)
+        } else {
+            let outbox_id = format!("outbox_reply_telegram_{}", rec.update_id);
+            Ok(self
+                .store
+                .get_outbound_delivery(&outbox_id)?
+                .map(|d| d.payload_json))
+        }
     }
 
     pub async fn recover_pending_inbound(
@@ -751,12 +836,9 @@ impl Channel for TelegramChannel {
         Ok(())
     }
 
-    fn supports_outbox_texts(&self) -> bool {
-        true
-    }
-
     async fn send_outbox_texts(
         &self,
+        _store: &Store,
         chat_id: &str,
         texts: &[String],
         delivery_id: &str,

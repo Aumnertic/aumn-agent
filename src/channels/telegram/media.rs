@@ -27,6 +27,36 @@ pub(crate) struct FileRef {
     height: u64,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct TgSticker {
+    pub file_id: String,
+    pub file_size: Option<u64>,
+    #[serde(default)]
+    pub width: u64,
+    #[serde(default)]
+    pub height: u64,
+    #[serde(default)]
+    pub is_animated: bool,
+    #[serde(default)]
+    pub is_video: bool,
+    #[serde(default, alias = "thumb")]
+    pub thumbnail: Option<FileRef>,
+    #[serde(default)]
+    pub emoji: Option<String>,
+    #[serde(default)]
+    pub set_name: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct StickerMeta {
+    pub format: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emoji: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_name: Option<String>,
+    pub used_thumbnail: bool,
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 pub(crate) struct IncomingFile {
     pub message_id: i64,
@@ -36,10 +66,86 @@ pub(crate) struct IncomingFile {
     pub forward_origin: Option<serde_json::Value>,
     kind: String,
     file: FileRef,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sticker: Option<StickerMeta>,
 }
 
 impl TgMessage {
     pub(super) fn attachment(&self) -> Option<IncomingFile> {
+        if let Some(sticker) = &self.sticker {
+            let caption = self.caption.clone().unwrap_or_default();
+            if !sticker.is_animated && !sticker.is_video {
+                return Some(IncomingFile {
+                    message_id: self.message_id,
+                    group_id: self.media_group_id.clone(),
+                    caption,
+                    forward_origin: self.forward_origin.clone(),
+                    kind: "sticker".into(),
+                    file: FileRef {
+                        file_id: sticker.file_id.clone(),
+                        file_size: sticker.file_size,
+                        file_name: Some(format!("sticker-{}.webp", self.message_id)),
+                        mime_type: Some("image/webp".into()),
+                        width: sticker.width,
+                        height: sticker.height,
+                    },
+                    sticker: Some(StickerMeta {
+                        format: "webp".into(),
+                        emoji: sticker.emoji.clone(),
+                        set_name: sticker.set_name.clone(),
+                        used_thumbnail: false,
+                    }),
+                });
+            }
+            let format = if sticker.is_animated { "tgs" } else { "webm" }.to_string();
+            if let Some(mut thumb) = sticker.thumbnail.clone() {
+                if thumb.mime_type.is_none() {
+                    thumb.mime_type = Some("image/webp".into());
+                }
+                if thumb.file_name.is_none() {
+                    thumb.file_name = Some(format!("sticker-thumb-{}.webp", self.message_id));
+                }
+                return Some(IncomingFile {
+                    message_id: self.message_id,
+                    group_id: self.media_group_id.clone(),
+                    caption,
+                    forward_origin: self.forward_origin.clone(),
+                    kind: "sticker_thumbnail".into(),
+                    file: thumb,
+                    sticker: Some(StickerMeta {
+                        format,
+                        emoji: sticker.emoji.clone(),
+                        set_name: sticker.set_name.clone(),
+                        used_thumbnail: true,
+                    }),
+                });
+            }
+            return Some(IncomingFile {
+                message_id: self.message_id,
+                group_id: self.media_group_id.clone(),
+                caption,
+                forward_origin: self.forward_origin.clone(),
+                kind: "sticker_meta_only".into(),
+                file: FileRef {
+                    file_id: String::new(),
+                    file_size: Some(0),
+                    file_name: Some(format!("sticker-{}.{format}", self.message_id)),
+                    mime_type: Some(if sticker.is_animated {
+                        "application/x-tgsticker".into()
+                    } else {
+                        "video/webm".into()
+                    }),
+                    width: sticker.width,
+                    height: sticker.height,
+                },
+                sticker: Some(StickerMeta {
+                    format,
+                    emoji: sticker.emoji.clone(),
+                    set_name: sticker.set_name.clone(),
+                    used_thumbnail: false,
+                }),
+            });
+        }
         let photo = self
             .photo
             .iter()
@@ -61,6 +167,7 @@ impl TgMessage {
             forward_origin: self.forward_origin.clone(),
             kind: kind.into(),
             file: file.clone(),
+            sticker: None,
         })
     }
 }
@@ -87,6 +194,7 @@ impl IncomingFile {
             .as_deref()
             .unwrap_or(match self.kind.as_str() {
                 "photo" => "image/jpeg",
+                "sticker" | "sticker_thumbnail" => "image/webp",
                 "voice" => "audio/ogg",
                 "audio" => "audio/mpeg",
                 "video" | "video_note" => "video/mp4",
@@ -115,6 +223,8 @@ impl IncomingFile {
         }
         let ext = match self.mime().as_str() {
             "image/jpeg" => "jpg",
+            "image/webp" => "webp",
+            "image/png" => "png",
             "audio/ogg" => "ogg",
             "audio/mpeg" | "audio/mp3" => "mp3",
             "video/mp4" | "audio/mp4" => "mp4",
@@ -134,9 +244,15 @@ impl IncomingFile {
             other => other,
         };
         let block = match self.kind.as_str() {
-            "document" => return Ok(None),
+            "document" | "sticker_meta_only" => return Ok(None),
             "photo" => {
                 UserContent::image_base64(STANDARD.encode(bytes), Some(ImageMediaType::JPEG), None)
+            }
+            "sticker" | "sticker_thumbnail" => {
+                let detected_media = sniff_sticker_image_type(bytes)
+                    .or_else(|| ImageMediaType::from_mime_type(mime))
+                    .unwrap_or(ImageMediaType::WEBP);
+                UserContent::image_base64(STANDARD.encode(bytes), Some(detected_media), None)
             }
             "voice" | "audio" => UserContent::audio_base64(
                 STANDARD.encode(bytes),
@@ -151,7 +267,17 @@ impl IncomingFile {
     }
 }
 
-// No sender-controlled directory or symlink can select a destination outside the workspace.
+fn sniff_sticker_image_type(bytes: &[u8]) -> Option<ImageMediaType> {
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some(ImageMediaType::WEBP)
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some(ImageMediaType::JPEG)
+    } else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some(ImageMediaType::PNG)
+    } else {
+        None
+    }
+}
 fn attachment_dir(root: &Path, chat: i64, message: i64) -> Result<PathBuf> {
     let mut dir = root.canonicalize()?;
     for part in [
@@ -253,6 +379,10 @@ impl TelegramChannel {
         let mut out = Vec::new();
         let mut inline_remaining = MAX_INLINE_BYTES_PER_TURN;
         for (update, chat, file, cached) in self.store.telegram_files(id)? {
+            let sticker_value = file
+                .sticker
+                .as_ref()
+                .and_then(|s| serde_json::to_value(s).ok());
             let mut attachment = Attachment {
                 name: file.filename(),
                 mime: file.mime(),
@@ -262,7 +392,12 @@ impl TelegramChannel {
                 content: None,
                 error: None,
                 inline_notice: None,
+                sticker: sticker_value,
             };
+            if file.kind == "sticker_meta_only" {
+                out.push(attachment);
+                continue;
+            }
             let load = async {
                 let dir = attachment_dir(&policy.default_cwd()?, chat, file.message_id)?;
                 let target = if policy.permits_file_name(std::ffi::OsStr::new(&attachment.name)) {
