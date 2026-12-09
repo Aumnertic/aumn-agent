@@ -291,7 +291,7 @@ command = "missing-disabled-command"
     let stdout = String::from_utf8(failed.stdout)?;
     assert!(!failed.status.success());
     assert!(stdout.contains("[FAIL] aumn-cal"));
-    assert!(stdout.contains("HTTP 401"));
+    assert!(stdout.contains("认证失败（HTTP 401）"));
     assert!(!stdout.contains("private-"));
     assert!(!String::from_utf8_lossy(&failed.stderr).contains("private-"));
 
@@ -317,6 +317,236 @@ command = "missing-disabled-command"
     assert!(!rejected.status.success());
     assert!(stdout.contains("[FAIL] 编码子代理工作目录"));
     assert!(stdout.contains("overlaps the protected memory repository"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn services_only_uses_bounded_protected_gets_on_the_configured_transport() -> Result<()> {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use axum::body::{Body, Bytes};
+    use axum::extract::{Path as RoutePath, Query};
+    use axum::http::{HeaderMap, StatusCode, header};
+    use axum::response::{IntoResponse, Response};
+    use axum::{Json, Router, routing::get};
+    use serde_json::{Value, json};
+    use tokio::net::{TcpListener, TcpSocket, UnixListener};
+
+    #[derive(Clone, Copy)]
+    enum Reply {
+        Healthy,
+        Status(StatusCode),
+        Invalid,
+        Large,
+        Timeout,
+        Redirect,
+    }
+
+    async fn respond(reply: Reply, healthy: Value) -> Response {
+        match reply {
+            Reply::Healthy => Json(healthy).into_response(),
+            Reply::Status(StatusCode::UNAUTHORIZED) => (
+                StatusCode::UNAUTHORIZED,
+                Body::from_stream(futures::stream::pending::<std::io::Result<Bytes>>()),
+            )
+                .into_response(),
+            Reply::Status(status) => (status, "fixture-sensitive-response").into_response(),
+            Reply::Invalid => Json(json!({"error":"fixture-sensitive-invalid"})).into_response(),
+            Reply::Large => vec![b'x'; 64 * 1024 + 1].into_response(),
+            Reply::Timeout => std::future::pending().await,
+            Reply::Redirect => (
+                StatusCode::FOUND,
+                [(header::LOCATION, "/configured/unexpected")],
+                "fixture-sensitive-redirect",
+            )
+                .into_response(),
+        }
+    }
+
+    let replies = Arc::new(Mutex::new([Reply::Healthy; 2]));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let app = Router::new()
+        .route(
+            "/v1/consumers/{id}",
+            get({
+                let replies = Arc::clone(&replies);
+                let calls = Arc::clone(&calls);
+                move |RoutePath(id): RoutePath<String>, headers: HeaderMap| {
+                    let reply = replies.lock().unwrap()[0];
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    async move {
+                        assert_eq!(id, "fixture");
+                        assert_eq!(
+                            headers[header::AUTHORIZATION],
+                            "Bearer fixture-sensitive-hub"
+                        );
+                        respond(reply, json!({"consumer_id":id,"last_event_id":7})).await
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v1/agenda",
+            get({
+                let replies = Arc::clone(&replies);
+                let calls = Arc::clone(&calls);
+                move |Query(query): Query<HashMap<String, String>>, headers: HeaderMap| {
+                    let reply = replies.lock().unwrap()[1];
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    async move {
+                        assert_eq!(
+                            headers[header::AUTHORIZATION],
+                            "Bearer fixture-sensitive-cal"
+                        );
+                        assert_eq!(query["include_todos"], "0");
+                        assert_eq!(
+                            query["to_ms"].parse::<i64>().unwrap()
+                                - query["from_ms"].parse::<i64>().unwrap(),
+                            60_000
+                        );
+                        respond(reply, json!({"events":[]})).await
+                    }
+                }
+            }),
+        )
+        .fallback({
+            let calls = Arc::clone(&calls);
+            move || {
+                calls.fetch_add(1, Ordering::Relaxed);
+                async { StatusCode::NOT_FOUND }
+            }
+        });
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let http_app = Router::new().nest("/configured", app.clone());
+    let http = tokio::spawn(async move { axum::serve(listener, http_app).await.unwrap() });
+
+    let dir = TempDir::new_in("/tmp")?;
+    let config = dir.path().join("settings.toml");
+    let socket = dir.path().join("mock.sock");
+    let db_path = dir.path().join("unused/agent.db");
+    let url = format!("http://{addr}");
+    let write_config = |hub_url: &str| {
+        fs::write(
+            &config,
+            format!(
+                r#"
+db_path = "{db_path}"
+[hub]
+uds_path = "{socket}"
+http_base_url = "{hub_url}"
+consumer_id = "fixture"
+[cal]
+uds_path = "{socket}"
+http_base_url = "{url}/configured"
+"#,
+                db_path = db_path.display(),
+                socket = socket.display(),
+            ),
+        )
+    };
+    let configured = format!("{url}/configured");
+    write_config(&configured)?;
+    let check = async |success: bool| {
+        let before = fs::read(&config)?;
+        let mut cmd = agent(&dir.path().join("home"), dir.path());
+        cmd.env("AUMN_HUB_TOKEN", "fixture-sensitive-hub")
+            .env("AUMN_CAL_AGENT_TOKEN", "fixture-sensitive-cal")
+            .arg("--config")
+            .arg(&config)
+            .args(["doctor", "--services-only"]);
+        let out = tokio::time::timeout(
+            Duration::from_secs(12),
+            tokio::process::Command::from(cmd)
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await??;
+        let stdout = String::from_utf8(out.stdout)?;
+        let stderr = String::from_utf8(out.stderr)?;
+        assert_eq!(out.status.success(), success, "{stdout}\n{stderr}");
+        assert!(!stdout.contains("fixture-sensitive"));
+        assert!(!stderr.contains("fixture-sensitive"));
+        assert!(!stdout.contains("命令审查模型"));
+        assert_eq!(fs::read(&config)?, before);
+        assert!(!db_path.parent().unwrap().exists());
+        Ok::<_, anyhow::Error>(stdout)
+    };
+
+    let stdout = check(true).await?;
+    assert!(stdout.contains("HTTP（配置的 UDS 缺失，使用后备地址） · 只读 API 访问通过"));
+    for (modes, expected) in [
+        (
+            [
+                Reply::Status(StatusCode::UNAUTHORIZED),
+                Reply::Status(StatusCode::FORBIDDEN),
+            ],
+            ["认证失败（HTTP 401）", "授权被拒绝（HTTP 403）"],
+        ),
+        (
+            [
+                Reply::Status(StatusCode::SERVICE_UNAVAILABLE),
+                Reply::Invalid,
+            ],
+            ["服务故障（HTTP 503）", "服务响应格式无效"],
+        ),
+        (
+            [Reply::Large, Reply::Timeout],
+            ["服务响应超过 64 KiB", "请求超时"],
+        ),
+        (
+            [Reply::Redirect, Reply::Healthy],
+            ["API 返回非预期状态（HTTP 302）", "[PASS] aumn-cal"],
+        ),
+    ] {
+        *replies.lock().unwrap() = modes;
+        let stdout = check(false).await?;
+        for message in expected {
+            assert!(stdout.contains(message), "{stdout}");
+        }
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 10);
+
+    let unlistening = TcpSocket::new_v4()?;
+    unlistening.bind("127.0.0.1:0".parse()?)?;
+    write_config(&format!("http://{}/configured", unlistening.local_addr()?))?;
+    let stdout = check(false).await?;
+    assert!(stdout.contains("连接不可达"), "{stdout}");
+    assert_eq!(calls.load(Ordering::Relaxed), 11);
+
+    write_config(&format!("http://fixture-sensitive-user@{addr}/configured"))?;
+    let stdout = check(false).await?;
+    assert!(stdout.contains("配置无效"), "{stdout}");
+    assert_eq!(calls.load(Ordering::Relaxed), 12);
+    write_config(&configured)?;
+
+    *replies.lock().unwrap() = [Reply::Healthy; 2];
+    let uds = UnixListener::bind(&socket)?;
+    let uds = tokio::spawn(async move { axum::serve(uds, app).await.unwrap() });
+    let stdout = check(true).await?;
+    assert_eq!(
+        stdout.matches("UDS · 只读 API 访问通过").count(),
+        2,
+        "{stdout}"
+    );
+    *replies.lock().unwrap() = [Reply::Status(StatusCode::UNAUTHORIZED), Reply::Large];
+    let stdout = check(false).await?;
+    assert!(stdout.contains("UDS · 认证失败（HTTP 401）"), "{stdout}");
+    assert!(stdout.contains("UDS · 服务响应超过 64 KiB"), "{stdout}");
+    assert_eq!(calls.load(Ordering::Relaxed), 16);
+    uds.abort();
+    let _ = uds.await;
+    let stdout = check(false).await?;
+    assert!(stdout.contains("UDS · 连接不可达"), "{stdout}");
+    assert_eq!(
+        calls.load(Ordering::Relaxed),
+        16,
+        "an existing socket must not fail over"
+    );
+    http.abort();
     Ok(())
 }
 

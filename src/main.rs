@@ -110,7 +110,11 @@ enum Commands {
     /// Run the persistent daemon (SSE stream + UrgencyGate + 25m HeartbeatPatrol + Scheduler + Telegram)
     Serve,
     /// Check the service account's configuration, credentials, directories and dependencies
-    Doctor,
+    Doctor {
+        /// Only check configured Hub and Cal APIs and their existing hook breakers
+        #[arg(long)]
+        services_only: bool,
+    },
     /// Pair a Telegram user with this agent
     Telegram {
         #[command(subcommand)]
@@ -199,7 +203,7 @@ fn main() -> Result<()> {
         println!("{}", aumn_agent::config::home::initialize()?.display());
         return Ok(());
     }
-    let checking = matches!(cli.command, Some(Commands::Doctor));
+    let checking = matches!(cli.command, Some(Commands::Doctor { .. }));
     let mut profile_environment = None;
     if standard {
         if checking {
@@ -239,13 +243,16 @@ async fn run(
         )
         .init();
 
-    if matches!(cli.command, Some(Commands::Doctor)) {
+    if let Some(Commands::Doctor { services_only }) = cli.command {
+        if services_only {
+            return aumn_agent::doctor::run_services(&config_path, profile_environment).await;
+        }
         return aumn_agent::doctor::run(&config_path, profile_environment).await;
     }
     let cfg = AgentConfig::load(Some(&config_path))?;
 
     match cli.command.unwrap_or(Commands::Serve) {
-        Commands::Init | Commands::Config { .. } | Commands::Doctor => {
+        Commands::Init | Commands::Config { .. } | Commands::Doctor { .. } => {
             unreachable!("handled before loading the service")
         }
         Commands::Telegram {

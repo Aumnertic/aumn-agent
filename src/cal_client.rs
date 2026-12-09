@@ -1,9 +1,9 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full};
+use http_body_util::Full;
 use hyper::Request;
 use hyper_util::rt::TokioIo;
 use reqwest::{Method, Url};
@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 
 use crate::config::CalConfig;
 use crate::inbox_client::{ServiceHttpError, url_encode};
+use crate::service_probe::{self, ProbeResult, RequestMode};
 
 const CAL_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -265,16 +266,11 @@ impl CalClient {
         let base_url = config.http_base_url.trim_end_matches('/').to_string();
         let url = Url::parse(&format!("{base_url}/"))?;
         ensure!(
-            url.scheme() == "https"
-                || (url.scheme() == "http"
-                    && matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))),
+            service_probe::allowed_http_endpoint(&url),
             "aumn-cal HTTP URL must use loopback or HTTPS"
         );
         ensure!(
-            url.query().is_none()
-                && url.fragment().is_none()
-                && url.username().is_empty()
-                && url.password().is_none(),
+            service_probe::clean_http_base(&url),
             "invalid aumn-cal base URL"
         );
         let http = reqwest::Client::builder()
@@ -299,10 +295,6 @@ impl CalClient {
         }
     }
 
-    fn active_uds(&self) -> Option<&PathBuf> {
-        self.uds_path.as_ref().filter(|p| p.exists())
-    }
-
     pub async fn call<T: DeserializeOwned>(
         &self,
         method: Method,
@@ -312,7 +304,7 @@ impl CalClient {
     ) -> Result<T> {
         let effective_key = key.or(self.idempotency_key.as_deref());
         let bytes = self
-            .request_bytes(method, path, body, effective_key)
+            .request_bytes(method, path, body, effective_key, RequestMode::Normal)
             .await?;
         serde_json::from_slice(&bytes).context("decode aumn-cal response")
     }
@@ -332,6 +324,7 @@ impl CalClient {
         path_and_query: &str,
         body: Option<&Value>,
         idempotency_key: Option<&str>,
+        mode: RequestMode<'_>,
     ) -> Result<Bytes> {
         let payload = match body {
             Some(v) => Bytes::from(serde_json::to_vec(v)?),
@@ -339,10 +332,17 @@ impl CalClient {
         };
 
         #[cfg(unix)]
-        if let Some(sock_path) = self.active_uds() {
+        if let Some(sock_path) = mode.socket(self.uds_path.as_deref()) {
             return tokio::time::timeout(
                 CAL_REQUEST_TIMEOUT,
-                self.request_uds_bytes(sock_path, method, path_and_query, payload, idempotency_key),
+                self.request_uds_bytes(
+                    sock_path,
+                    method,
+                    path_and_query,
+                    payload,
+                    idempotency_key,
+                    mode,
+                ),
             )
             .await
             .with_context(|| {
@@ -371,7 +371,7 @@ impl CalClient {
             .map_err(|err| err.without_url())
             .with_context(|| format!("call aumn-cal {path_and_query}"))?;
         let status = response.status();
-        let bytes = response.bytes().await?;
+        let bytes = mode.http_body(response, "aumn-cal", path_and_query).await?;
         if !status.is_success() {
             return Err(ServiceHttpError::new("aumn-cal", status, path_and_query, &bytes).into());
         }
@@ -381,11 +381,12 @@ impl CalClient {
     #[cfg(unix)]
     async fn request_uds_bytes(
         &self,
-        sock_path: &PathBuf,
+        sock_path: &Path,
         method: Method,
         path_and_query: &str,
         payload: Bytes,
         idempotency_key: Option<&str>,
+        mode: RequestMode<'_>,
     ) -> Result<Bytes> {
         let stream = tokio::net::UnixStream::connect(sock_path)
             .await
@@ -398,7 +399,10 @@ impl CalClient {
             .method(hyper_method)
             .header(hyper::header::HOST, "localhost");
         if let Some(token) = &self.token {
-            req = req.header(hyper::header::AUTHORIZATION, format!("Bearer {token}"));
+            req = req.header(
+                hyper::header::AUTHORIZATION,
+                service_probe::bearer_header(token)?,
+            );
         }
         if method != Method::GET
             && let Some(key) = idempotency_key
@@ -412,7 +416,7 @@ impl CalClient {
         let read = async {
             let response = sender.send_request(request).await?;
             let status = response.status();
-            let bytes = response.into_body().collect().await?.to_bytes();
+            let bytes = mode.uds_body(response, "aumn-cal", path_and_query).await?;
             if !status.is_success() {
                 return Err(
                     ServiceHttpError::new("aumn-cal", status, path_and_query, &bytes).into(),
@@ -430,7 +434,7 @@ impl CalClient {
 
     pub async fn healthz(&self) -> Result<bool> {
         let _ = self
-            .request_bytes(Method::GET, "/healthz", None, None)
+            .request_bytes(Method::GET, "/healthz", None, None, RequestMode::Normal)
             .await?;
         Ok(true)
     }
@@ -441,13 +445,48 @@ impl CalClient {
         to_ms: Option<i64>,
         include_todos: bool,
     ) -> Result<Value> {
+        self.request_agenda(from_ms, to_ms, include_todos, RequestMode::Normal)
+            .await
+    }
+
+    pub(crate) async fn probe_agenda(&self) -> ProbeResult {
+        service_probe::run(
+            self.uds_path.as_deref(),
+            &self.http_base_url,
+            async |mode| {
+                #[derive(Deserialize)]
+                struct Agenda {
+                    #[serde(rename = "events")]
+                    _events: Vec<serde::de::IgnoredAny>,
+                }
+
+                let now = crate::store::now_ms();
+                let _: Agenda = self
+                    .request_agenda(Some(now), Some(now + 60_000), false, mode)
+                    .await?;
+                Ok(())
+            },
+        )
+        .await
+    }
+
+    async fn request_agenda<T: DeserializeOwned>(
+        &self,
+        from_ms: Option<i64>,
+        to_ms: Option<i64>,
+        include_todos: bool,
+        mode: RequestMode<'_>,
+    ) -> Result<T> {
         let mut params = vec![format!("include_todos={}", u8::from(include_todos))];
         if let (Some(from), Some(to)) = (from_ms, to_ms) {
             params.push(format!("from_ms={from}"));
             params.push(format!("to_ms={to}"));
         }
         let path = format!("/v1/agenda?{}", params.join("&"));
-        self.call_json(Method::GET, &path, None).await
+        let bytes = self
+            .request_bytes(Method::GET, &path, None, None, mode)
+            .await?;
+        serde_json::from_slice(&bytes).context("decode aumn-cal response")
     }
 
     pub async fn due_reminders(
