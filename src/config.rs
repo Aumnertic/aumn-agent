@@ -554,6 +554,8 @@ pub struct SchedulerConfig {
     pub morning_briefing_time: String,
     pub evening_briefing_time: String,
     pub default_reminder_lead_mins: Vec<i64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cron_tasks: Vec<CronTaskConfig>,
 }
 
 impl Default for SchedulerConfig {
@@ -564,8 +566,18 @@ impl Default for SchedulerConfig {
             morning_briefing_time: "08:30".to_string(),
             evening_briefing_time: "21:30".to_string(),
             default_reminder_lead_mins: vec![15],
+            cron_tasks: Vec::new(),
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CronTaskConfig {
+    pub id: String,
+    pub cron: String,
+    pub timezone: String,
+    pub prompt: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -641,6 +653,8 @@ impl AgentConfig {
         let mut cfg: Self = settings
             .try_into()
             .map_err(|_| anyhow::anyhow!("invalid settings in {}", path.display()))?;
+        crate::scheduler::cron::compile_tasks(&cfg.scheduler.cron_tasks)
+            .with_context(|| format!("invalid scheduler.cron_tasks in {}", path.display()))?;
         cfg.settings_path = Some(std::path::absolute(&path)?);
         if standard {
             let mcp_dir = agent_home().join("mcp");

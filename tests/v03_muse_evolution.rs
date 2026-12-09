@@ -25,11 +25,12 @@ use aumn_agent::channels::telegram::TelegramChannel;
 use aumn_agent::channels::{
     CardRouter, Channel, ChannelCapabilities, ChannelRegistry, OutboundCard,
 };
-use aumn_agent::config::AgentConfig;
+use aumn_agent::config::{AgentConfig, CronTaskConfig};
 use aumn_agent::hooks::{HookProbeOutcome, HookRunner, HookWakePayload};
 use aumn_agent::inbox_client::{InboxClient, InboxEvent};
 use aumn_agent::mailbox::{MailboxSender, MainEvent, MainMailbox};
 use aumn_agent::main_agent::MainAgent;
+use aumn_agent::scheduler::Scheduler;
 use aumn_agent::skills::SkillRegistry;
 use aumn_agent::store::{
     HookUpsert, InboundUpdateRecord, NewWakeupEvent, PRIORITY_OUTBOX, PRIORITY_ROUTINE_HOOK,
@@ -118,6 +119,20 @@ async fn start_v03_mock_server(state: V03MockState) -> Result<String> {
             post(|State(st): State<V03MockState>, Json(body): Json<Value>| async move {
                 st.gemini_requests.lock().unwrap().push(body.clone());
                 let contents = serde_json::to_string(&body["contents"]).unwrap_or_default();
+                if contents.contains("定时核查当日日程") {
+                    let part = if contents.contains("functionResponse") {
+                        json!({"text": "定时核查完成，今天没有日程。"})
+                    } else {
+                        json!({"functionCall": {
+                            "name": "calendar_query",
+                            "args": {"from_time": "2026-12-09", "to_time": "2026-12-10"}
+                        }})
+                    };
+                    return Json(json!({"candidates": [{
+                        "content": {"role": "model", "parts": [part]},
+                        "finishReason": "STOP"
+                    }]}));
+                }
                 let is_bg = contents.contains("<untrusted_background_data>");
                 if is_bg {
                     return Json(json!({
@@ -940,6 +955,158 @@ async fn wakeup_events_persist_across_restart_coalesce_bursts_and_respect_priori
     assert!(rev_disp.process_one_due_for_test(now + 1000, false).await?);
     assert!(!rev_store.is_inbound_update_pending("telegram", 9001)?);
     assert_eq!(rev_state.gemini_requests.lock().unwrap().len(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn cron_scheduler_runs_a_readonly_main_workflow_and_queues_one_report() -> Result<()> {
+    use std::time::Duration;
+
+    let state = V03MockState::default();
+    let base_url = start_v03_mock_server(state.clone()).await?;
+    let tmp = TempDir::new()?;
+    let mut cfg = make_v03_cfg(&tmp, &base_url)?;
+    cfg.memory.enabled = false;
+    cfg.hooks.enabled = true;
+    cfg.scheduler.tick_secs = 600;
+    cfg.scheduler.morning_briefing_time.clear();
+    cfg.scheduler.evening_briefing_time.clear();
+    let prompt = "定时核查当日日程";
+    cfg.scheduler.cron_tasks.push(CronTaskConfig {
+        id: "calendar-check".into(),
+        cron: "* * * * *".into(),
+        timezone: "Asia/Shanghai".into(),
+        prompt: prompt.into(),
+    });
+
+    let store = Store::open(&cfg.db_path)?;
+    let inbox = InboxClient::new(&cfg.hub);
+    let cal = CalClient::new(&cfg.cal)?;
+    let models = ModelRegistry::new(cfg.clone());
+    let (tx, _rx) = MainMailbox::channel(16);
+    let workers = SubagentRuntime::new(
+        cfg.clone(),
+        store.clone(),
+        inbox.clone(),
+        cal.clone(),
+        models.clone(),
+        tx.clone(),
+    );
+    let scheduler = Scheduler::with_memory(
+        cfg.clone(),
+        store.clone(),
+        cal.clone(),
+        models.clone(),
+        tx,
+        Arc::clone(workers.memory()),
+    );
+    let channel = Arc::new(RecordingChannel::new(
+        "telegram",
+        ChannelCapabilities::default(),
+        Some("10001"),
+    ));
+    let cards = Arc::new(CardRouter::new(store.clone(), cal.clone(), &cfg.timezone));
+    let runner = HookRunner::new(
+        cfg.clone(),
+        store.clone(),
+        inbox.clone(),
+        cal.clone(),
+        models.clone(),
+        Arc::clone(workers.skills()),
+        Arc::clone(workers.memory()),
+        Arc::new(WorkspacePolicy::background(&cfg)),
+    )?;
+    let main = Arc::new(
+        MainAgent::new(
+            cfg.clone(),
+            store.clone(),
+            inbox,
+            cal,
+            models,
+            workers,
+            channel.clone(),
+            cards,
+        )
+        .with_hook_runner(Arc::clone(&runner)),
+    );
+    let dispatcher = WakeupDispatcher::new(cfg, store.clone(), main, runner);
+
+    let shutdown = CancellationToken::new();
+    scheduler.spawn_background_loop(shutdown.clone());
+    let event = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(record) = store.list_wakeup_events(Some("pending"), 1)?.pop() {
+                return Ok::<_, anyhow::Error>(record);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    shutdown.cancel();
+    let event = event??;
+    let scheduled_at_ms = event.available_at_ms;
+    assert_eq!(
+        event.event_id,
+        format!("cron:calendar-check:{scheduled_at_ms}")
+    );
+    assert_eq!(event.source_kind, "timer_task");
+    assert_eq!(
+        serde_json::from_str::<Value>(&event.payload_json)?,
+        json!({
+            "task_id": "calendar-check", "scheduled_at_ms": scheduled_at_ms
+        })
+    );
+
+    assert!(dispatcher.process_one_due_for_test(now_ms(), true).await?);
+    assert_eq!(
+        store.get_wakeup_event(&event.event_id)?.unwrap().status,
+        "done"
+    );
+    let delivery_id = format!("outbox_{}", event.event_id);
+    assert!(store.is_outbox_pending(&delivery_id)?);
+    assert!(channel.sent_texts.lock().unwrap().is_empty());
+    assert!(dispatcher.process_one_due_for_test(now_ms(), true).await?);
+    assert!(store.is_outbox_sent(&delivery_id)?);
+    assert_eq!(
+        *channel.sent_texts.lock().unwrap(),
+        [(
+            "10001".to_owned(),
+            "定时核查完成，今天没有日程。".to_owned()
+        )]
+    );
+
+    // Even a persisted timer for an ID outside local config cannot start a run.
+    store.enqueue_wakeup_event(&NewWakeupEvent {
+        event_id: format!("cron:unknown:{scheduled_at_ms}"),
+        source_kind: "timer_task".into(),
+        priority: event.priority,
+        channel: None,
+        chat_id: None,
+        coalesce_key: None,
+        respect_quiet: false,
+        payload_json: json!({"task_id": "unknown", "scheduled_at_ms": scheduled_at_ms}).to_string(),
+        debounce_ms: 0,
+        max_coalesce_ms: 0,
+        available_at_ms: Some(scheduled_at_ms),
+    })?;
+    assert!(dispatcher.process_one_due_for_test(now_ms(), false).await?);
+    assert!(!dispatcher.process_one_due_for_test(now_ms(), false).await?);
+
+    let requests = state.gemini_requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    let mut tools: Vec<_> = requests[0]["tools"][0]["functionDeclarations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|decl| decl["name"].as_str().unwrap())
+        .collect();
+    tools.sort_unstable();
+    assert_eq!(tools, ["calendar_query", "inbox_context", "inbox_search"]);
+    assert!(requests[0]["contents"].to_string().contains(prompt));
+    let tool_response = requests[1]["contents"].to_string();
+    assert!(tool_response.contains("functionResponse"));
+    assert!(tool_response.contains("calendar_query"));
+    assert!(tool_response.contains("\"events\":[]"));
     Ok(())
 }
 
