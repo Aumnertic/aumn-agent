@@ -631,14 +631,18 @@ fn init_and_migrate_upgrade_unmodified_bundled_prompts_while_preserving_custom_e
     fs::write(&worker_path, "# user-customized worker prompt\n")?;
     fs::write(&skill_path, "# user-customized skill\n")?;
 
-    for rev in ["58d7cda", "68a0fb9"] {
-        let git_out = Command::new("git")
-            .args(["show", &format!("{rev}:config/prompts/assistant.md")])
-            .current_dir(env!("CARGO_MANIFEST_DIR"))
-            .output()?;
-        assert!(git_out.status.success(), "git show {rev} failed");
+    for (rev, legacy_bytes) in [
+        (
+            "58d7cda",
+            include_bytes!("fixtures/legacy_assistant_58d7cda.md").as_slice(),
+        ),
+        (
+            "68a0fb9",
+            include_bytes!("fixtures/legacy_assistant_68a0fb9.md").as_slice(),
+        ),
+    ] {
         let _ = fs::remove_file(&manifest_path);
-        fs::write(&assistant_path, &git_out.stdout)?;
+        fs::write(&assistant_path, legacy_bytes)?;
         assert_ne!(fs::read_to_string(&assistant_path)?, bundled_assistant);
 
         if rev == "58d7cda" {
@@ -702,13 +706,11 @@ fn ensure_runtime_dirs_auto_upgrades_unmodified_bundled_prompts_on_existing_prof
     let bundled_assistant = include_str!("../config/prompts/assistant.md");
 
     // Simulate an already-initialized legacy profile (`agent.toml` exists, so startup calls `ensure_runtime_dirs()`)
-    let git_out = Command::new("git")
-        .args(["show", "68a0fb9:config/prompts/assistant.md"])
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .output()?;
-    assert!(git_out.status.success(), "git show 68a0fb9 failed");
     let _ = fs::remove_file(&manifest_path);
-    fs::write(&assistant_path, &git_out.stdout)?;
+    fs::write(
+        &assistant_path,
+        include_bytes!("fixtures/legacy_assistant_68a0fb9.md"),
+    )?;
     fs::write(&worker_path, "# user-edited worker prompt\n")?;
     assert_ne!(fs::read_to_string(&assistant_path)?, bundled_assistant);
 
