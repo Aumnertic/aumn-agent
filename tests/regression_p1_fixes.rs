@@ -467,6 +467,9 @@ async fn start_regression_server(state: RegressionMockState) -> Result<String> {
                 if mode == "always_400" || (has_fn_resp && st.fail_final_once.swap(false, Ordering::SeqCst)) {
                     return (StatusCode::BAD_REQUEST, Json(json!({"error":{"code":400,"message":"bad request","status":"INVALID_ARGUMENT"}}))).into_response();
                 }
+                if mode == "telegram_messages_only" && has_fn_resp {
+                    return Json(json!({"candidates":[{"content":{"role":"model","parts":[{"text":" "}]},"finishReason":"STOP"}]})).into_response();
+                }
                 if matches!(mode.as_str(), "dispatch_waiting_worker" | "dispatch_coder") && !has_fn_resp {
                     let role = if mode == "dispatch_coder" { "acp_coder" } else { "assistant_worker" };
                     return Json(json!({"candidates":[{"content":{"role":"model","parts":[{"functionCall":{
@@ -908,8 +911,10 @@ async fn start_regression_server(state: RegressionMockState) -> Result<String> {
                 if text.chars().count() > 4096 {
                     return StatusCode::BAD_REQUEST.into_response();
                 }
-                if text == "尾" && st.main_faults.fail_tail.swap(false, Ordering::SeqCst) {
-                    return StatusCode::TOO_MANY_REQUESTS.into_response();
+                use main_delivery::SendMessageFault;
+                let fault = st.main_faults.send_messages.lock().unwrap().remove(text);
+                if fault == Some(SendMessageFault::Rejected) {
+                    return (StatusCode::TOO_MANY_REQUESTS, Json(json!({"ok":false,"error_code":429,"description":"Too Many Requests"}))).into_response();
                 }
                 let is_card = body.get("reply_markup").is_some();
                 let message_id = {
@@ -917,6 +922,13 @@ async fn start_regression_server(state: RegressionMockState) -> Result<String> {
                     sent.push(body);
                     700 + sent.len() as i64
                 };
+                if fault == Some(SendMessageFault::LostResponse) {
+                    let body = axum::body::Body::from_stream(futures::stream::iter([
+                        Ok(axum::body::Bytes::from_static(b"{\"ok\":true,")),
+                        Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset)),
+                    ]));
+                    return axum::response::Response::new(body);
+                }
                 if is_card && st.main_faults.hold_undo_card.swap(false, Ordering::SeqCst) {
                     st.main_faults.undo_card_entered.notify_one();
                     st.main_faults.release_undo_card.notified().await;

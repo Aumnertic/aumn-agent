@@ -184,6 +184,7 @@ pub(crate) fn control_reply(
         channel: Some(channel.to_owned()),
         chat_id: Some(chat_id.to_owned()),
         text,
+        telegram_messages: Vec::new(),
         briefing: None,
         reschedule_prompt: false,
         stopped_calendar_update: None,

@@ -133,6 +133,21 @@ pub trait Channel: Send + Sync {
         self.send_text(chat_id, text).await?;
         Ok(())
     }
+    fn supports_outbox_texts(&self) -> bool {
+        false
+    }
+    /// Deliver separate texts in order under one durable delivery ID.
+    async fn send_outbox_texts(
+        &self,
+        _chat_id: &str,
+        _texts: &[String],
+        _delivery_id: &str,
+    ) -> Result<()> {
+        bail!(
+            "outbound channel `{}` does not support multiple texts",
+            self.name()
+        );
+    }
     async fn send_card(&self, chat_id: &str, card: &OutboundCard) -> Result<String>;
     async fn send_proactive_text(&self, chat_id: &str, text: &str) -> Result<String> {
         self.send_text(chat_id, text).await
@@ -1484,6 +1499,7 @@ impl CardRouter {
                     channel: Some(channel.name().to_owned()),
                     chat_id: Some(card.chat_id.clone()),
                     text: "想改到什么时候？".into(),
+                    telegram_messages: Vec::new(),
                     briefing: None,
                     reschedule_prompt: true,
                     stopped_calendar_update: None,

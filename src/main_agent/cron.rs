@@ -61,6 +61,7 @@ impl MainAgent {
                 channel: None,
                 chat_id: None,
                 text: text.to_owned(),
+                telegram_messages: Vec::new(),
                 briefing: None,
                 reschedule_prompt: false,
                 stopped_calendar_update: None,

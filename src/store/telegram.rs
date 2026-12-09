@@ -133,6 +133,7 @@ impl Store {
                 channel: Some("telegram".into()),
                 chat_id: Some(chat_id),
                 text,
+                telegram_messages: Vec::new(),
                 briefing: None,
                 reschedule_prompt: false,
                 stopped_calendar_update: None,
@@ -353,6 +354,7 @@ impl Store {
                 (None, _) => "当前没有可停止的回合。",
             }
             .into(),
+            telegram_messages: Vec::new(),
             briefing: None,
             reschedule_prompt: false,
             stopped_calendar_update: None,

@@ -143,6 +143,7 @@ pub(crate) struct ArchiveEvidence {
 pub(crate) struct CompletedChatTurn {
     pub input: String,
     pub reply: String,
+    pub telegram_messages: Vec<String>,
     pub attachments: Vec<serde_json::Value>,
 }
 
@@ -1281,7 +1282,15 @@ impl Store {
                 params![user.id, serde_json::to_string(&turn.attachments)?],
             )?;
         }
-        Self::insert_chat_message(&tx, session, "assistant", &turn.reply, None, None)?;
+        let reply = turn
+            .telegram_messages
+            .iter()
+            .chain(std::iter::once(&turn.reply))
+            .filter(|text| !text.is_empty())
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        Self::insert_chat_message(&tx, session, "assistant", &reply, None, None)?;
         if let Some(delivery) = outbox {
             insert_delivery(&tx, delivery, false)?;
         }

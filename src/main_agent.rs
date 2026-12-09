@@ -41,7 +41,7 @@ use crate::subagents::{StoredSubagentCompletion, SubagentRuntime};
 use crate::tools::{
     CalTool, CalendarQuickActTool, DispatchSubagentTool, EditTool, InboxTool, ManageHooksTool,
     ManageSubagentsTool, MemoryTool, ReadTool, ShellTool, WorkspacePolicy, WriteTool,
-    format_ms_in_tz,
+    format_ms_in_tz, telegram_messages::SendTelegramMessagesTool,
 };
 
 use self::models::{ModelsUnavailable, PrimaryAvailability, TurnModels};
@@ -68,6 +68,8 @@ pub struct StoredChatReply {
     pub(crate) channel: Option<String>,
     pub chat_id: Option<String>,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) telegram_messages: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) briefing: Option<BriefingReceipt>,
     #[serde(default)]
@@ -463,7 +465,7 @@ impl MainAgent {
                             inbound_update_id.map(|id| (channel.as_str(), id)),
                         )
                         .await?;
-                    let outbox = if turn.reply.is_empty() {
+                    let outbox = if turn.reply.is_empty() && turn.telegram_messages.is_empty() {
                         None
                     } else {
                         let id = inbound_update_id.map_or_else(
@@ -481,6 +483,7 @@ impl MainAgent {
                                 channel: Some(channel.clone()),
                                 chat_id: Some(chat_id.clone()),
                                 text: turn.reply.clone(),
+                                telegram_messages: turn.telegram_messages.clone(),
                                 briefing: None,
                                 reschedule_prompt: false,
                                 stopped_calendar_update: None,
@@ -549,6 +552,7 @@ impl MainAgent {
                                         "模型暂时不可用，这条消息已保留，恢复后会继续处理。"
                                     }
                                     .into(),
+                                    telegram_messages: Vec::new(),
                                     briefing: None,
                                     reschedule_prompt: false,
                                     stopped_calendar_update: None,
@@ -826,7 +830,20 @@ impl MainAgent {
                     self.store.mark_outbound_delivery_sent(id)?;
                     return Ok(());
                 }
-                let ch = self.channels.resolve(reply.channel.as_deref());
+                let ch = if reply.telegram_messages.is_empty() {
+                    self.channels.resolve(reply.channel.as_deref())
+                } else {
+                    anyhow::ensure!(
+                        reply.channel.as_deref() == Some("telegram")
+                            && reply.chat_id.as_ref().is_some_and(|id| !id.is_empty()),
+                        "Telegram turn delivery requires the original chat"
+                    );
+                    Arc::clone(
+                        self.channels
+                            .get("telegram")
+                            .context("Telegram is unavailable")?,
+                    )
+                };
                 anyhow::ensure!(
                     ch.is_enabled(),
                     "outbound channel `{}` is disabled",
@@ -865,8 +882,14 @@ impl MainAgent {
                     if id.starts_with(cron::OUTBOX_PREFIX) {
                         ch.send_proactive_outbox_text(&chat_id, &reply.text, id)
                             .await?;
-                    } else {
+                    } else if reply.telegram_messages.is_empty() {
                         ch.send_outbox_text(&chat_id, &reply.text, id).await?;
+                    } else {
+                        let mut texts = reply.telegram_messages;
+                        if !reply.text.is_empty() {
+                            texts.push(reply.text);
+                        }
+                        ch.send_outbox_texts(&chat_id, &texts, id).await?;
                     }
                     self.store.mark_outbound_delivery_sent(id)?;
                 }
@@ -1410,8 +1433,13 @@ impl MainAgent {
             }
         });
 
-        let agent = Self::with_reasoning(builder, reasoning)
-            // Fixed 11-tool resident order for prefix KV-caching
+        let telegram_messages_enabled = matches!(inbound, Some(("telegram", _)))
+            && channel_impl.name() == "telegram"
+            && channel_impl.is_enabled()
+            && channel_impl.supports_outbox_texts()
+            && origin_chat_id.as_ref().is_some_and(|id| !id.is_empty());
+        let mut builder = Self::with_reasoning(builder, reasoning)
+            // Keep resident tools in a stable order for prefix KV-caching.
             .tool(ShellTool {
                 policy: Arc::clone(&workspace),
                 store: Some(self.store.clone()),
@@ -1457,7 +1485,11 @@ impl MainAgent {
                 runner: Arc::clone(&self.hook_runner),
                 origin_channel: origin_chat_id.as_ref().map(|_| channel_name.to_string()),
                 origin_chat_id,
-            })
+            });
+        if telegram_messages_enabled {
+            builder = builder.tool(SendTelegramMessagesTool);
+        }
+        let agent = builder
             .dynamic_tools(mcp_tools)
             .dynamic_tools(restored_skill_tools)
             .build();
@@ -1474,6 +1506,7 @@ impl MainAgent {
             review,
             checkpoint,
             attachments,
+            telegram_messages_enabled,
         }
         .run(
             &agent,
