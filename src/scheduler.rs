@@ -1,3 +1,5 @@
+pub(crate) mod cron;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -71,6 +73,18 @@ impl Scheduler {
             info!("Scheduler disabled in config");
             return;
         }
+        if !self.cfg.scheduler.cron_tasks.is_empty() {
+            let sched = Arc::clone(self);
+            let shutdown = shutdown.clone();
+            tokio::spawn(async move {
+                if let Err(err) =
+                    cron::run(&sched.cfg.scheduler.cron_tasks, &sched.store, shutdown).await
+                {
+                    warn!(%err, "could not start cron scheduler");
+                }
+            });
+        }
+
         let sched = Arc::clone(self);
         tokio::spawn(async move {
             // Immediate startup pass with `stale_after_ms = 0` so any `pending` reminder interrupted

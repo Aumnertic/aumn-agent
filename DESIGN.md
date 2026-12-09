@@ -315,3 +315,21 @@ service_tier = "fast"
 reasoning_effort = "max"
 allow_outside_workspace = true
 ```
+
+## 7. 主 Agent 定时核查
+
+在可信的 `agent.toml` 中加入任务并重启 `serve`。每项需要唯一的 `id`、五段 `cron`、IANA `timezone` 和核查 `prompt`。`id` 可用 1 至 64 个 ASCII 字母、数字、连字符或下划线。以下任务在上海时间每个工作日 09:15 核查日程。
+
+```toml
+[[scheduler.cron_tasks]]
+id = "weekday-calendar"
+cron = "15 9 * * MON-FRI"
+timezone = "Asia/Shanghai"
+prompt = "核查今天已确认的日程，简要汇报时间安排和冲突。"
+```
+
+- 五段依次为分钟、小时、月中日期、月份和星期，支持通配符、列表、范围和步长。月份和星期支持英文缩写。月中日期和星期都有限制时，默认匹配任意一项。
+- `scheduler.cron_tasks` 默认为空。`scheduler.enabled = false` 会停用定时核查。计划和指令只从本地配置读取。核查使用主模型，以及现有的 `calendar_query`、`inbox_search`、`inbox_context` 只读工具。
+- Scheduler 每 10 秒检查当前分钟。停机或延迟期间已经过去且尚未入队的分钟直接跳过，启动时仍可触发当前分钟。夏令时跳过的本地时间不会触发，回拨时同一个本地分钟对应两个 UTC 时刻，各可触发一次。
+- 持久化唤醒队列以任务 ID 和计划 UTC 毫秒去重，覆盖重复 tick 和重启。重启后按当前配置恢复已入队任务。任务已删除、时刻已不匹配或 Scheduler 已关闭时跳过。失败沿用唤醒队列的重试策略，已生成的报告由发件队列继续投递。
+- 定时核查在巡检静默时段内仍可运行。非空报告通过持久化发件箱发给主通道的默认会话，遵循该会话现有的免打扰设置。

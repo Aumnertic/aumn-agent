@@ -10,7 +10,9 @@ anyhow = "1.0"
 async-trait = "0.1"
 base64 = "0.22"
 bytes = "1.10"
+chrono = { version = "0.4", default-features = false }
 clap = { version = "4.5", features = ["derive", "env"] }
+croner = { version = "5.0.1", default-features = false, features = ["chrono"] }
 futures = "0.3"
 hmac = "0.12"
 hyper = { version = "1.6", features = ["client", "http1"] }
