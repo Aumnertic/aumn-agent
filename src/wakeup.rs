@@ -12,8 +12,9 @@ use crate::hooks::{HookRunner, WorkerHandoffPayload};
 use crate::mailbox::{MainEvent, MainMailbox};
 use crate::main_agent::MainAgent;
 use crate::patrol::is_minute_in_window;
+use crate::scheduler::cron::{CronOccurrence, EVENT_PREFIX};
 use crate::store::{
-    NewWakeupEvent, PRIORITY_OUTBOX, PRIORITY_TIMER_TASK, PRIORITY_URGENT_HOOK, PRIORITY_USER_CHAT,
+    NewWakeupEvent, PRIORITY_OUTBOX, PRIORITY_URGENT_HOOK, PRIORITY_USER_CHAT,
     PRIORITY_WORKER_HANDOFF, Store, WakeupEventRecord, now_ms,
 };
 
@@ -389,6 +390,17 @@ impl WakeupDispatcher {
                     .ok_or_else(|| anyhow::anyhow!("outbox_delivery missing delivery_id"))?;
                 self.main_agent.deliver_outbox_strict(delivery_id).await
             }
+            "timer_task" if record.event_id.starts_with(EVENT_PREFIX) => {
+                let occurrence: CronOccurrence = serde_json::from_str(&record.payload_json)?;
+                anyhow::ensure!(
+                    record.event_id == occurrence.event_id(),
+                    "cron occurrence id mismatch"
+                );
+                if let Some(task) = occurrence.configured_task(&self.cfg.scheduler)? {
+                    self.main_agent.run_cron_task(task, &occurrence).await?;
+                }
+                Ok(())
+            }
             "timer_task" => {
                 let val: serde_json::Value = serde_json::from_str(&record.payload_json)?;
                 let title = val["title"].as_str().unwrap_or("定时任务").to_string();
@@ -431,12 +443,7 @@ async fn run_hook_poller(runner: Arc<HookRunner>, shutdown: CancellationToken) {
             }
         };
         for hook in due {
-            if matches!(hook.name.as_str(), "hub-urgent" | "hub-digest")
-                && !runner.cfg_ref().patrol.enabled
-            {
-                continue;
-            }
-            if hook.name == "cal-reminders" && !runner.cfg_ref().scheduler.enabled {
+            if crate::hooks::hook_schedule_disabled(runner.cfg_ref(), &hook.name).is_some() {
                 continue;
             }
             let Some(guard) = runner.try_acquire_in_flight(&hook.name) else {
@@ -453,6 +460,3 @@ async fn run_hook_poller(runner: Arc<HookRunner>, shutdown: CancellationToken) {
         }
     }
 }
-
-#[allow(dead_code)]
-const _TIMER_PRIO_KEEP: i64 = PRIORITY_TIMER_TASK;

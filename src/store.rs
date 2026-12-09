@@ -17,6 +17,7 @@ mod telegram;
 mod wakeup;
 mod worker;
 pub(crate) use history::PreparedHistorySummary;
+pub(crate) use hooks::{ServiceHookStatus, read_service_hook_statuses};
 pub use hooks::{HookRecord, HookRunRecord, HookUpsert};
 pub(crate) use sessions::SessionEnd;
 pub use sessions::{ChatSessionState, UnlockedSkillTool};

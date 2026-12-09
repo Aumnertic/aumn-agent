@@ -1,9 +1,9 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full};
+use http_body_util::Full;
 use hyper::Request;
 use hyper_util::rt::TokioIo;
 use reqwest::{Method, Url};
@@ -11,6 +11,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::config::HubConfig;
+use crate::service_probe::{self, ProbeResult, RequestMode};
 
 const HUB_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -146,12 +147,17 @@ pub struct InboxClient {
 
 impl InboxClient {
     pub fn new(cfg: &HubConfig) -> Self {
-        let http = reqwest::Client::builder()
+        Self::with_http(cfg, Self::http_builder().build().unwrap_or_default())
+    }
+
+    fn http_builder() -> reqwest::ClientBuilder {
+        reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(HUB_REQUEST_TIMEOUT)
-            .build()
-            .unwrap_or_default();
+    }
+
+    fn with_http(cfg: &HubConfig, http: reqwest::Client) -> Self {
         Self {
             uds_path: cfg.uds_path.clone(),
             http_base_url: cfg.http_base_url.trim_end_matches('/').to_string(),
@@ -164,13 +170,11 @@ impl InboxClient {
     pub fn validated(cfg: &HubConfig) -> Result<Self> {
         if let Ok(url) = Url::parse(&cfg.http_base_url) {
             ensure!(
-                url.scheme() == "https"
-                    || (url.scheme() == "http"
-                        && matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))),
+                service_probe::allowed_http_endpoint(&url),
                 "aumn-hub HTTP URL must use loopback or HTTPS"
             );
         }
-        Ok(Self::new(cfg))
+        Ok(Self::with_http(cfg, Self::http_builder().build()?))
     }
 
     pub fn with_write_key(&self, key: &str) -> Self {
@@ -180,17 +184,15 @@ impl InboxClient {
         }
     }
 
-    fn active_uds(&self) -> Option<&PathBuf> {
-        self.uds_path.as_ref().filter(|p| p.exists())
-    }
-
     async fn request_json<T: DeserializeOwned>(
         &self,
         method: Method,
         path_and_query: &str,
         body: Option<&serde_json::Value>,
     ) -> Result<T> {
-        let raw = self.request_bytes(method, path_and_query, body).await?;
+        let raw = self
+            .request_bytes(method, path_and_query, body, RequestMode::Normal)
+            .await?;
         serde_json::from_slice::<T>(&raw)
             .with_context(|| format!("failed to decode JSON from aumn-hub {path_and_query}"))
     }
@@ -200,6 +202,7 @@ impl InboxClient {
         method: Method,
         path_and_query: &str,
         body: Option<&serde_json::Value>,
+        mode: RequestMode<'_>,
     ) -> Result<Bytes> {
         let payload = match body {
             Some(v) => Bytes::from(serde_json::to_vec(v)?),
@@ -207,10 +210,10 @@ impl InboxClient {
         };
 
         #[cfg(unix)]
-        if let Some(sock_path) = self.active_uds() {
+        if let Some(sock_path) = mode.socket(self.uds_path.as_deref()) {
             return tokio::time::timeout(
                 HUB_REQUEST_TIMEOUT,
-                self.request_uds_bytes(sock_path, method, path_and_query, payload),
+                self.request_uds_bytes(sock_path, method, path_and_query, payload, mode),
             )
             .await
             .with_context(|| format!("aumn-hub UDS request timed out at {path_and_query}"))?;
@@ -237,7 +240,7 @@ impl InboxClient {
             .map_err(|err| err.without_url())
             .with_context(|| format!("failed HTTP call to aumn-hub {path_and_query}"))?;
         let status = resp.status();
-        let bytes = resp.bytes().await?;
+        let bytes = mode.http_body(resp, "aumn-hub", path_and_query).await?;
         if !status.is_success() {
             return Err(ServiceHttpError::new("aumn-hub", status, path_and_query, &bytes).into());
         }
@@ -247,10 +250,11 @@ impl InboxClient {
     #[cfg(unix)]
     async fn request_uds_bytes(
         &self,
-        sock_path: &PathBuf,
+        sock_path: &Path,
         method: Method,
         path_and_query: &str,
         payload: Bytes,
+        mode: RequestMode<'_>,
     ) -> Result<Bytes> {
         let stream = tokio::net::UnixStream::connect(sock_path)
             .await
@@ -264,7 +268,7 @@ impl InboxClient {
             .uri(path_and_query)
             .header("Host", "localhost");
         if let Some(tok) = &self.token {
-            builder = builder.header("Authorization", format!("Bearer {tok}"));
+            builder = builder.header("Authorization", service_probe::bearer_header(tok)?);
         }
         if method != Method::GET
             && let Some(key) = &self.idempotency_key
@@ -278,7 +282,7 @@ impl InboxClient {
         let read_response = async {
             let resp = sender.send_request(req).await?;
             let status = resp.status();
-            let body = resp.into_body().collect().await?.to_bytes();
+            let body = mode.uds_body(resp, "aumn-hub", path_and_query).await?;
             if !status.is_success() {
                 return Err(
                     ServiceHttpError::new("aumn-hub", status, path_and_query, &body).into(),
@@ -295,7 +299,9 @@ impl InboxClient {
     }
 
     pub async fn healthz(&self) -> Result<bool> {
-        let _ = self.request_bytes(Method::GET, "/healthz", None).await?;
+        let _ = self
+            .request_bytes(Method::GET, "/healthz", None, RequestMode::Normal)
+            .await?;
         Ok(true)
     }
 
@@ -415,8 +421,30 @@ impl InboxClient {
     }
 
     pub async fn get_cursor(&self, consumer_id: &str) -> Result<ConsumerCursor> {
+        self.request_cursor(consumer_id, RequestMode::Normal).await
+    }
+
+    pub(crate) async fn probe_cursor(&self, consumer_id: &str) -> ProbeResult {
+        service_probe::run(
+            self.uds_path.as_deref(),
+            &self.http_base_url,
+            async |mode| {
+                self.request_cursor(consumer_id, mode).await?;
+                Ok(())
+            },
+        )
+        .await
+    }
+
+    async fn request_cursor(
+        &self,
+        consumer_id: &str,
+        mode: RequestMode<'_>,
+    ) -> Result<ConsumerCursor> {
         let path = format!("/v1/consumers/{}", url_encode(consumer_id));
-        self.request_json(Method::GET, &path, None).await
+        let raw = self.request_bytes(Method::GET, &path, None, mode).await?;
+        serde_json::from_slice(&raw)
+            .with_context(|| format!("failed to decode JSON from aumn-hub {path}"))
     }
 
     pub async fn ack_cursor(&self, consumer_id: &str, last_event_id: i64) -> Result<()> {
