@@ -165,7 +165,7 @@ impl Installation {
         self.owner
             .verify(&metadata, EXECUTABLE_MODE, "installed executable")?;
         match fs::fgetxattr_query(&file, "security.capability") {
-            Err(Errno::NODATA) => Ok(file),
+            Err(Errno::NODATA | Errno::OPNOTSUPP) => Ok(file),
             Ok(_) => bail!("installed executable has custom file capabilities"),
             Err(error) => Err(error).context("check installed executable file capabilities"),
         }

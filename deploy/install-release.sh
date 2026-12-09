@@ -53,7 +53,12 @@ directory=/usr/local/bin
 installed=$directory/aumn-agent
 lock=$directory/.aumn-agent-update.lock
 install_tmp=''
-trap 'if [[ -n $install_tmp ]]; then rm -f -- "$install_tmp"; fi' EXIT
+lock_tmp=''
+cleanup() {
+    if [[ -n $install_tmp ]]; then rm -f -- "$install_tmp"; fi
+    if [[ -n $lock_tmp ]]; then rm -f -- "$lock_tmp"; fi
+}
+trap cleanup EXIT
 
 fail() {
     printf '%s\n' "$1" >&2
@@ -66,9 +71,13 @@ for dir in / /usr /usr/local "$directory"; do
     [[ $uid == 0 ]] && (( (8#$mode & 022) == 0 )) || fail "不安全的安装目录权限：$dir"
 done
 
-if [[ ! -e $lock && ! -L $lock ]] && (set -o noclobber; : > "$lock") 2>/dev/null; then
-    chown 0:0 -- "$lock"
-    chmod 0600 -- "$lock"
+if [[ ! -e $lock && ! -L $lock ]]; then
+    lock_tmp=$(mktemp -- "$directory/.aumn-agent-lock.XXXXXXXX")
+    chown 0:0 -- "$lock_tmp"
+    chmod 0600 -- "$lock_tmp"
+    ln -- "$lock_tmp" "$lock" 2>/dev/null || true
+    rm -f -- "$lock_tmp"
+    lock_tmp=''
 fi
 [[ -f $lock && ! -L $lock ]] || fail "无效的安装锁：$lock"
 lock_fields='%u:%g:%a:%h:%d:%i'
@@ -86,13 +95,15 @@ verify() {
 }
 
 if [[ ! -f $installed || -L $installed ]] || ! cmp -s -- "$source_file" "$installed" \
-    || [[ $(stat -c '%u:%g:%a' -- "$installed") != 0:0:755 ]]; then
+    || [[ $(stat -c '%u:%g:%a:%h' -- "$installed") != 0:0:755:1 ]]; then
     install_tmp=$(mktemp -- "$directory/.aumn-agent-install.XXXXXXXX")
     install -o root -g root -m 0600 -- "$source_file" "$install_tmp"
     verify "$install_tmp"
     chmod 0755 -- "$install_tmp"
+    sync -- "$install_tmp"
     mv -Tf -- "$install_tmp" "$installed"
     install_tmp=''
+    sync -- "$directory"
 fi
 verify "$installed"
 INSTALL

@@ -25,16 +25,25 @@ fn output(cmd: &mut Command) -> Result<String> {
     Ok(String::from_utf8(out.stdout)?)
 }
 
-#[cfg(all(
-    target_os = "linux",
-    target_arch = "x86_64",
-    target_pointer_width = "64"
-))]
+#[cfg(unix)]
 #[test]
 fn update_parses_and_errors_without_accessing_the_profile() -> Result<()> {
     use std::fs::{File, FileTimes};
     use std::os::unix::fs::MetadataExt;
     use std::time::{Duration, UNIX_EPOCH};
+
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_pointer_width = "64"
+    ))]
+    let expected_check_error = "set AUMN_AGENT_UPDATE_TOKEN in the environment";
+    #[cfg(not(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_pointer_width = "64"
+    )))]
+    let expected_check_error = "update requires 64-bit Linux x86-64";
 
     let dir = TempDir::new()?;
     let home = dir.path().join("empty-home");
@@ -46,7 +55,8 @@ fn update_parses_and_errors_without_accessing_the_profile() -> Result<()> {
     );
     let check = agent(&home, cwd).args(["update", "--check"]).output()?;
     assert_eq!(check.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&check.stderr).contains("AUMN_AGENT_UPDATE_TOKEN"));
+    let stderr = String::from_utf8_lossy(&check.stderr);
+    assert!(stderr.contains(expected_check_error), "{stderr}");
     assert!(!home.exists());
 
     let profile = home.join(".aumn/agent");
@@ -86,16 +96,40 @@ fn update_parses_and_errors_without_accessing_the_profile() -> Result<()> {
     let check = agent(&home, cwd).args(["update", "--check"]).output()?;
     assert_eq!(check.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&check.stderr);
-    assert!(stderr.contains("set AUMN_AGENT_UPDATE_TOKEN"));
+    assert!(stderr.contains(expected_check_error), "{stderr}");
     assert!(!stderr.contains("would-read-profile"));
-    let invalid = agent(&home, cwd)
-        .env("AUMN_AGENT_UPDATE_TOKEN", "fixture-invalid\nvalue")
-        .args(["update", "--check"])
-        .output()?;
-    assert_eq!(invalid.status.code(), Some(1));
-    let stderr = String::from_utf8_lossy(&invalid.stderr);
-    assert!(stderr.contains("invalid AUMN_AGENT_UPDATE_TOKEN"));
-    assert!(!stderr.contains("fixture-invalid"));
+
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_pointer_width = "64"
+    ))]
+    {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        for token in [
+            OsStr::new("fixture-invalid\nvalue"),
+            OsStr::from_bytes(b"fixture-invalid\xffvalue"),
+        ] {
+            let invalid = agent(&home, cwd)
+                .env("AUMN_AGENT_UPDATE_TOKEN", token)
+                .args(["update", "--check"])
+                .output()?;
+            assert_eq!(invalid.status.code(), Some(1));
+            let stderr = String::from_utf8_lossy(&invalid.stderr);
+            assert!(
+                stderr.contains("invalid AUMN_AGENT_UPDATE_TOKEN"),
+                "{stderr}"
+            );
+            assert!(!stderr.contains("fixture-invalid"));
+        }
+        if rustix::process::geteuid() != rustix::fs::Uid::ROOT {
+            let bare = agent(&home, cwd).arg("update").output()?;
+            assert_eq!(bare.status.code(), Some(1));
+            assert!(String::from_utf8_lossy(&bare.stderr).contains("effective UID 0"));
+        }
+    }
     for args in [
         ["--config", "absent.toml", "update", "--check"],
         ["update", "--check", "--config", "absent.toml"],
@@ -103,11 +137,6 @@ fn update_parses_and_errors_without_accessing_the_profile() -> Result<()> {
         let conflict = agent(&home, cwd).args(args).output()?;
         assert_eq!(conflict.status.code(), Some(2));
         assert!(String::from_utf8_lossy(&conflict.stderr).contains("cannot be used with --config"));
-    }
-    if rustix::process::geteuid() != rustix::fs::Uid::ROOT {
-        let bare = agent(&home, cwd).arg("update").output()?;
-        assert_eq!(bare.status.code(), Some(1));
-        assert!(String::from_utf8_lossy(&bare.stderr).contains("effective UID 0"));
     }
     assert!(output(agent(&home, cwd).args(["update", "--help"]))?.contains("--check"));
 

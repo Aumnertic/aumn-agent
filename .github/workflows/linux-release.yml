@@ -98,6 +98,9 @@ jobs:
           "./${archive%.tar.xz}/zig" version
           printf '%s\n' "$PWD/${archive%.tar.xz}" >> "$GITHUB_PATH"
 
+      - name: Test Linux x86-64
+        run: cargo test --locked --jobs 2
+
       - name: Build static Linux binary
         env:
           CC_x86_64_unknown_linux_musl: ${{ github.workspace }}/deploy/zig-musl-cc

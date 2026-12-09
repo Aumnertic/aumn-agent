@@ -1,3 +1,4 @@
+use std::env::VarError;
 use std::future::Future;
 use std::io::Write;
 use std::time::Duration;
@@ -71,8 +72,7 @@ struct ReleaseMetadata {
 
 impl GitHub {
     pub(super) fn new() -> Result<Self> {
-        let token =
-            std::env::var(TOKEN_ENV).map_err(|_| anyhow!("set {TOKEN_ENV} in the environment"))?;
+        let token = std::env::var(TOKEN_ENV).map_err(token_env_error)?;
         let authorization = authorization(&token)?;
         let client = client_builder(Duration::from_secs(10))?
             .https_only(true)
@@ -282,6 +282,13 @@ fn client_builder(read_timeout: Duration) -> Result<reqwest::ClientBuilder> {
         .read_timeout(read_timeout))
 }
 
+fn token_env_error(error: VarError) -> anyhow::Error {
+    match error {
+        VarError::NotPresent => anyhow!("set {TOKEN_ENV} in the environment"),
+        VarError::NotUnicode(_) => anyhow!("invalid {TOKEN_ENV}"),
+    }
+}
+
 fn authorization(token: &str) -> Result<HeaderValue> {
     let token_chars = token.trim_end_matches('=');
     ensure!(
@@ -350,11 +357,9 @@ fn transport_error(error: reqwest::Error) -> anyhow::Error {
 
 async fn within<T>(deadline: Instant, operation: impl Future<Output = Result<T>>) -> Result<T> {
     ensure!(Instant::now() < deadline, "HTTP deadline exceeded");
-    let result = timeout_at(deadline, operation)
+    timeout_at(deadline, operation)
         .await
-        .map_err(|_| anyhow!("HTTP deadline exceeded"))?;
-    ensure!(Instant::now() < deadline, "HTTP deadline exceeded");
-    result
+        .map_err(|_| anyhow!("HTTP deadline exceeded"))?
 }
 
 async fn read_body(
@@ -404,4 +409,56 @@ async fn read_body(
         "HTTP body length disagrees with declared size"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::env::VarError;
+    use std::ffi::OsString;
+    use std::io;
+    use std::os::unix::ffi::OsStringExt;
+    use std::time::Duration;
+
+    use tokio::time::{Instant, sleep_until};
+
+    use super::{TOKEN_ENV, token_env_error, within};
+
+    #[test]
+    fn distinguishes_missing_and_non_unicode_token_errors() {
+        let missing = token_env_error(VarError::NotPresent);
+        assert_eq!(
+            format!("{missing:#}"),
+            format!("set {TOKEN_ENV} in the environment")
+        );
+
+        let token = OsString::from_vec(b"fixture-invalid\xffvalue".to_vec());
+        let non_unicode = token_env_error(VarError::NotUnicode(token));
+        assert_eq!(format!("{non_unicode:#}"), format!("invalid {TOKEN_ENV}"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn within_preserves_success_at_deadline() {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let result = within(deadline, async {
+            sleep_until(deadline).await;
+            Ok(42)
+        })
+        .await;
+        assert_eq!(result.unwrap(), 42);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn within_preserves_error_at_deadline() {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let error = within::<()>(deadline, async {
+            sleep_until(deadline).await;
+            Err(io::Error::from_raw_os_error(libc::ENOSPC).into())
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error.downcast::<io::Error>().unwrap().raw_os_error(),
+            Some(libc::ENOSPC)
+        );
+    }
 }
