@@ -1,0 +1,209 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  LC_ALL: C
+  CARGO_TERM_COLOR: always
+
+jobs:
+  hygiene:
+    name: Hygiene & script checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check diff whitespace and conflict markers
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          git diff --check
+          if [[ $GITHUB_EVENT_NAME == pull_request && -n $BASE_SHA ]]; then
+            git diff --check "$BASE_SHA...HEAD"
+          elif [[ $GITHUB_EVENT_NAME == push && -n $BEFORE_SHA && $BEFORE_SHA != 0000000000000000000000000000000000000000 ]]; then
+            if git cat-file -e "$BEFORE_SHA^{commit}" 2>/dev/null; then
+              git diff --check "$BEFORE_SHA...HEAD"
+            fi
+          fi
+
+      - name: Check Cargo package and lockfile versions
+        run: |
+          python3 - <<'PY'
+          import re
+          import tomllib
+
+          stable = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
+          with open("Cargo.toml", "rb") as manifest:
+              version = tomllib.load(manifest)["package"]["version"]
+          if not stable.fullmatch(version):
+              raise SystemExit(
+                  f"::error::Cargo.toml package version {version!r} must be canonical MAJOR.MINOR.PATCH."
+              )
+          with open("Cargo.lock", "rb") as lockfile:
+              packages = tomllib.load(lockfile)["package"]
+          locked = [
+              package["version"]
+              for package in packages
+              if package["name"] == "aumn-agent" and "source" not in package
+          ]
+          if locked != [version]:
+              raise SystemExit("::error::The aumn-agent versions in Cargo.toml and Cargo.lock differ.")
+          print(f"Verified package version {version}")
+          PY
+
+      - name: Ensure hygiene tools are installed
+        run: |
+          missing=()
+          command -v shellcheck >/dev/null || missing+=(shellcheck)
+          python3 -c 'import yaml' 2>/dev/null || missing+=(python3-yaml)
+          if (( ${#missing[@]} > 0 )); then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends "${missing[@]}"
+          fi
+
+      - name: Check workflow YAML syntax
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          import yaml
+
+          class UniqueKeyLoader(yaml.SafeLoader):
+              pass
+
+          def construct_mapping(loader, node, deep=False):
+              mapping = {}
+              for key_node, value_node in node.value:
+                  key = loader.construct_object(key_node, deep=deep)
+                  if key in mapping:
+                      raise yaml.constructor.ConstructorError(
+                          "while constructing a mapping",
+                          node.start_mark,
+                          f"found duplicate key {key!r}",
+                          key_node.start_mark,
+                      )
+                  mapping[key] = loader.construct_object(value_node, deep=deep)
+              return mapping
+
+          UniqueKeyLoader.add_constructor(
+              yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
+              construct_mapping,
+          )
+
+          workflows = sorted(pathlib.Path(".github/workflows").glob("*.y*ml"))
+          if not workflows:
+              raise SystemExit("::error::No workflow files found under .github/workflows.")
+          for path in workflows:
+              with path.open("rb") as fh:
+                  doc = yaml.load(fh, Loader=UniqueKeyLoader)
+              if not isinstance(doc, dict) or "jobs" not in doc:
+                  raise SystemExit(f"::error::Invalid workflow structure in {path}")
+              print(f"Validated {path}")
+          PY
+
+      - name: Check shell scripts with bash -n and shellcheck
+        run: |
+          mapfile -t scripts < <(
+            python3 - <<'PY'
+          import pathlib
+          import subprocess
+
+          tracked = subprocess.check_output(["git", "ls-files", "-z"]).split(b"\0")
+          found = []
+          for raw in tracked:
+              if not raw:
+                  continue
+              path = pathlib.Path(raw.decode("utf-8"))
+              if not path.is_file():
+                  continue
+              if path.suffix == ".sh":
+                  found.append(str(path))
+                  continue
+              with path.open("rb") as fh:
+                  first = fh.readline(128)
+              if first.startswith(b"#!") and any(
+                  token in first for token in (b"/bash", b" bash", b"/sh", b" sh")
+              ):
+                  found.append(str(path))
+          for item in sorted(set(found)):
+              print(item)
+          PY
+          )
+          if (( ${#scripts[@]} == 0 )); then
+            echo '::error::Expected at least one tracked shell script.'
+            exit 1
+          fi
+          for script in "${scripts[@]}"; do
+            printf 'Checking %s\n' "$script"
+            first_line=$(head -n 1 -- "$script")
+            if [[ $first_line == *'/sh'* || $first_line == *' sh'* ]] && [[ $first_line != *'bash'* ]]; then
+              sh -n -- "$script"
+            else
+              bash -n -- "$script"
+            fi
+          done
+          shellcheck -- "${scripts[@]}"
+
+  test:
+    name: Linux x86-64 check & test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      RUSTUP_TOOLCHAIN: '1.100.1'
+      RUST_BACKTRACE: '1'
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Linux sandbox dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap
+          probe_bwrap() {
+            bwrap --ro-bind / / --unshare-pid --die-with-parent --cap-drop ALL \
+              --proc /proc --dev /dev /bin/true
+          }
+          if ! probe_bwrap 2>/dev/null; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+            probe_bwrap
+          fi
+
+      - name: Install pinned Rust toolchain
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+          rustc --version
+          cargo --version
+
+      - name: Check all targets
+        run: |
+          cargo check --locked --all-targets --target-dir "$RUNNER_TEMP/target"
+
+      - name: Run test suite
+        run: |
+          cargo test --locked --target-dir "$RUNNER_TEMP/target"
