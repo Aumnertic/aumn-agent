@@ -975,7 +975,7 @@ impl Channel for TelegramChannel {
                 "timeout": self.cfg.poll_timeout_secs,
                 "allowed_updates": ["message", "callback_query"],
             });
-            let poll_fut = self.post_tg_api::<Vec<TgUpdate>>("getUpdates", &poll_payload);
+            let poll_fut = self.post_tg_api::<Vec<serde_json::Value>>("getUpdates", &poll_payload);
 
             let env = tokio::select! {
                 biased;
@@ -1004,7 +1004,9 @@ impl Channel for TelegramChannel {
             }
 
             // Preserve ordering even if a proxy delivers an unsorted batch.
-            updates.sort_unstable_by_key(|update| update.update_id);
+            updates.sort_unstable_by_key(|raw| {
+                raw.get("update_id").and_then(serde_json::Value::as_i64)
+            });
             let allowed_ids = match self.allowed_user_ids() {
                 Ok(ids) => ids,
                 Err(err) => {
@@ -1017,12 +1019,37 @@ impl Channel for TelegramChannel {
             let mut files = std::collections::BTreeMap::new();
             let mut next_offset = offset;
 
-            for upd in updates {
-                if upd.update_id < offset {
+            for raw_upd in updates {
+                let Some(upd_id) = raw_upd.get("update_id").and_then(serde_json::Value::as_i64)
+                else {
+                    warn!("skipping Telegram update missing integer update_id");
+                    continue;
+                };
+                if upd_id < offset {
                     continue;
                 }
-                let candidate_next = upd.update_id.saturating_add(1);
-                let upd_id = upd.update_id;
+                let candidate_next = upd_id.saturating_add(1);
+                let mut err_msg_opt = None;
+                let upd = match serde_json::from_value::<TgUpdate>(raw_upd) {
+                    Ok(upd) => Some(upd),
+                    Err(err) => {
+                        let mut msg = err.to_string();
+                        if let Some(tok) = self.cfg.bot_token.as_deref().filter(|t| !t.is_empty()) {
+                            msg = msg.replace(tok, "<REDACTED_BOT_TOKEN>");
+                        }
+                        err_msg_opt = Some(msg);
+                        None
+                    }
+                };
+                let Some(upd) = upd else {
+                    warn!(
+                        update_id = upd_id,
+                        error = %err_msg_opt.unwrap_or_default(),
+                        "skipping malformed Telegram update to prevent head-of-line queue deadlock"
+                    );
+                    next_offset = next_offset.max(candidate_next);
+                    continue;
+                };
                 let now = now_ms();
                 let file = upd.message.as_ref().and_then(TgMessage::attachment);
                 match self

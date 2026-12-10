@@ -39,8 +39,10 @@ pub(crate) struct TgSticker {
     pub is_animated: bool,
     #[serde(default)]
     pub is_video: bool,
-    #[serde(default, alias = "thumb")]
+    #[serde(default)]
     pub thumbnail: Option<FileRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumb: Option<FileRef>,
     #[serde(default)]
     pub emoji: Option<String>,
     #[serde(default)]
@@ -98,7 +100,7 @@ impl TgMessage {
                 });
             }
             let format = if sticker.is_animated { "tgs" } else { "webm" }.to_string();
-            if let Some(mut thumb) = sticker.thumbnail.clone() {
+            if let Some(mut thumb) = sticker.thumbnail.clone().or_else(|| sticker.thumb.clone()) {
                 if thumb.mime_type.is_none() {
                     thumb.mime_type = Some("image/webp".into());
                 }
