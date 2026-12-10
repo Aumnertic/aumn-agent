@@ -816,14 +816,17 @@ impl Channel for TelegramChannel {
 
     fn default_chat_id(&self) -> Option<String> {
         let cid = self.cfg.default_chat_id.trim();
-        if cid.is_empty() {
-            self.allowed_user_ids()
-                .ok()?
-                .first()
-                .map(|uid| uid.to_string())
-        } else {
-            Some(cid.to_string())
+        if !cid.is_empty() {
+            return Some(cid.to_string());
         }
+        if let Some(historical) = self.store.resolve_fallback_chat_id("telegram").ok().flatten() {
+            return Some(historical);
+        }
+        self.allowed_user_ids()
+            .ok()?
+            .into_iter()
+            .find(|&uid| uid > 0)
+            .map(|uid| uid.to_string())
     }
 
     async fn keep_typing(&self, chat_id: &str) -> Infallible {

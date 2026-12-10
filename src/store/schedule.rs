@@ -1626,7 +1626,8 @@ impl Store {
         let pending_sched_outboxes: Vec<String> = {
             let mut stmt = tx.prepare(
                 "SELECT delivery_id FROM outbound_deliveries
-                 WHERE status = 'pending' AND delivery_id LIKE 'outbox_sched:%'",
+                 WHERE status = 'pending'
+                   AND (delivery_id LIKE 'outbox_sched:%' OR delivery_id LIKE 'outbox_proact:%')",
             )?;
             let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
@@ -1650,6 +1651,61 @@ impl Store {
                     outbox_ev.event_id,
                     PRIORITY_OUTBOX,
                     outbox_ev.payload_json,
+                    now,
+                ],
+            )?;
+            recovered += usize::from(changed > 0);
+        }
+
+        // 5) Ensure every `'pending_selection'` or `'deferred'` proactivity_reports row has an active `proactivity_delivery` wakeup
+        let pending_proactivity = {
+            let mut stmt = tx.prepare(
+                "SELECT report_id, defer_until_ms, urgent, target_channel, target_chat_id
+                 FROM proactivity_reports
+                 WHERE delivery_status IN ('pending_selection', 'deferred')",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<i64>>(1)?,
+                    r.get::<_, i64>(2)? != 0,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                ))
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for (report_id, defer_until, urgent, ch, cid) in pending_proactivity {
+            let avail = defer_until.unwrap_or(0);
+            let deliv_ev_id = format!(
+                "{}{report_id}",
+                super::proactivity::PROACTIVITY_DELIVERY_EVENT_PREFIX
+            );
+            let prio = if urgent {
+                super::wakeup::PRIORITY_URGENT_HOOK
+            } else {
+                PRIORITY_WORKER_HANDOFF
+            };
+            let changed = tx.execute(
+                "INSERT INTO wakeup_events (
+                    event_id, source_kind, priority, channel, chat_id, coalesce_key,
+                    respect_quiet, payload_json, status, claim_token, claim_until_ms,
+                    attempts, available_at_ms, last_error, created_at_ms, updated_at_ms
+                ) VALUES (?1, 'worker_handoff', ?2, ?3, ?4, NULL, 0, ?5, 'pending', NULL, 0, 0, ?6, NULL, ?7, ?7)
+                ON CONFLICT(event_id) DO UPDATE SET
+                    status = 'pending',
+                    claim_token = NULL,
+                    claim_until_ms = 0,
+                    available_at_ms = excluded.available_at_ms,
+                    updated_at_ms = excluded.updated_at_ms
+                WHERE wakeup_events.status != 'pending'",
+                params![
+                    deliv_ev_id,
+                    prio,
+                    ch,
+                    cid,
+                    serde_json::json!({ "report_id": report_id }).to_string(),
+                    avail,
                     now,
                 ],
             )?;
@@ -2026,6 +2082,7 @@ impl Store {
         } else {
             (String::new(), messages)
         };
+        let tracked_item_for_run = tracked_item_id.clone();
         let reply = StoredChatReply {
             channel,
             chat_id,
@@ -2106,6 +2163,53 @@ impl Store {
              WHERE job_id = ?1 AND schedule_kind = 'once' AND status = 'active'",
             params![report.job_id, now],
         )?;
+
+        let meta_key = format!("sched_track_meta:{occurrence_id}");
+        let meta_raw: Option<String> = tx
+            .query_row(
+                "SELECT value_json FROM runtime_kv WHERE key = ?1",
+                [&meta_key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(item_id) = tracked_item_for_run {
+            let appended = meta_raw
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+                .and_then(|v| v.get("appended_updates").and_then(|n| n.as_u64()))
+                .unwrap_or(0) as i64;
+            if appended > 0 {
+                tx.execute(
+                    "UPDATE tracked_item_updates
+                     SET notified = 1
+                     WHERE update_id IN (
+                         SELECT update_id FROM tracked_item_updates
+                         WHERE item_id = ?1 AND notified = 0
+                         ORDER BY seq DESC LIMIT ?2
+                     )",
+                    params![item_id, appended],
+                )?;
+            }
+            let run_id = format!("sched_track_{occurrence_id}");
+            let trig = format!("cron:{}", report.job_id);
+            tx.execute(
+                "INSERT OR IGNORE INTO tracking_research_runs (
+                    run_id, item_id, trigger_kind, appended_updates, decision,
+                    reason, summary, delivery_id, delivered, created_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, 'notify', ?5, ?6, ?7, 0, ?8)",
+                params![
+                    run_id,
+                    item_id,
+                    trig,
+                    appended,
+                    reason,
+                    joined_summary,
+                    delivery_id,
+                    now,
+                ],
+            )?;
+            tx.execute("DELETE FROM runtime_kv WHERE key = ?1", [&meta_key])?;
+        }
 
         let outbox_ev = NewWakeupEvent::outbox_delivery(&delivery_id, Some(0));
         tx.execute(
@@ -2211,6 +2315,49 @@ impl Store {
                  WHERE job_id = ?1 AND schedule_kind = 'once' AND status = 'active'",
                 params![report.job_id, now],
             )?;
+        }
+        let linked_item: Option<String> = tx
+            .query_row(
+                "SELECT tracked_item_id FROM scheduled_jobs WHERE job_id = ?1",
+                [&report.job_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten();
+        let meta_key = format!("sched_track_meta:{occurrence_id}");
+        if let Some(item_id) = linked_item {
+            let meta_raw: Option<String> = tx
+                .query_row(
+                    "SELECT value_json FROM runtime_kv WHERE key = ?1",
+                    [&meta_key],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let appended = meta_raw
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+                .and_then(|v| v.get("appended_updates").and_then(|n| n.as_u64()))
+                .unwrap_or(0) as i64;
+            let run_id = format!("sched_track_{occurrence_id}");
+            let trig = format!("cron:{}", report.job_id);
+            let run_decision = if aborted { "inactive_abort" } else { "skip" };
+            tx.execute(
+                "INSERT OR IGNORE INTO tracking_research_runs (
+                    run_id, item_id, trigger_kind, appended_updates, decision,
+                    reason, summary, delivery_id, delivered, created_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, 0, ?8)",
+                params![
+                    run_id,
+                    item_id,
+                    trig,
+                    appended,
+                    run_decision,
+                    reason,
+                    report.report_markdown,
+                    now,
+                ],
+            )?;
+            tx.execute("DELETE FROM runtime_kv WHERE key = ?1", [&meta_key])?;
         }
         tx.commit()?;
         Ok(())

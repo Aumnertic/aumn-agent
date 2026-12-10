@@ -162,8 +162,17 @@ impl Scheduler {
                 .await?;
             }
         }
+        if let Err(err) =
+            crate::proactive_research::enqueue_proactive_research_if_due(&self.cfg, &self.store, now)
+        {
+            warn!(%err, "proactive research heartbeat enqueue failed");
+        }
         self.check_daily_briefings().await?;
         Ok(())
+    }
+
+    pub fn enqueue_proactive_research_at(&self, now_ms: i64) -> Result<bool> {
+        crate::proactive_research::enqueue_proactive_research_if_due(&self.cfg, &self.store, now_ms)
     }
 
     pub async fn check_due_reminders(&self, current_ms: i64) -> Result<usize> {
@@ -391,6 +400,16 @@ impl Scheduler {
                     d.conversation_title.as_deref().unwrap_or("未知会话"),
                     d.summary
                 ));
+            }
+        }
+
+        if let Ok(deferred_notes) = self.store.consume_briefing_deferred_reports(now)
+            && !deferred_notes.is_empty()
+        {
+            context_doc.push_str("\n## 已延迟折叠至本次简报的主动跟进事项\n");
+            for note in deferred_notes {
+                context_doc.push_str(&note);
+                context_doc.push('\n');
             }
         }
 

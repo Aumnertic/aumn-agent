@@ -1284,6 +1284,164 @@ impl ModelRegistry {
         }
     }
 
+    pub fn research_reasoning(&self) -> Option<Reasoning> {
+        self.cfg
+            .models
+            .research
+            .reasoning_effort
+            .as_deref()
+            .and_then(|effort| {
+                let parsed = parse_reasoning_effort(effort);
+                if parsed.is_none() {
+                    warn!("unrecognized models.research.reasoning_effort, using provider default");
+                }
+                parsed
+            })
+    }
+
+    pub fn research_route_label(&self) -> String {
+        let res = &self.cfg.models.research;
+        if res.is_inherit() {
+            let worker_kind = classify_provider(&self.cfg.models.worker.provider);
+            let worker_ready = (worker_kind != ProviderKind::CodexOAuth
+                || self.codex_auth.credentials_configured())
+                && self.worker_model().is_ok();
+            if worker_ready {
+                let model = if res.model.trim().is_empty() {
+                    self.cfg.models.worker.model.as_str()
+                } else {
+                    res.model.trim()
+                };
+                format!("inherit(worker: {} / {model})", self.cfg.models.worker.provider)
+            } else {
+                let model = if res.model.trim().is_empty() {
+                    self.cfg.models.main.model.as_str()
+                } else {
+                    res.model.trim()
+                };
+                format!("inherit(main: {} / {model})", self.cfg.models.main.provider)
+            }
+        } else {
+            let model = if res.model.trim().is_empty() {
+                match classify_provider(&res.provider) {
+                    ProviderKind::CodexOAuth => "gpt-6.2-sol",
+                    ProviderKind::Gemini => "gemini-3.8-flash",
+                    ProviderKind::DeepSeek => "deepseek-chat",
+                    _ => "(default)",
+                }
+            } else {
+                res.model.trim()
+            };
+            format!("{} / {model}", res.provider.trim())
+        }
+    }
+
+    pub fn is_research_model_ready(&self) -> bool {
+        let res = &self.cfg.models.research;
+        if !res.is_inherit() && classify_provider(&res.provider) == ProviderKind::CodexOAuth {
+            return self.codex_auth.credentials_configured() && self.research_model().is_ok();
+        }
+        self.research_model().is_ok()
+    }
+
+    pub fn research_model(&self) -> Result<DynModel<Completion>> {
+        let res = &self.cfg.models.research;
+        let (gemini_key, gemini_base) = self.inherited_gemini_main_route();
+        let env_res_key = std::env::var("AUMN_RESEARCH_API_KEY")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+
+        if res.is_inherit() {
+            let worker_kind = classify_provider(&self.cfg.models.worker.provider);
+            let custom_model = res.model.trim();
+            if worker_kind != ProviderKind::CodexOAuth || self.codex_auth.credentials_configured() {
+                let candidate = if custom_model.is_empty() {
+                    self.worker_model()
+                } else {
+                    match worker_kind {
+                        ProviderKind::Gemini => {
+                            self.build_ai_studio_gemini(gemini_key, gemini_base, custom_model)
+                        }
+                        ProviderKind::CodexOAuth => self.build_codex_oauth(custom_model),
+                        ProviderKind::DeepSeek => self.build_deepseek(None, "", custom_model),
+                        ProviderKind::OpenAi => self.build_openai_chat(None, "", custom_model),
+                        ProviderKind::Disabled | ProviderKind::Unknown => {
+                            Err(anyhow!("unknown models.worker.provider"))
+                        }
+                    }
+                };
+                if let Ok(model) = candidate {
+                    return Ok(model);
+                }
+            }
+            if let Ok(main) = self.main_model() {
+                return Ok(main);
+            }
+            if let Some(Ok(fb)) = self.main_fallback_model() {
+                return Ok(fb);
+            }
+            return self.main_model();
+        }
+
+        let explicit_key = res
+            .api_key
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or(env_res_key.as_deref());
+        let explicit_base = res.api_base_url.trim();
+        match classify_provider(&res.provider) {
+            ProviderKind::CodexOAuth => {
+                ensure!(
+                    self.codex_auth.credentials_configured(),
+                    "missing Codex OAuth credentials for models.research (run `aumn-agent auth login`)"
+                );
+                let model = if res.model.trim().is_empty() {
+                    if self.cfg.models.worker.model.trim().is_empty() {
+                        "gpt-6.2-sol"
+                    } else {
+                        self.cfg.models.worker.model.trim()
+                    }
+                } else {
+                    res.model.trim()
+                };
+                self.build_codex_oauth(model)
+            }
+            ProviderKind::Gemini => {
+                let key = explicit_key.or(gemini_key);
+                let base = if explicit_base.is_empty() {
+                    gemini_base
+                } else {
+                    explicit_base
+                };
+                let model = if res.model.trim().is_empty() {
+                    if classify_provider(&self.cfg.models.main.provider) == ProviderKind::Gemini
+                        && !self.cfg.models.main.model.trim().is_empty()
+                    {
+                        self.cfg.models.main.model.trim()
+                    } else {
+                        "gemini-3.8-flash"
+                    }
+                } else {
+                    res.model.trim()
+                };
+                self.build_ai_studio_gemini(key, base, model)
+            }
+            ProviderKind::DeepSeek => {
+                let model = if res.model.trim().is_empty() {
+                    "deepseek-chat"
+                } else {
+                    res.model.trim()
+                };
+                self.build_deepseek(explicit_key, explicit_base, model)
+            }
+            ProviderKind::OpenAi => {
+                self.build_openai_chat(explicit_key, explicit_base, res.model.trim())
+            }
+            ProviderKind::Disabled => Err(anyhow!("models.research is disabled")),
+            ProviderKind::Unknown => Err(anyhow!("unknown models.research.provider")),
+        }
+    }
+
     fn route_model(&self, route: &ModelRouteConfig) -> Result<DynModel<Completion>> {
         match classify_provider(&route.provider) {
             ProviderKind::CodexOAuth => {

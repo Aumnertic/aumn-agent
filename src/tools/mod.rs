@@ -3,6 +3,7 @@ use std::sync::Arc;
 pub mod advisor;
 pub use advisor::{AskAdvisorArgs, AskAdvisorTool};
 pub(crate) mod approval;
+pub use approval::is_destructive_or_high_risk;
 pub mod browser;
 pub use browser::{BrowserTool, BrowserToolArgs};
 mod cal;

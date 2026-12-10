@@ -18,6 +18,7 @@ pub const CANONICAL_SECRET_KEYS: &[(&str, &str)] = &[
     ("TAVILY_API_KEY", "Tavily 联网检索 API 密钥"),
     ("AUMN_MAIN_FALLBACK_API_KEY", "主模型备用路由专用 API 密钥"),
     ("AUMN_ADVISOR_API_KEY", "顾问模型 (ask_advisor) 专用 API 密钥"),
+    ("AUMN_RESEARCH_API_KEY", "主动研究 Agent (models.research) 专用 API 密钥"),
     (
         "CHATGPT_ACCESS_TOKEN",
         "ChatGPT / Codex 订阅 Access Token（可选覆盖）",

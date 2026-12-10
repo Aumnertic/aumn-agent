@@ -1685,7 +1685,7 @@ async fn v04_main_agent_foreground_pty_review_approval_and_config_doctor() -> Re
                             "name": "pty",
                             "args": {
                                 "action": "spawn",
-                                "command": "echo SHOULD_NEVER_RUN",
+                                "command": "rm -rf ./danger_tmp && echo SHOULD_NEVER_RUN",
                                 "wait_ms": 500
                             }
                         }

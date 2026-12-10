@@ -270,6 +270,24 @@ impl MainAgent {
         self.subagents.memory()
     }
 
+    pub(crate) fn mcp_ref(&self) -> &crate::mcp::McpManager {
+        self.subagents.mcp()
+    }
+
+    pub(crate) fn resolve_default_proactive_destination(&self) -> (Option<String>, Option<String>) {
+        if !self.channels.any_enabled() {
+            return (None, None);
+        }
+        let primary = self.channels.primary();
+        if !primary.is_enabled() {
+            return (None, None);
+        }
+        (
+            Some(primary.name().to_string()),
+            primary.default_chat_id(),
+        )
+    }
+
     pub(crate) fn channels_ref(&self) -> &ChannelRegistry {
         &self.channels
     }
@@ -1152,7 +1170,9 @@ impl MainAgent {
                         .await?;
                     self.store.finish_briefing_delivery(id, receipt)?;
                 } else {
-                    if id.starts_with(OUTBOX_SCHED_PREFIX) {
+                    if id.starts_with(OUTBOX_SCHED_PREFIX)
+                        || id.starts_with(crate::store::proactivity::OUTBOX_PROACTIVITY_PREFIX)
+                    {
                         if let Some(item_id) = reply.tracked_item_id.as_deref()
                             && !self.store.is_tracked_item_active(item_id)?
                         {
@@ -1170,6 +1190,7 @@ impl MainAgent {
                             ch.send_proactive_outbox_texts(&self.store, &chat_id, &texts, id)
                                 .await?;
                         }
+                        self.store.mark_tracking_research_delivered(id)?;
                     } else if id.starts_with(cron::OUTBOX_PREFIX) {
                         if let Some(item_id) = reply.tracked_item_id.as_deref()
                             && !self.store.is_tracked_item_active(item_id)?
@@ -1325,6 +1346,41 @@ impl MainAgent {
             && let Ok(Some(hook)) = self.store.get_hook(&payload.hook_name)
             && !hook.enabled
         {
+            return Ok(());
+        }
+        if !payload.is_circuit_breaker_alert && !urgent {
+            let report_id = if payload.run_id.trim().is_empty() {
+                format!("hook_handoff_{}", uuid::Uuid::now_v7().simple())
+            } else {
+                format!("hook_handoff_{}", payload.run_id.trim())
+            };
+            let proposals_json =
+                serde_json::to_string(&payload.created_proposals).unwrap_or_else(|_| "[]".into());
+            self.store.submit_proactivity_report(
+                &crate::store::NewProactivityReport {
+                    report_id: report_id.clone(),
+                    source_kind: "hook_handoff".into(),
+                    trigger_kind: format!("hook:{}", payload.hook_name),
+                    tracked_item_id: None,
+                    goal_id: None,
+                    title: format!("Hook `{}` 核查线索", payload.hook_name),
+                    report_markdown: payload.summary.clone(),
+                    artifacts_json: "[]".into(),
+                    proposals_json,
+                    appended_updates: 0,
+                    urgent: false,
+                    target_channel: channel.map(str::to_owned),
+                    target_chat_id: chat_id.map(str::to_owned),
+                },
+                false,
+                now_ms(),
+            )?;
+            self.deliver_proactivity_report(&report_id).await?;
+            if !payload.run_id.is_empty() {
+                let _ = self
+                    .store
+                    .update_hook_run_worker_outcome(&payload.run_id, "handed_off");
+            }
             return Ok(());
         }
         let ch = self.channels.resolve(channel);

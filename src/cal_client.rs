@@ -1078,174 +1078,17 @@ impl CalClient {
         }
     }
 
-    /// Best-effort inbound incremental pull of `tracked_items` and `tracked_updates` modified in
-    /// the `aumn-cal` Web UI / CLI / MCP since our last cursor (`cal_tracking_sync_cursor_ms`).
-    pub async fn pull_cal_tracking_best_effort(&self, store: &crate::store::Store) {
-        const CURSOR_KEY: &str = "cal_tracking_sync_cursor_ms";
-        let since: i64 = store
-            .get_kv(CURSOR_KEY)
-            .ok()
-            .flatten()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
-        let path = format!("/v1/sync?updated_since_ms={since}");
-        let Ok(Ok(val)) =
-            tokio::time::timeout(Duration::from_secs(3), self.call_json(Method::GET, &path, None))
-                .await
-        else {
+    /// One-way authoritative reconciliation from `aumn-agent` to `aumn-cal` read-only board.
+    /// `aumn-agent` is the sole editing & orchestration entrypoint for Goal and Tracking;
+    /// `aumn-cal` Web UI acts strictly as a read-only visual projection.
+    pub async fn reconcile_tracked_items_to_cal_best_effort(&self, store: &crate::store::Store) {
+        let Ok(items) = store.list_tracked_items(None, None, 200) else {
             return;
         };
-        let (Some(raw_items), Some(raw_updates)) = (
-            val.get("tracked_items").and_then(Value::as_array),
-            val.get("tracked_updates").and_then(Value::as_array),
-        ) else {
-            return;
-        };
-        let Ok(items) =
-            serde_json::from_value::<Vec<CalTrackedItem>>(Value::Array(raw_items.clone()))
-        else {
-            return;
-        };
-        let Ok(mut updates) =
-            serde_json::from_value::<Vec<CalTrackedUpdate>>(Value::Array(raw_updates.clone()))
-        else {
-            return;
-        };
-
-        let mut items_with_updates: std::collections::HashSet<String> =
-            updates.iter().map(|u| u.item_id.clone()).collect();
-
-        for ci in &items {
-            let mapped_status = match ci.status.as_str() {
-                "completed" | "cancelled" => "completed",
-                _ => "active",
-            };
-            let is_paused = ci.status == "paused";
-            let desired_refs = merge_cal_goal_into_refs(&ci.refs, ci.goal_id.as_deref());
-
-            match store.get_tracked_item(&ci.id) {
-                Ok(None) if ci.status != "cancelled" => {
-                    if !items_with_updates.contains(&ci.id) {
-                        let detail_path =
-                            format!("/v1/tracking/{}?limit=50", url_encode(&ci.id));
-                        if let Ok(Ok(detail_val)) = tokio::time::timeout(
-                            Duration::from_secs(2),
-                            self.call_json(Method::GET, &detail_path, None),
-                        )
-                        .await
-                            && let Some(arr) = detail_val.get("updates").and_then(Value::as_array)
-                            && let Ok(fetched) = serde_json::from_value::<Vec<CalTrackedUpdate>>(
-                                Value::Array(arr.clone()),
-                            )
-                            && !fetched.is_empty()
-                        {
-                            items_with_updates.insert(ci.id.clone());
-                            updates.extend(fetched);
-                        }
-                    }
-                    let init_state = if items_with_updates.contains(&ci.id) {
-                        String::new()
-                    } else {
-                        ci.current_state.clone()
-                    };
-                    if store
-                        .create_tracked_item(&crate::store::NewTrackedItem {
-                            item_id: ci.id.clone(),
-                            title: ci.title.clone(),
-                            background: ci.background.clone(),
-                            initial_state: init_state,
-                            initial_update_title: Some("初始状态".into()),
-                            initial_description: None,
-                            effective_at_ms: ci.last_effective_at_ms,
-                            cal_event_id: ci.event_id.clone(),
-                            cal_todo_id: ci.todo_id.clone(),
-                            refs: desired_refs,
-                            origin_channel: None,
-                            origin_chat_id: None,
-                            source_kind: Some("cal".into()),
-                            source_event_id: None,
-                            source_ref: None,
-                        })
-                        .is_ok()
-                    {
-                        if is_paused {
-                            let _ = store.set_tracked_item_cal_paused(&ci.id, true);
-                        } else if mapped_status == "completed" {
-                            let _ = store.set_tracked_item_status(
-                                &ci.id,
-                                "completed",
-                                ci.status_reason.as_deref(),
-                            );
-                        }
-                    }
-                }
-                Ok(Some(local)) if since > 0 || ci.updated_at_ms >= local.updated_at_ms => {
-                    let cur_paused = store.is_tracked_item_cal_paused(&ci.id).unwrap_or(false);
-                    let meta_changed = local.title != ci.title
-                        || local.background != ci.background
-                        || local.cal_event_id != ci.event_id
-                        || local.cal_todo_id != ci.todo_id
-                        || local.refs != desired_refs;
-                    if meta_changed {
-                        let _ = store.update_tracked_item_metadata(
-                            &ci.id,
-                            Some(&ci.title),
-                            Some(&ci.background),
-                            Some(ci.event_id.as_deref().unwrap_or("")),
-                            Some(ci.todo_id.as_deref().unwrap_or("")),
-                            Some(&desired_refs),
-                        );
-                    }
-                    let status_changed = local.status != mapped_status
-                        || (mapped_status == "completed"
-                            && local.status_reason != ci.status_reason);
-                    if status_changed {
-                        let _ = store.set_tracked_item_status(
-                            &ci.id,
-                            mapped_status,
-                            ci.status_reason.as_deref(),
-                        );
-                    }
-                    if cur_paused != is_paused {
-                        let _ = store.set_tracked_item_cal_paused(&ci.id, is_paused);
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        updates.sort_by(|a, b| {
-            a.effective_at_ms
-                .cmp(&b.effective_at_ms)
-                .then_with(|| a.seq.cmp(&b.seq))
-        });
-        for upd in &updates {
-            if store.get_tracked_item(&upd.item_id).ok().flatten().is_none() {
-                continue;
-            }
-            let _ = store.append_tracked_item_update(&crate::store::NewTrackedItemUpdate {
-                update_id: Some(upd.id.clone()),
-                item_id: upd.item_id.clone(),
-                title: if upd.title.trim().is_empty() {
-                    "进展同步".into()
-                } else {
-                    upd.title.clone()
-                },
-                current_state: upd.current_state.clone(),
-                description: upd.description.clone(),
-                effective_at_ms: Some(upd.effective_at_ms),
-                source_kind: upd.source_kind.clone(),
-                source_event_id: upd.source_event_id.clone(),
-                source_ref: upd.source_ref.clone(),
-                notified: upd.notified,
-                require_active: false,
-            });
-        }
-
-        if let Some(next_cursor) = val.get("cursor_ms").and_then(Value::as_i64)
-            && next_cursor > since
-        {
-            let _ = store.set_kv(CURSOR_KEY, &next_cursor.to_string());
+        for item in items {
+            let gid = extract_goal_id_from_refs(&item.refs).map(str::to_owned);
+            self.mirror_tracked_item_best_effort(store, &item.item_id, gid.as_deref())
+                .await;
         }
     }
 
@@ -1320,17 +1163,4 @@ pub(crate) fn extract_goal_id_from_refs(refs: &[String]) -> Option<&str> {
         .find_map(|r| r.trim().strip_prefix("goal:"))
         .map(str::trim)
         .filter(|s| !s.is_empty())
-}
-
-fn merge_cal_goal_into_refs(cal_refs: &[String], cal_goal_id: Option<&str>) -> Vec<String> {
-    let mut merged: Vec<String> = cal_refs
-        .iter()
-        .map(|r| r.trim())
-        .filter(|r| !r.is_empty() && !r.starts_with("goal:"))
-        .map(str::to_owned)
-        .collect();
-    if let Some(gid) = cal_goal_id.map(str::trim).filter(|s| !s.is_empty()) {
-        merged.push(format!("goal:{gid}"));
-    }
-    merged
 }

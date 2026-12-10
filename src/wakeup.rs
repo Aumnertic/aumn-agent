@@ -464,6 +464,34 @@ impl WakeupDispatcher {
                             .ok()
                             .flatten()
                     })
+                } else if record
+                    .event_id
+                    .starts_with(crate::store::PROACTIVITY_DELIVERY_EVENT_PREFIX)
+                {
+                    let rep_id = serde_json::from_str::<serde_json::Value>(&record.payload_json)
+                        .ok()
+                        .and_then(|v| {
+                            v.get("report_id")
+                                .and_then(|id| id.as_str())
+                                .map(str::to_owned)
+                        })
+                        .or_else(|| {
+                            record
+                                .event_id
+                                .strip_prefix(crate::store::PROACTIVITY_DELIVERY_EVENT_PREFIX)
+                                .map(str::to_owned)
+                        });
+                    rep_id.and_then(|rid| {
+                        self.store
+                            .proactivity_report_defer_until(&rid)
+                            .ok()
+                            .flatten()
+                    })
+                } else if let Some(run_id) = record.event_id.strip_prefix("handoff:") {
+                    self.store
+                        .proactivity_report_defer_until(&format!("hook_handoff_{run_id}"))
+                        .ok()
+                        .flatten()
                 } else {
                     None
                 };
@@ -584,6 +612,27 @@ impl WakeupDispatcher {
             "worker_handoff"
                 if record
                     .event_id
+                    .starts_with(crate::store::PROACTIVITY_DELIVERY_EVENT_PREFIX) =>
+            {
+                let report_id = serde_json::from_str::<serde_json::Value>(&record.payload_json)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("report_id")
+                            .and_then(|id| id.as_str())
+                            .map(str::to_owned)
+                    })
+                    .or_else(|| {
+                        record
+                            .event_id
+                            .strip_prefix(crate::store::PROACTIVITY_DELIVERY_EVENT_PREFIX)
+                            .map(str::to_owned)
+                    })
+                    .ok_or_else(|| anyhow::anyhow!("proactivity_delivery missing report_id"))?;
+                self.main_agent.deliver_proactivity_report(&report_id).await
+            }
+            "worker_handoff"
+                if record
+                    .event_id
                     .starts_with(crate::store::JOB_DELIVERY_EVENT_PREFIX) =>
             {
                 let occ_id = serde_json::from_str::<serde_json::Value>(&record.payload_json)
@@ -671,6 +720,19 @@ impl WakeupDispatcher {
                         .await?;
                 }
                 Ok(())
+            }
+            "timer_task"
+                if record
+                    .event_id
+                    .starts_with(crate::store::PROACTIVE_RESEARCH_EVENT_PREFIX) =>
+            {
+                crate::proactive_research::execute_proactive_research_wakeup(
+                    &self.cfg,
+                    &self.store,
+                    &self.main_agent,
+                    record,
+                )
+                .await
             }
             "timer_task" if record.event_id.starts_with(crate::tracking::RESEARCH_EVENT_PREFIX) => {
                 crate::tracking::execute_tracking_research_wakeup(

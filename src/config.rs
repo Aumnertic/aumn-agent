@@ -37,6 +37,7 @@ pub struct AgentConfig {
     pub workspace: WorkspaceToolsConfig,
     pub hooks: HooksConfig,
     pub tracking: TrackingConfig,
+    pub research: ProactiveResearchConfig,
     pub tavily: TavilyConfig,
     pub browser: BrowserConfig,
 }
@@ -63,6 +64,7 @@ impl Default for AgentConfig {
             workspace: WorkspaceToolsConfig::default(),
             hooks: HooksConfig::default(),
             tracking: TrackingConfig::default(),
+            research: ProactiveResearchConfig::default(),
             tavily: TavilyConfig::default(),
             browser: BrowserConfig::default(),
         }
@@ -97,6 +99,40 @@ impl Default for TrackingConfig {
             default_strategy: TrackingCheckStrategy::default(),
             debounce_ms: 3_000,
             max_coalesce_ms: 15_000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProactiveResearchConfig {
+    pub enabled: bool,
+    pub interval_secs: u64,
+    pub respect_quiet_hours: bool,
+    pub base_cooldown_secs: u64,
+    pub max_cooldown_secs: u64,
+    pub max_daily_runs: usize,
+    pub max_daily_runs_per_item: usize,
+    pub include_cal_goals: bool,
+    pub auto_schedule_followup: bool,
+    pub default_bind_tracking: bool,
+    pub prompt_file: String,
+}
+
+impl Default for ProactiveResearchConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            interval_secs: 900,
+            respect_quiet_hours: true,
+            base_cooldown_secs: 1_800,
+            max_cooldown_secs: 21_600,
+            max_daily_runs: 24,
+            max_daily_runs_per_item: 6,
+            include_cal_goals: true,
+            auto_schedule_followup: true,
+            default_bind_tracking: true,
+            prompt_file: "proactive_research.md".to_string(),
         }
     }
 }
@@ -469,6 +505,7 @@ pub struct ModelsConfig {
     pub aliases: BTreeMap<String, ModelRouteConfig>,
     pub worker: WorkerModelConfig,
     pub patrol: PatrolModelConfig,
+    pub research: ResearchModelConfig,
     pub acp_coder: AcpCoderConfig,
 }
 
@@ -481,6 +518,7 @@ struct RawModelsConfig {
     aliases: BTreeMap<String, ModelRouteConfig>,
     worker: WorkerModelConfig,
     patrol: PatrolModelConfig,
+    research: ResearchModelConfig,
     acp_coder: AcpCoderConfig,
 }
 
@@ -495,6 +533,7 @@ impl From<RawModelsConfig> for ModelsConfig {
             aliases: raw.aliases,
             worker: raw.worker,
             patrol: raw.patrol,
+            research: raw.research,
             acp_coder: raw.acp_coder,
         }
     }
@@ -724,6 +763,48 @@ impl Default for PatrolModelConfig {
             model: "gpt-6.2-sol".to_string(),
             max_tool_turns: 4,
         }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ResearchModelConfig {
+    pub provider: String,
+    pub model: String,
+    pub api_base_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
+    pub temperature: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+    pub max_tool_turns: usize,
+}
+
+impl Default for ResearchModelConfig {
+    fn default() -> Self {
+        Self {
+            provider: "inherit".to_string(),
+            model: String::new(),
+            api_base_url: String::new(),
+            api_key: None,
+            temperature: 0.3,
+            reasoning_effort: None,
+            max_tool_turns: 8,
+        }
+    }
+}
+
+impl ResearchModelConfig {
+    pub fn is_inherit(&self) -> bool {
+        let p = self.provider.trim();
+        p.is_empty() || p.eq_ignore_ascii_case("inherit") || p.eq_ignore_ascii_case("auto")
+    }
+
+    pub fn is_disabled(&self) -> bool {
+        let p = self.provider.trim();
+        p.eq_ignore_ascii_case("disabled")
+            || p.eq_ignore_ascii_case("none")
+            || p.eq_ignore_ascii_case("off")
     }
 }
 
@@ -1367,6 +1448,86 @@ impl AgentConfig {
             .and_then(parse_env_bool)
         {
             self.workspace.pty_enabled = pty_enabled;
+        }
+        if let Some(res_enabled) = lookup("AUMN_RESEARCH_ENABLED")
+            .as_deref()
+            .and_then(parse_env_bool)
+        {
+            self.research.enabled = res_enabled;
+        }
+        if let Some(res_provider) = env_nonempty("AUMN_RESEARCH_PROVIDER") {
+            self.models.research.provider = res_provider;
+        }
+        if let Some(res_model) = env_nonempty("AUMN_RESEARCH_MODEL") {
+            self.models.research.model = res_model;
+        }
+        if let Some(res_base) = env_nonempty("AUMN_RESEARCH_BASE_URL") {
+            self.models.research.api_base_url = res_base;
+        }
+        if let Some(res_key) = lookup("AUMN_RESEARCH_API_KEY").filter(|s| !s.trim().is_empty()) {
+            self.models.research.api_key = Some(res_key);
+        }
+        if !self.models.research.is_inherit() {
+            match classify_provider(&self.models.research.provider) {
+                ProviderKind::Gemini => {
+                    if self
+                        .models
+                        .research
+                        .api_key
+                        .as_deref()
+                        .is_none_or(|k| k.trim().is_empty())
+                        && let Some(key) = lookup("GEMINI_API_KEY")
+                            .or_else(|| lookup("GOOGLE_API_KEY"))
+                            .filter(|k| !k.trim().is_empty())
+                    {
+                        self.models.research.api_key = Some(key);
+                    }
+                    if self.models.research.api_base_url.trim().is_empty()
+                        && let Some(base) =
+                            lookup("GEMINI_BASE_URL").filter(|b| !b.trim().is_empty())
+                    {
+                        self.models.research.api_base_url = base;
+                    }
+                }
+                ProviderKind::DeepSeek => {
+                    if self
+                        .models
+                        .research
+                        .api_key
+                        .as_deref()
+                        .is_none_or(|k| k.trim().is_empty())
+                        && let Some(key) =
+                            lookup("DEEPSEEK_API_KEY").filter(|k| !k.trim().is_empty())
+                    {
+                        self.models.research.api_key = Some(key);
+                    }
+                    if self.models.research.api_base_url.trim().is_empty()
+                        && let Some(base) =
+                            lookup("DEEPSEEK_BASE_URL").filter(|b| !b.trim().is_empty())
+                    {
+                        self.models.research.api_base_url = base;
+                    }
+                }
+                ProviderKind::OpenAi => {
+                    if self
+                        .models
+                        .research
+                        .api_key
+                        .as_deref()
+                        .is_none_or(|k| k.trim().is_empty())
+                        && let Some(key) = lookup("OPENAI_API_KEY").filter(|k| !k.trim().is_empty())
+                    {
+                        self.models.research.api_key = Some(key);
+                    }
+                    if self.models.research.api_base_url.trim().is_empty()
+                        && let Some(base) =
+                            lookup("OPENAI_BASE_URL").filter(|b| !b.trim().is_empty())
+                    {
+                        self.models.research.api_base_url = base;
+                    }
+                }
+                _ => {}
+            }
         }
     }
 

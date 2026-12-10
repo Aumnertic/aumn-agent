@@ -46,7 +46,7 @@ impl MainAgent {
                     && self.store.is_outbox_pending(did)?
                 {
                     self.store
-                        .enqueue_wakeup_event(&NewWakeupEvent::outbox_delivery(did, None))?;
+                        .enqueue_wakeup_event(&NewWakeupEvent::outbox_delivery(did, Some(0)))?;
                 }
                 return Ok(());
             }
@@ -66,7 +66,7 @@ impl MainAgent {
                 candidate_context.push_str("\n\n【本周期累积待复查线索】\n");
                 candidate_context.push_str(&drained_clues.join("\n---\n"));
             }
-            let outcome = crate::tracking::run_tracking_research_with_worker_target(
+            let staged = crate::tracking::stage_tracking_research_with_worker(
                 &self.cfg,
                 &self.store,
                 &self.models,
@@ -82,11 +82,55 @@ impl MainAgent {
                 Some(&task.task_id),
             )
             .await?;
-            if let Some(did) = &outcome.delivery_id
-                && self.store.is_outbox_pending(did)?
-            {
-                self.store
-                    .enqueue_wakeup_event(&NewWakeupEvent::outbox_delivery(did, None))?;
+            match staged {
+                crate::tracking::StagedTrackingWorkerOutcome::InactiveAbort(_) => {}
+                crate::tracking::StagedTrackingWorkerOutcome::Staged {
+                    appended_updates,
+                    should_notify_hint,
+                    summary,
+                    candidate_markdown,
+                    target_channel,
+                    target_chat_id,
+                    item_title,
+                    ..
+                } => {
+                    if appended_updates == 0 && !should_notify_hint && summary.trim().is_empty() {
+                        self.store.record_tracking_research_run(
+                            &crate::store::TrackingResearchRun {
+                                run_id,
+                                item_id: item_id.to_owned(),
+                                trigger_kind: format!("cron:{}", task.task_id),
+                                appended_updates: 0,
+                                decision: "skip".into(),
+                                reason: "无新增有效进展（或重复事件已去重）".into(),
+                                summary: String::new(),
+                                delivery_id: None,
+                                delivered: false,
+                                created_at_ms: crate::store::now_ms(),
+                            },
+                        )?;
+                    } else {
+                        self.store.submit_proactivity_report(
+                            &crate::store::NewProactivityReport {
+                                report_id: run_id,
+                                source_kind: "tracking_research".into(),
+                                trigger_kind: format!("cron:{}", task.task_id),
+                                tracked_item_id: Some(item_id.to_owned()),
+                                goal_id: None,
+                                title: format!("定时跟踪复查：{item_title}"),
+                                report_markdown: candidate_markdown,
+                                artifacts_json: "[]".into(),
+                                proposals_json: "[]".into(),
+                                appended_updates,
+                                urgent: false,
+                                target_channel,
+                                target_chat_id,
+                            },
+                            true,
+                            crate::store::now_ms(),
+                        )?;
+                    }
+                }
             }
             return Ok(());
         }
@@ -196,7 +240,7 @@ impl MainAgent {
         }
         if self.store.is_outbox_pending(&delivery_id)? {
             self.store
-                .enqueue_wakeup_event(&NewWakeupEvent::outbox_delivery(&delivery_id, None))?;
+                .enqueue_wakeup_event(&NewWakeupEvent::outbox_delivery(&delivery_id, Some(0)))?;
         }
         Ok(())
     }

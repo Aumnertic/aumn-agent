@@ -1,7 +1,7 @@
 use super::*;
 use aumn_agent::config::ModelRouteConfig;
 
-pub(super) const SIDE_EFFECT: &str = "printf stamp >> writes.txt";
+pub(super) const SIDE_EFFECT: &str = "rm -f writes.tmp && printf stamp >> writes.txt";
 pub(super) const TIMEOUT_EFFECT: &str = "printf stamp >> writes.txt && sleep 10";
 pub(super) const READ_STATE: &str = "cat fixture-state.txt 2>/dev/null || printf initial-state";
 

@@ -120,9 +120,14 @@ impl WorkspacePolicy {
             "briefing.md",
             "memory_archivist.md",
             "patrol.md",
+            "proactive_research.md",
             "worker_calendar.md",
         ] {
             private_paths.push(expand_tilde(&cfg.prompts_dir).join(prompt));
+        }
+        let custom_research_prompt = cfg.research.prompt_file.trim();
+        if !custom_research_prompt.is_empty() {
+            private_paths.push(expand_tilde(&cfg.prompts_dir).join(custom_research_prompt));
         }
         for suffix in ["-wal", "-shm", "-journal"] {
             let mut path = db.as_os_str().to_owned();

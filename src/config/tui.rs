@@ -27,11 +27,11 @@ const CATEGORIES: &[(&str, &str)] = &[
     ("⚡ 快速配置向导", "6 步引导完成身份、主备/顾问模型、通道与外部服务配置"),
     ("基础与身份", "时区、数据库/提示词路径、主人称呼、提及与紧急唤醒词"),
     ("主模型、备用与顾问", "models.main、故障备用 main_fallback、顾问 advisor 与模型别名"),
-    ("后台与编码子代理", "models.worker、巡检 patrol 模型、acp_coder 后端与沙箱策略"),
+    ("后台与编码子代理", "models.worker、巡检 patrol、主动研究 research 模型与 acp_coder"),
     ("消息通道 (Telegram / OneBot)", "Telegram Bot / 白名单与 OneBot v11 通道设置"),
     ("密钥保险箱 (secrets.env)", "集中管理 0600 secrets.env 环境变量密钥与自定义凭据"),
     ("外部服务与检索浏览器", "aumn-hub、aumn-cal、Tavily 联网检索与 ego-browser"),
-    ("巡检、调度与长期跟进", "心跳巡检、晨晚简报、定时任务 cron_tasks、长期跟进与 Hooks"),
+    ("巡检、调度与长期跟进", "心跳巡检、主动研究、晨晚简报、定时任务、长期跟进与 Hooks"),
     ("记忆、技能与工作区安全", "Git 记忆库、Skills 目录、前台访问模式 main_mode 与只读审查"),
     ("MCP 外部工具服务", "mcp/config.toml 开关、暴露/审批策略与 stdio / HTTP 服务列表"),
 ];
@@ -1492,6 +1492,15 @@ const PROVIDER_OPTIONS_WITH_DISABLED: &[(&str, &str)] = &[
     ("disabled", "禁用此路由"),
 ];
 
+const RESEARCH_PROVIDER_OPTIONS: &[(&str, &str)] = &[
+    ("inherit", "平滑继承已有模型（worker -> main -> main_fallback）"),
+    ("gemini", "Google AI Studio Gemini"),
+    ("codex_oauth", "ChatGPT / Codex 订阅 OAuth"),
+    ("deepseek", "DeepSeek 官方接口"),
+    ("openai", "OpenAI 或兼容接口"),
+    ("disabled", "禁用主动研究模型路由"),
+];
+
 const REASONING_EFFORT_OPTIONS: &[(&str, &str)] = &[
     ("off", "关闭推理思考"),
     ("minimal", "极简推理"),
@@ -1537,10 +1546,11 @@ const MCP_EXPOSURE_OPTIONS: &[(&str, &str)] = &[
 ];
 
 const MCP_APPROVAL_OPTIONS: &[(&str, &str)] = &[
-    ("allow_all", "全部放行（巡检仍强制只读）"),
+    ("allow_all", "全部放行（巡检强制只读，主动研究禁破坏性）"),
     ("read_only_only", "仅允许显式只读工具 (readOnlyHint=true)"),
     ("rule_based", "基于 [[rules]] 规则匹配放行"),
-    ("llm_judge", "非只读调用由审查模型实时裁决"),
+    ("llm_judge", "非破坏性直接放行，破坏性调用由审查模型按上下文自动审批"),
+    ("destructive_auto", "非破坏性直接放行，破坏性调用由审查模型按上下文自动审批"),
 ];
 
 const MCP_TRANSPORT_OPTIONS: &[(&str, &str)] = &[
@@ -2166,6 +2176,57 @@ fn build_all_items(ws: &ConfigWorkspace) -> Vec<TuiItem> {
     ));
     items.push(mk_entry(
         3,
+        "主动研究服务商 (models.research.provider)",
+        "models.research.provider",
+        ItemKind::Enum(RESEARCH_PROVIDER_OPTIONS),
+    ));
+    items.push(mk_entry(
+        3,
+        "主动研究模型名称 (models.research.model)",
+        "models.research.model",
+        ItemKind::Text {
+            hint: "留空且 provider=inherit 时自动沿用继承模型；独立配置时填模型名",
+        },
+    ));
+    items.push(mk_entry(
+        3,
+        "主动研究接口地址 (models.research.api_base_url)",
+        "models.research.api_base_url",
+        ItemKind::Text {
+            hint: "可选独立 API Base URL（留空使用服务商默认端点）",
+        },
+    ));
+    items.push(mk_entry(
+        3,
+        "主动研究 API Key (AUMN_RESEARCH_API_KEY)",
+        "models.research.api_key",
+        ItemKind::Secret {
+            env_key: "AUMN_RESEARCH_API_KEY".into(),
+            hint: "可选独立 API Key（未设时自动回退对应服务商密钥）",
+        },
+    ));
+    items.push(mk_entry(
+        3,
+        "主动研究模型温度 (models.research.temperature)",
+        "models.research.temperature",
+        ItemKind::Text {
+            hint: "0.0 ~ 2.0 浮点数（默认 0.2）",
+        },
+    ));
+    items.push(mk_entry(
+        3,
+        "主动研究推理强度 (models.research.reasoning_effort)",
+        "models.research.reasoning_effort",
+        ItemKind::Enum(REASONING_EFFORT_OPTIONS),
+    ));
+    items.push(mk_entry(
+        3,
+        "主动研究工具步数上限 (research.max_tool_turns)",
+        "models.research.max_tool_turns",
+        ItemKind::Text { hint: "正整数（默认 12）" },
+    ));
+    items.push(mk_entry(
+        3,
         "编码子代理后端 (acp_coder.backend)",
         "models.acp_coder.backend",
         ItemKind::Enum(ACP_BACKEND_OPTIONS),
@@ -2667,6 +2728,74 @@ fn build_all_items(ws: &ConfigWorkspace) -> Vec<TuiItem> {
         "跟进最大合并窗口毫秒 (tracking.max_coalesce_ms)",
         "tracking.max_coalesce_ms",
         ItemKind::Text { hint: "整数（毫秒，默认 15000）" },
+    ));
+    items.push(mk_entry(
+        7,
+        "启用后台主动研究心跳 (research.enabled)",
+        "research.enabled",
+        ItemKind::Bool,
+    ));
+    items.push(mk_entry(
+        7,
+        "主动研究心跳间隔秒数 (research.interval_secs)",
+        "research.interval_secs",
+        ItemKind::Text { hint: "正整数（秒，默认 1800）" },
+    ));
+    items.push(mk_entry(
+        7,
+        "主动研究遵守静默时段 (research.respect_quiet_hours)",
+        "research.respect_quiet_hours",
+        ItemKind::Bool,
+    ));
+    items.push(mk_entry(
+        7,
+        "主动研究基础冷却秒数 (research.base_cooldown_secs)",
+        "research.base_cooldown_secs",
+        ItemKind::Text { hint: "正整数（秒，默认 3600）" },
+    ));
+    items.push(mk_entry(
+        7,
+        "主动研究最大退避冷却秒数 (research.max_cooldown_secs)",
+        "research.max_cooldown_secs",
+        ItemKind::Text { hint: "正整数（秒，默认 21600）" },
+    ));
+    items.push(mk_entry(
+        7,
+        "主动研究每日全局预算次数 (research.max_daily_runs)",
+        "research.max_daily_runs",
+        ItemKind::Text { hint: "正整数（默认 16）" },
+    ));
+    items.push(mk_entry(
+        7,
+        "主动研究单事项每日上限 (max_daily_runs_per_item)",
+        "research.max_daily_runs_per_item",
+        ItemKind::Text { hint: "正整数（默认 4）" },
+    ));
+    items.push(mk_entry(
+        7,
+        "主动研究巡视日历 Goal/Todo (include_cal_goals)",
+        "research.include_cal_goals",
+        ItemKind::Bool,
+    ));
+    items.push(mk_entry(
+        7,
+        "主动研究自动预约后续定点复查 (auto_schedule_followup)",
+        "research.auto_schedule_followup",
+        ItemKind::Bool,
+    ));
+    items.push(mk_entry(
+        7,
+        "新建跟进默认接入后台调度 (default_bind_tracking)",
+        "research.default_bind_tracking",
+        ItemKind::Bool,
+    ));
+    items.push(mk_entry(
+        7,
+        "主动研究提示词文件 (research.prompt_file)",
+        "research.prompt_file",
+        ItemKind::Text {
+            hint: "相对 prompts_dir 的提示词文件名（默认 proactive_research.md）",
+        },
     ));
     items.push(mk_entry(
         7,

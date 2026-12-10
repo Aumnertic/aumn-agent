@@ -340,7 +340,11 @@ impl McpManager {
         if let Some(ns) = only_namespace {
             discovered.retain(|t| t.info.server_name == ns);
         }
-        let policy = if self.mode == McpApprovalMode::LlmJudge && !discovered.is_empty() {
+        let policy = if matches!(
+            self.mode,
+            McpApprovalMode::LlmJudge | McpApprovalMode::DestructiveAuto
+        ) && !discovered.is_empty()
+        {
             Arc::new(LlmJudgeApprover {
                 models: self.models.clone(),
                 task_goal: task_goal.to_owned(),

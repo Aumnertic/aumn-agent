@@ -214,6 +214,39 @@ impl Store {
                         None => false,
                     }
                 }
+                "worker_handoff"
+                    if event
+                        .event_id
+                        .starts_with(super::proactivity::PROACTIVITY_DELIVERY_EVENT_PREFIX) =>
+                {
+                    let rid = serde_json::from_str::<Value>(&event.payload_json)
+                        .ok()
+                        .and_then(|v| {
+                            v.get("report_id")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned)
+                        })
+                        .or_else(|| {
+                            event
+                                .event_id
+                                .strip_prefix(super::proactivity::PROACTIVITY_DELIVERY_EVENT_PREFIX)
+                                .map(str::to_owned)
+                        });
+                    match rid {
+                        Some(rid) => tx
+                            .query_row(
+                                "SELECT EXISTS(
+                                    SELECT 1 FROM proactivity_reports
+                                    WHERE report_id = ?1
+                                      AND delivery_status IN ('pending_selection', 'deferred')
+                                )",
+                                [&rid],
+                                |r| r.get::<_, bool>(0),
+                            )?
+                            && matches!(status.as_str(), "done" | "failed"),
+                        None => false,
+                    }
+                }
                 _ => false,
             };
             if should_rearm {
@@ -395,9 +428,13 @@ impl Store {
                          AND (
                            (
                              w.chat_id IS NOT NULL
+                             AND w.chat_id != ''
                              AND (
                                (w.event_id >= 'track_research:' AND w.event_id < 'track_research;')
                                OR (w.event_id >= 'job_delivery:' AND w.event_id < 'job_delivery;')
+                               OR (w.event_id >= 'proactivity_delivery:' AND w.event_id < 'proactivity_delivery;')
+                               OR (w.event_id >= 'proactive_research:' AND w.event_id < 'proactive_research;')
+                               OR (w.source_kind = 'worker_handoff')
                                OR (
                                  w.event_id >= 'job_worker:'
                                  AND w.event_id < 'job_worker;'
@@ -438,9 +475,14 @@ impl Store {
                              )
                            )
                            OR (
-                             w.chat_id IS NULL
-                             AND w.event_id >= 'job_delivery:'
-                             AND w.event_id < 'job_delivery;'
+                             (w.chat_id IS NULL OR w.chat_id = '')
+                             AND (
+                               (w.event_id >= 'job_delivery:' AND w.event_id < 'job_delivery;')
+                               OR (w.event_id >= 'proactivity_delivery:' AND w.event_id < 'proactivity_delivery;')
+                               OR (w.event_id >= 'proactive_research:' AND w.event_id < 'proactive_research;')
+                               OR (w.event_id >= 'track_research:' AND w.event_id < 'track_research;')
+                               OR (w.source_kind = 'worker_handoff')
+                             )
                              AND (
                                EXISTS (
                                  SELECT 1 FROM wakeup_events AS fg

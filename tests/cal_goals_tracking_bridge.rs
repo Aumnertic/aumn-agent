@@ -467,6 +467,8 @@ async fn in_process_cal_goal_todo_and_bidirectional_tracking_coordination() -> R
         guard.tracked_items[0]["updated_at_ms"] = json!(ts);
     }
 
+    // Single-writer contract (`aumn-agent -> aumn-cal` one-way projection):
+    // Agent remains the authoritative source of truth for Tracking and mirrors its state to `aumn-cal`.
     let fetched = tracking_tool
         .call(
             &mut ctx,
@@ -477,8 +479,29 @@ async fn in_process_cal_goal_todo_and_bidirectional_tracking_coordination() -> R
             },
         )
         .await?;
-    assert_eq!(fetched["item"]["status"], "completed");
-    assert_eq!(fetched["item"]["status_reason"], "已在 Cal 网页面板结项");
+    assert_eq!(fetched["item"]["status"], "active");
+
+    let closed_by_agent = tracking_tool
+        .call(
+            &mut ctx,
+            TrackingToolArgs {
+                op: "set_status".into(),
+                item_id: Some("trk_bridge_1".into()),
+                status: Some("completed".into()),
+                reason: Some("由 Agent 确认结项并投影至看板".into()),
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert_eq!(closed_by_agent["item"]["status"], "completed");
+    {
+        let guard = state.lock().unwrap();
+        assert_eq!(guard.tracked_items[0]["status"], "completed");
+        assert_eq!(
+            guard.tracked_items[0]["status_reason"],
+            "由 Agent 确认结项并投影至看板"
+        );
+    }
 
     server_task.abort();
     Ok(())
@@ -660,24 +683,10 @@ async fn real_aumn_cal_uds_daemon_bidirectional_roundtrip() -> Result<()> {
     assert_eq!(cal_goal_detail["stats"]["tracking_total"], 1);
     assert_eq!(cal_goal_detail["tracked_items"][0]["id"], "trk_camp_2027");
 
-    // 3. Human pauses `trk_camp_2027` in `aumn-cal` Web UI:
-    //    - Agent metadata update must preserve non-goal `refs` AND must NOT un-pause `trk_camp_2027` in `aumn-cal`!
-    //    - `enqueue_tracking_research` must skip enqueuing while paused, without destroying hooks/cron!
-    let pre_detail = human_cal
-        .call_json(Method::GET, "/v1/tracking/trk_camp_2027", None)
-        .await?;
-    let paused_in_cal = human_cal
-        .call_json(
-            Method::POST,
-            "/v1/tracking/trk_camp_2027/pause",
-            Some(&json!({
-                "version": pre_detail["version"],
-                "reason": "期末考试周暂停盯梢"
-            })),
-        )
-        .await?;
-    assert_eq!(paused_in_cal["status"], "paused");
-
+    // 3. Single-writer `aumn-agent -> aumn-cal` one-way projection:
+    //    - Agent metadata update preserves non-goal `refs` and projects authoritative state to `aumn-cal`!
+    //    - Agent closing `trk_camp_2027` projects `completed` + `status_reason` to `aumn-cal`,
+    //      tears down dedicated hook & cron, and blocks subsequent `create_entry` (`inactive_ignored`)!
     tracking_tool
         .call(
             &mut ctx,
@@ -689,7 +698,6 @@ async fn real_aumn_cal_uds_daemon_bidirectional_roundtrip() -> Result<()> {
         )
         .await?;
 
-    // Changing only `goal_id` via `update_meta` must preserve `"GOAL.md"` AND keep `status == "paused"` in `aumn-cal`!
     let meta_keep_refs = tracking_tool
         .call(
             &mut ctx,
@@ -704,59 +712,39 @@ async fn real_aumn_cal_uds_daemon_bidirectional_roundtrip() -> Result<()> {
     assert!(refs_arr.iter().any(|r| r == "GOAL.md"));
     assert!(refs_arr.iter().any(|r| r == &format!("goal:{gid}")));
 
-    let still_paused = human_cal
+    let projected = human_cal
         .call_json(Method::GET, "/v1/tracking/trk_camp_2027", None)
         .await?;
-    assert_eq!(still_paused["status"], "paused");
-    assert_eq!(still_paused["goal_id"], gid);
+    assert_eq!(projected["status"], "active");
+    assert_eq!(projected["goal_id"], gid);
     assert!(store.get_hook("camp-custom-probe")?.unwrap().enabled);
 
-    let mut agent_cfg = aumn_agent::config::AgentConfig::default();
-    agent_cfg.tracking.enabled = true;
-    assert!(!aumn_agent::tracking::enqueue_tracking_research(
-        &agent_cfg,
-        &store,
-        &aumn_agent::tracking::TrackingResearchPayload {
-            item_id: "trk_camp_2027".into(),
-            trigger_kind: "hook".into(),
-            source_kind: Some("inbox".into()),
-            source_event_id: Some("ev_paused_1".into()),
-            candidate_context: "paused check".into(),
-        },
-    )?);
-
-    // Human resumes (`reopen`), appends a timeline entry, AND closes `trk_camp_2027` directly in `aumn-cal`!
-    let resumed_in_cal = human_cal
-        .call_json(
-            Method::POST,
-            "/v1/tracking/trk_camp_2027/reopen",
-            Some(&json!({"version": still_paused["version"]})),
+    tracking_tool
+        .call(
+            &mut ctx,
+            TrackingToolArgs {
+                op: "create_entry".into(),
+                item_id: Some("trk_camp_2027".into()),
+                title: Some("全部志愿提交完毕".into()),
+                current_state: Some("已完成两校系统填报并拿到回执".into()),
+                source_ref: Some("Agent 自动核查归档".into()),
+                ..Default::default()
+            },
         )
         .await?;
-    assert_eq!(resumed_in_cal["status"], "active");
-
-    let appended = human_cal
-        .call_json(
-            Method::POST,
-            "/v1/tracking/trk_camp_2027/updates",
-            Some(&json!({
-                "title": "全部志愿提交完毕",
-                "current_state": "已完成两校系统填报并拿到回执",
-                "source_ref": "网页面板手动记录"
-            })),
-        )
-        .await?;
-    let ver = appended["item"]["version"].as_i64().unwrap();
-    human_cal
-        .call_json(
-            Method::POST,
-            "/v1/tracking/trk_camp_2027/complete",
-            Some(&json!({"version": ver, "reason": "申请材料均已确认收悉"})),
+    tracking_tool
+        .call(
+            &mut ctx,
+            TrackingToolArgs {
+                op: "set_status".into(),
+                item_id: Some("trk_camp_2027".into()),
+                status: Some("completed".into()),
+                reason: Some("申请材料均已确认收悉".into()),
+                ..Default::default()
+            },
         )
         .await?;
 
-    // 4. Write-before-read guard: Agent calls `create_entry` directly WITHOUT calling `list`/`get` first!
-    //    Must pull Web UI completion first, return `inactive_ignored`, tear down hook & cron, and NOT resurrect in `aumn-cal`!
     let late_write = tracking_tool
         .call(
             &mut ctx,
@@ -769,10 +757,11 @@ async fn real_aumn_cal_uds_daemon_bidirectional_roundtrip() -> Result<()> {
         )
         .await?;
     assert_eq!(late_write["status"], "inactive_ignored");
-    let cal_after_late = human_cal
+    let cal_after_close = human_cal
         .call_json(Method::GET, "/v1/tracking/trk_camp_2027", None)
         .await?;
-    assert_eq!(cal_after_late["status"], "completed");
+    assert_eq!(cal_after_close["status"], "completed");
+    assert_eq!(cal_after_close["status_reason"], "申请材料均已确认收悉");
 
     let inspected = tracking_tool
         .call(
@@ -785,11 +774,6 @@ async fn real_aumn_cal_uds_daemon_bidirectional_roundtrip() -> Result<()> {
         )
         .await?;
     assert_eq!(inspected["item"]["status"], "completed");
-    assert_eq!(inspected["item"]["status_reason"], "申请材料均已确认收悉");
-    assert_eq!(
-        inspected["item"]["current_state"],
-        "已完成两校系统填报并拿到回执"
-    );
     assert!(!store.get_hook("camp-custom-probe")?.unwrap().enabled);
     assert_eq!(
         store
@@ -799,69 +783,28 @@ async fn real_aumn_cal_uds_daemon_bidirectional_roundtrip() -> Result<()> {
         "cancelled"
     );
 
-    // 5. Human creates a brand-new UUIDv7 tracked item in `aumn-cal` Web UI linked to `gid`,
-    //    completes it before agent pulls, and later reopens it -> zero duplicate fake timeline updates,
-    //    `goal:<gid>` synced into `aumn-agent`, and `goal_id: ""` cleanly unlinks on both sides!
-    let web_created = human_cal
-        .call_json(
-            Method::POST,
-            "/v1/tracking",
-            Some(&json!({
-                "title": "网页端新建机票关注",
+    // 4. Agent creates a second tracked item linked to `gid`, unlinks goal (`goal_id: ""`),
+    //    and rapid complete -> reopen clears `status_reason` cleanly on `aumn-cal`!
+    let flight_created = tracking_tool
+        .call(
+            &mut ctx,
+            serde_json::from_value(json!({
+                "op": "create",
+                "item_id": "trk_flight_2027",
+                "title": "机票放票关注",
                 "goal_id": gid,
                 "current_state": "关注直飞航班放票"
-            })),
+            }))?,
         )
         .await?;
-    let web_id = web_created["id"].as_str().unwrap().to_owned();
-    let web_closed = human_cal
-        .call_json(
-            Method::POST,
-            &format!("/v1/tracking/{web_id}/complete"),
-            Some(&json!({"version": web_created["version"], "reason": "先买好去程"})),
-        )
-        .await?;
-    // Pull while closed
-    tracking_tool
-        .call(
-            &mut ctx,
-            TrackingToolArgs {
-                op: "list".into(),
-                status: Some("all".into()),
-                ..Default::default()
-            },
-        )
-        .await?;
-    // Reopen in Web UI
-    human_cal
-        .call_json(
-            Method::POST,
-            &format!("/v1/tracking/{web_id}/reopen"),
-            Some(&json!({"version": web_closed["version"]})),
-        )
-        .await?;
+    let web_id = flight_created["item"]["item_id"].as_str().unwrap().to_owned();
+    let existing_upd_id = store
+        .get_tracked_item_with_timeline(&web_id, 1)?
+        .unwrap()
+        .1[0]
+        .update_id
+        .clone();
 
-    let web_in_agent = tracking_tool
-        .call(
-            &mut ctx,
-            TrackingToolArgs {
-                op: "get".into(),
-                item_id: Some(web_id.clone()),
-                ..Default::default()
-            },
-        )
-        .await?;
-    assert_eq!(web_in_agent["item"]["title"], "网页端新建机票关注");
-    assert_eq!(web_in_agent["item"]["status"], "active");
-    assert_eq!(web_in_agent["updates"].as_array().unwrap().len(), 1);
-    assert!(
-        web_in_agent["item"]["refs"]
-            .as_array()
-            .unwrap()
-            .contains(&json!(format!("goal:{gid}")))
-    );
-
-    // Unlink goal from agent side (`goal_id: ""`) + rapid sub-millisecond complete -> reopen clears `status_reason`!
     tracking_tool
         .call(
             &mut ctx,
@@ -900,43 +843,7 @@ async fn real_aumn_cal_uds_daemon_bidirectional_roundtrip() -> Result<()> {
     assert_eq!(final_in_cal["goal_id"], Value::Null);
     assert_eq!(final_in_cal["status"], "active");
     assert_eq!(final_in_cal["status_reason"], Value::Null);
-    assert_eq!(final_in_cal["updates"].as_array().unwrap().len(), 1);
 
-    // 6. Pause with reason -> Complete without reason in `aumn-cal` clears `status_reason` on both sides,
-    //    and cross-item `update_id` collision is rejected in `Store::append_tracked_item_update`!
-    let paused_web = human_cal
-        .call_json(
-            Method::POST,
-            &format!("/v1/tracking/{web_id}/pause"),
-            Some(&json!({"version": final_in_cal["version"], "reason": "临时暂停原因"})),
-        )
-        .await?;
-    let completed_web = human_cal
-        .call_json(
-            Method::POST,
-            &format!("/v1/tracking/{web_id}/complete"),
-            Some(&json!({"version": paused_web["version"]})),
-        )
-        .await?;
-    assert_eq!(completed_web["status_reason"], Value::Null);
-
-    let pulled_closed = tracking_tool
-        .call(
-            &mut ctx,
-            TrackingToolArgs {
-                op: "get".into(),
-                item_id: Some(web_id.clone()),
-                ..Default::default()
-            },
-        )
-        .await?;
-    assert_eq!(pulled_closed["item"]["status"], "completed");
-    assert_eq!(pulled_closed["item"]["status_reason"], Value::Null);
-
-    let existing_upd_id = pulled_closed["updates"][0]["update_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
     let cross_item_err = store.append_tracked_item_update(&aumn_agent::store::NewTrackedItemUpdate {
         update_id: Some(existing_upd_id),
         item_id: "trk_camp_2027".into(),

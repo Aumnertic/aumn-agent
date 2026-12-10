@@ -475,6 +475,38 @@ impl ConfigWorkspace {
         }
         validate_provider_name("models.worker.provider", &cfg.models.worker.provider, false)?;
         validate_provider_name("models.patrol.provider", &cfg.models.patrol.provider, true)?;
+        validate_research_provider_name("models.research.provider", &cfg.models.research.provider)?;
+        ensure!(
+            cfg.models.research.temperature.is_finite()
+                && (0.0..=2.0).contains(&cfg.models.research.temperature),
+            "`models.research.temperature` 必须在 0.0 到 2.0 之间"
+        );
+        if let Some(effort) = cfg
+            .models
+            .research
+            .reasoning_effort
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            ensure!(
+                parse_reasoning_effort(effort).is_some(),
+                "`models.research.reasoning_effort` 无效（可选值: off, minimal, low, medium, high, xhigh, max）"
+            );
+        }
+        ensure!(
+            cfg.research.interval_secs >= 10,
+            "`research.interval_secs` 必须大于等于 10 秒"
+        );
+        ensure!(
+            cfg.research.base_cooldown_secs >= 10
+                && cfg.research.max_cooldown_secs >= cfg.research.base_cooldown_secs,
+            "`research.max_cooldown_secs` 必须大于等于 `research.base_cooldown_secs`（且均 >= 10 秒）"
+        );
+        ensure!(
+            !cfg.research.prompt_file.trim().is_empty()
+                && !cfg.research.prompt_file.contains(".."),
+            "`research.prompt_file` 必须为合法相对文件名（不能包含 `..`）"
+        );
 
         let codex_auth_path = self.resolve_codex_auth_path(&cfg);
         validate_auth_path_isolation(&codex_auth_path).map_err(|_| {
@@ -1102,6 +1134,97 @@ impl ConfigWorkspace {
             &[],
         );
 
+        let raw_res = &raw_cfg.models.research;
+        let raw_res_has_key = raw_res
+            .api_key
+            .as_deref()
+            .is_some_and(|k| !k.trim().is_empty());
+        let res_key_envs: &[&str] = if eff.models.research.is_inherit() {
+            &["AUMN_RESEARCH_API_KEY"]
+        } else {
+            match classify_provider(&eff.models.research.provider) {
+                ProviderKind::Gemini if !raw_res_has_key => {
+                    &["AUMN_RESEARCH_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"]
+                }
+                ProviderKind::DeepSeek if !raw_res_has_key => {
+                    &["AUMN_RESEARCH_API_KEY", "DEEPSEEK_API_KEY"]
+                }
+                ProviderKind::OpenAi if !raw_res_has_key => {
+                    &["AUMN_RESEARCH_API_KEY", "OPENAI_API_KEY"]
+                }
+                _ => &["AUMN_RESEARCH_API_KEY"],
+            }
+        };
+        let res_base_envs: &[&str] = if eff.models.research.is_inherit() {
+            &["AUMN_RESEARCH_BASE_URL"]
+        } else {
+            match classify_provider(&eff.models.research.provider) {
+                ProviderKind::Gemini if raw_res.api_base_url.trim().is_empty() => {
+                    &["AUMN_RESEARCH_BASE_URL", "GEMINI_BASE_URL"]
+                }
+                ProviderKind::DeepSeek if raw_res.api_base_url.trim().is_empty() => {
+                    &["AUMN_RESEARCH_BASE_URL", "DEEPSEEK_BASE_URL"]
+                }
+                ProviderKind::OpenAi if raw_res.api_base_url.trim().is_empty() => {
+                    &["AUMN_RESEARCH_BASE_URL", "OPENAI_BASE_URL"]
+                }
+                _ => &["AUMN_RESEARCH_BASE_URL"],
+            }
+        };
+        push(
+            &mut entries,
+            "models.research.provider",
+            json!(eff.models.research.provider),
+            false,
+            &["AUMN_RESEARCH_PROVIDER"],
+        );
+        push(
+            &mut entries,
+            "models.research.model",
+            json!(eff.models.research.model),
+            false,
+            &["AUMN_RESEARCH_MODEL"],
+        );
+        push(
+            &mut entries,
+            "models.research.api_base_url",
+            json!(eff.models.research.api_base_url),
+            false,
+            res_base_envs,
+        );
+        let res_key_display = match eff.models.research.api_key.as_deref() {
+            Some(k) if !k.is_empty() => json!(super::secrets_env::mask_secret_value(k, reveal_secrets)),
+            _ => serde_json::Value::Null,
+        };
+        push(
+            &mut entries,
+            "models.research.api_key",
+            res_key_display,
+            true,
+            res_key_envs,
+        );
+        push(
+            &mut entries,
+            "models.research.temperature",
+            json!(eff.models.research.temperature),
+            false,
+            &[],
+        );
+        push(
+            &mut entries,
+            "models.research.reasoning_effort",
+            json!(eff.models.research.reasoning_effort),
+            false,
+            &[],
+        );
+        push(
+            &mut entries,
+            "models.research.max_tool_turns",
+            json!(eff.models.research.max_tool_turns),
+            false,
+            &[],
+        );
+
         push(
             &mut entries,
             "models.acp_coder.backend",
@@ -1548,6 +1671,84 @@ impl ConfigWorkspace {
             &mut entries,
             "tracking.max_coalesce_ms",
             json!(eff.tracking.max_coalesce_ms),
+            false,
+            &[],
+        );
+
+        push(
+            &mut entries,
+            "research.enabled",
+            json!(eff.research.enabled),
+            false,
+            &["AUMN_RESEARCH_ENABLED"],
+        );
+        push(
+            &mut entries,
+            "research.interval_secs",
+            json!(eff.research.interval_secs),
+            false,
+            &[],
+        );
+        push(
+            &mut entries,
+            "research.respect_quiet_hours",
+            json!(eff.research.respect_quiet_hours),
+            false,
+            &[],
+        );
+        push(
+            &mut entries,
+            "research.base_cooldown_secs",
+            json!(eff.research.base_cooldown_secs),
+            false,
+            &[],
+        );
+        push(
+            &mut entries,
+            "research.max_cooldown_secs",
+            json!(eff.research.max_cooldown_secs),
+            false,
+            &[],
+        );
+        push(
+            &mut entries,
+            "research.max_daily_runs",
+            json!(eff.research.max_daily_runs),
+            false,
+            &[],
+        );
+        push(
+            &mut entries,
+            "research.max_daily_runs_per_item",
+            json!(eff.research.max_daily_runs_per_item),
+            false,
+            &[],
+        );
+        push(
+            &mut entries,
+            "research.include_cal_goals",
+            json!(eff.research.include_cal_goals),
+            false,
+            &[],
+        );
+        push(
+            &mut entries,
+            "research.auto_schedule_followup",
+            json!(eff.research.auto_schedule_followup),
+            false,
+            &[],
+        );
+        push(
+            &mut entries,
+            "research.default_bind_tracking",
+            json!(eff.research.default_bind_tracking),
+            false,
+            &[],
+        );
+        push(
+            &mut entries,
+            "research.prompt_file",
+            json!(eff.research.prompt_file),
             false,
             &[],
         );
@@ -2575,6 +2776,10 @@ impl ConfigWorkspace {
                 "AUMN_ADVISOR_API_KEY".into(),
                 Some(&["models", "advisor", "api_key"]),
             ))),
+            "models.research.api_key" => Ok(Some((
+                "AUMN_RESEARCH_API_KEY".into(),
+                Some(&["models", "research", "api_key"]),
+            ))),
             "channels.telegram.bot_token" => Ok(Some((
                 "TELEGRAM_BOT_TOKEN".into(),
                 Some(&["channels", "telegram", "bot_token"]),
@@ -2618,6 +2823,10 @@ impl ConfigWorkspace {
             "models.advisor.api_key" => Some((
                 "AUMN_ADVISOR_API_KEY".into(),
                 Some(&["models", "advisor", "api_key"]),
+            )),
+            "models.research.api_key" => Some((
+                "AUMN_RESEARCH_API_KEY".into(),
+                Some(&["models", "research", "api_key"]),
             )),
             "channels.telegram.bot_token" => Some((
                 "TELEGRAM_BOT_TOKEN".into(),
@@ -2838,7 +3047,13 @@ impl ConfigWorkspace {
                 let v = parse_enum_str(
                     "mcp.approval_mode",
                     raw_val,
-                    &["allow_all", "read_only_only", "rule_based", "llm_judge"],
+                    &[
+                        "allow_all",
+                        "read_only_only",
+                        "rule_based",
+                        "llm_judge",
+                        "destructive_auto",
+                    ],
                 )?;
                 let _: McpApprovalMode = serde_json::from_value(json!(v))?;
                 TomlValue::from(v)
@@ -3156,6 +3371,8 @@ impl ConfigWorkspace {
             | "models.worker.oauth_token_url"
             | "models.worker.oauth_client_id"
             | "models.patrol.model"
+            | "models.research.model"
+            | "models.research.api_base_url"
             | "models.acp_coder.codex_bin"
             | "models.acp_coder.agy_bin"
             | "models.acp_coder.model"
@@ -3171,6 +3388,41 @@ impl ConfigWorkspace {
             "models.patrol.provider" => {
                 validate_provider_name(key, raw_val, true)?;
                 ValSpec::Set(TomlValue::from(raw_val.trim()), false)
+            }
+            "models.research.provider" => {
+                validate_research_provider_name(key, raw_val)?;
+                ValSpec::Set(TomlValue::from(raw_val.trim()), false)
+            }
+            "models.research.temperature" => {
+                let t = raw_val
+                    .trim()
+                    .parse::<f64>()
+                    .map_err(|_| anyhow!("`{key}` 需要浮点数（0.0 到 2.0）"))?;
+                ensure!(
+                    t.is_finite() && (0.0..=2.0).contains(&t),
+                    "`{key}` 必须在 0.0 到 2.0 之间"
+                );
+                ValSpec::Set(TomlValue::from(t), false)
+            }
+            "models.research.reasoning_effort" => {
+                if raw_val.trim().is_empty() {
+                    ValSpec::Remove(false)
+                } else {
+                    let v = parse_enum_str(
+                        key,
+                        raw_val,
+                        &["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+                    )?;
+                    ValSpec::Set(TomlValue::from(v), false)
+                }
+            }
+            "research.prompt_file" => {
+                let s = raw_val.trim();
+                ensure!(
+                    !s.is_empty() && !s.contains(".."),
+                    "`research.prompt_file` 必须为非空相对文件名（不能包含 `..`）"
+                );
+                ValSpec::Set(TomlValue::from(s), false)
             }
             "models.acp_coder.backend" => {
                 let v = parse_enum_str(key, raw_val, &["codex", "agy"])?;
@@ -3232,6 +3484,7 @@ impl ConfigWorkspace {
             // Explicit `--config` mode fallback for credential fields
             "hub.token"
             | "tavily.api_key"
+            | "models.research.api_key"
             | "channels.telegram.bot_token"
             | "channels.onebot.access_token" => {
                 if raw_val.is_empty() {
@@ -3256,6 +3509,11 @@ impl ConfigWorkspace {
                 ValSpec::Set(TomlValue::from(parse_bool_strict(key, raw_val)?), false)
             }
             | "tracking.enabled"
+            | "research.enabled"
+            | "research.respect_quiet_hours"
+            | "research.include_cal_goals"
+            | "research.auto_schedule_followup"
+            | "research.default_bind_tracking"
             | "hooks.enabled"
             | "hooks.seed_builtins"
             | "memory.enabled"
@@ -3268,11 +3526,21 @@ impl ConfigWorkspace {
                 ensure!(n >= 1, "配置项 `{key}` 必须大于等于 1");
                 ValSpec::Set(TomlValue::from(n), false)
             }
+            "research.interval_secs"
+            | "research.base_cooldown_secs"
+            | "research.max_cooldown_secs" => {
+                let n = parse_i64_u64(key, raw_val, false)?;
+                ensure!(n >= 10, "配置项 `{key}` 必须大于等于 10 秒");
+                ValSpec::Set(TomlValue::from(n), false)
+            }
 
             // Unsigned integers
             "identity.break_glass_debounce_ms"
             | "models.worker.max_tool_turns"
             | "models.patrol.max_tool_turns"
+            | "models.research.max_tool_turns"
+            | "research.max_daily_runs"
+            | "research.max_daily_runs_per_item"
             | "models.acp_coder.timeout_secs"
             | "channels.telegram.poll_timeout_secs"
             | "hub.stream_batch_size"
@@ -3602,6 +3870,26 @@ fn validate_provider_name(key: &str, raw: &str, allow_disabled: bool) -> Result<
     }
 }
 
+fn validate_research_provider_name(key: &str, raw: &str) -> Result<()> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("inherit")
+        || trimmed.eq_ignore_ascii_case("auto")
+    {
+        return Ok(());
+    }
+    match classify_provider(trimmed) {
+        ProviderKind::Gemini
+        | ProviderKind::CodexOAuth
+        | ProviderKind::DeepSeek
+        | ProviderKind::OpenAi
+        | ProviderKind::Disabled => Ok(()),
+        ProviderKind::Unknown => bail!(
+            "`{key}` 的值无效（可选值: inherit, gemini, codex_oauth, deepseek, openai, disabled）"
+        ),
+    }
+}
+
 fn validate_hhmm_or_empty(key: &str, raw: &str, allow_empty: bool) -> Result<()> {
     let s = raw.trim();
     if s.is_empty() && allow_empty {
@@ -3653,6 +3941,13 @@ fn validate_known_agent_toml_key(key: &str) -> Result<()> {
             | "models.patrol.provider"
             | "models.patrol.model"
             | "models.patrol.max_tool_turns"
+            | "models.research.provider"
+            | "models.research.model"
+            | "models.research.api_base_url"
+            | "models.research.api_key"
+            | "models.research.temperature"
+            | "models.research.reasoning_effort"
+            | "models.research.max_tool_turns"
             | "models.acp_coder.backend"
             | "models.acp_coder.codex_bin"
             | "models.acp_coder.agy_bin"
@@ -3710,6 +4005,17 @@ fn validate_known_agent_toml_key(key: &str) -> Result<()> {
             | "tracking.default_strategy"
             | "tracking.debounce_ms"
             | "tracking.max_coalesce_ms"
+            | "research.enabled"
+            | "research.interval_secs"
+            | "research.respect_quiet_hours"
+            | "research.base_cooldown_secs"
+            | "research.max_cooldown_secs"
+            | "research.max_daily_runs"
+            | "research.max_daily_runs_per_item"
+            | "research.include_cal_goals"
+            | "research.auto_schedule_followup"
+            | "research.default_bind_tracking"
+            | "research.prompt_file"
             | "hooks.enabled"
             | "hooks.state_dir"
             | "hooks.script_timeout_secs"

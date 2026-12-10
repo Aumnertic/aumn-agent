@@ -404,6 +404,87 @@ impl TrackingTool {
                     source_event_id: args.source_event_id,
                     source_ref: args.source_ref,
                 })?;
+                let mut auto_subscriptions = Vec::new();
+                let default_bind_enabled = self
+                    .store
+                    .get_kv("research.default_bind_tracking")
+                    .ok()
+                    .flatten()
+                    .is_none_or(|v| v.trim() != "false" && v.trim() != "0");
+                if default_bind_enabled && self.hooks_enabled && self.patrol_enabled {
+                    let hub_digest_ready = match self.store.get_hook("hub-digest")? {
+                        Some(hook) => hook.enabled,
+                        None => self.hooks_seed_builtins,
+                    };
+                    if hub_digest_ready {
+                        let default_kws = if args.keywords.is_empty() {
+                            vec![title.to_owned()]
+                        } else {
+                            args.keywords.clone()
+                        };
+                        if let Ok(sub) = self.store.upsert_tracked_item_subscription(
+                            &item.item_id,
+                            "shared_hook",
+                            "hub-digest",
+                            args.source_filter.as_deref(),
+                            args.conversation_filter.as_deref(),
+                            &default_kws,
+                        ) {
+                            auto_subscriptions.push(sub);
+                        }
+                    }
+                }
+                if let Some(cron_expr) = args.cron.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                {
+                    ensure!(
+                        self.scheduler_enabled,
+                        "cannot schedule cron follow-up while `scheduler.enabled` is false"
+                    );
+                    validate_and_next_occurrence_ms(cron_expr, tz, now_ms())?;
+                    let cid = args
+                        .target_name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("cron_trk_{}", item.item_id));
+                    validate_cron_task_id(&cid)?;
+                    if self.static_cron_tasks.iter().any(|t| t.id == cid) {
+                        bail!(
+                            "cron target_name `{cid}` conflicts with a static `agent.toml` cron task"
+                        );
+                    }
+                    let prompt = args.cron_prompt.unwrap_or_else(|| {
+                        format!(
+                            "复查跟踪项「{}」（{}）的最新进展，若有实质信息增量或可代办事项先处理并交主 Agent 选发。",
+                            item.title, item.item_id
+                        )
+                    });
+                    let now = now_ms();
+                    let saved = self.store.insert_scheduled_cron_task(&ScheduledCronTaskRecord {
+                        task_id: cid,
+                        title: format!("复查：{}", item.title),
+                        cron_expr: cron_expr.to_owned(),
+                        timezone: tz.clone(),
+                        prompt,
+                        target_channel: self.origin_channel.clone(),
+                        target_chat_id: self.origin_chat_id.clone(),
+                        tracked_item_id: Some(item.item_id.clone()),
+                        status: "active".into(),
+                        cancel_reason: None,
+                        created_at_ms: now,
+                        updated_at_ms: now,
+                    })?;
+                    let sub = self.store.upsert_tracked_item_subscription(
+                        &item.item_id,
+                        "cron",
+                        &saved.task_id,
+                        None,
+                        None,
+                        &args.keywords,
+                    )?;
+                    auto_subscriptions.push(sub);
+                }
                 if let Some(cal) = self.store.cal_client() {
                     cal.mirror_tracked_item_best_effort(
                         &self.store,
@@ -413,14 +494,13 @@ impl TrackingTool {
                     .await;
                 }
                 Ok(json!({
-                    "item": item_view(&item, tz),
+                    "item": item_view_with_store(&self.store, &item, tz),
                     "initial_update": initial_update.as_ref().map(|u| update_view(u, tz)),
+                    "auto_scheduled": true,
+                    "subscriptions": auto_subscriptions,
                 }))
             }
             "create_entry" | "append_update" | "update" => {
-                if let Some(cal) = self.store.cal_client() {
-                    cal.pull_cal_tracking_best_effort(&self.store).await;
-                }
                 let item_id = args
                     .item_id
                     .as_deref()
@@ -486,28 +566,25 @@ impl TrackingTool {
                         Ok(json!({
                             "status": "appended",
                             "deduplicated": false,
-                            "item": item_view(&item, tz),
+                            "item": item_view_with_store(&self.store, &item, tz),
                             "update": update_view(&update, tz),
                         }))
                     }
                     AppendTrackedUpdateOutcome::Deduplicated { item, existing } => Ok(json!({
                         "status": "deduplicated",
                         "deduplicated": true,
-                        "item": item_view(&item, tz),
+                        "item": item_view_with_store(&self.store, &item, tz),
                         "update": update_view(&existing, tz),
                     })),
                     AppendTrackedUpdateOutcome::InactiveItem { item } => Ok(json!({
                         "status": "inactive_ignored",
                         "deduplicated": false,
-                        "item": item_view(&item, tz),
+                        "item": item_view_with_store(&self.store, &item, tz),
                         "note": "Tracked item is already completed; no update was recorded.",
                     })),
                 }
             }
             "update_meta" => {
-                if let Some(cal) = self.store.cal_client() {
-                    cal.pull_cal_tracking_best_effort(&self.store).await;
-                }
                 let item_id = args
                     .item_id
                     .as_deref()
@@ -536,12 +613,9 @@ impl TrackingTool {
                     )
                     .await;
                 }
-                Ok(json!({ "item": item_view(&updated, tz) }))
+                Ok(json!({ "item": item_view_with_store(&self.store, &updated, tz) }))
             }
             "bind_check" => {
-                if let Some(cal) = self.store.cal_client() {
-                    cal.pull_cal_tracking_best_effort(&self.store).await;
-                }
                 let item_id = args
                     .item_id
                     .as_deref()
@@ -686,9 +760,6 @@ impl TrackingTool {
                 Ok(json!({ "subscription": sub }))
             }
             "set_status" | "close" | "complete" => {
-                if let Some(cal) = self.store.cal_client() {
-                    cal.pull_cal_tracking_best_effort(&self.store).await;
-                }
                 let item_id = args
                     .item_id
                     .as_deref()
@@ -732,19 +803,13 @@ impl TrackingTool {
                     .await;
                 }
                 let active_subs = self.store.list_tracked_item_subscriptions(item_id, true)?;
-                let mut view = item_view(&updated, tz);
-                if target_status == "paused" {
-                    view["paused"] = json!(true);
-                }
+                let view = item_view_with_store(&self.store, &updated, tz);
                 Ok(json!({
                     "item": view,
                     "active_subscriptions": active_subs.len(),
                 }))
             }
             "list" | "search" => {
-                if let Some(cal) = self.store.cal_client() {
-                    cal.pull_cal_tracking_best_effort(&self.store).await;
-                }
                 let status_filter = match args.status.as_deref().map(str::trim) {
                     Some("all") => None,
                     Some(s) if !s.is_empty() => Some(s),
@@ -766,13 +831,10 @@ impl TrackingTool {
                 )?;
                 Ok(json!({
                     "count": items.len(),
-                    "items": items.iter().map(|i| item_view(i, tz)).collect::<Vec<_>>(),
+                    "items": items.iter().map(|i| item_view_with_store(&self.store, i, tz)).collect::<Vec<_>>(),
                 }))
             }
             "get" | "timeline" => {
-                if let Some(cal) = self.store.cal_client() {
-                    cal.pull_cal_tracking_best_effort(&self.store).await;
-                }
                 let item_id = args
                     .item_id
                     .as_deref()
@@ -806,7 +868,7 @@ impl TrackingTool {
                     .store
                     .list_tracking_research_runs(Some(item_id), 10)?;
                 Ok(json!({
-                    "item": item_view(&item, tz),
+                    "item": item_view_with_store(&self.store, &item, tz),
                     "updates": updates.iter().map(|u| update_view(u, tz)).collect::<Vec<_>>(),
                     "has_more": has_more,
                     "next_cursor": next_cursor,
@@ -819,6 +881,22 @@ impl TrackingTool {
             ),
         }
     }
+}
+
+fn item_view_with_store(store: &Store, item: &TrackedItemRecord, tz: &str) -> Value {
+    let paused = item.status == "active"
+        && store
+            .is_tracked_item_cal_paused(&item.item_id)
+            .unwrap_or(false);
+    let mut view = item_view(item, tz);
+    if paused {
+        view["paused"] = json!(true);
+        view["effective_status"] = json!("paused");
+    } else {
+        view["paused"] = json!(false);
+        view["effective_status"] = json!(item.status);
+    }
+    view
 }
 
 fn item_view(item: &TrackedItemRecord, tz: &str) -> Value {

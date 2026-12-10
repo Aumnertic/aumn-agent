@@ -186,6 +186,28 @@ async fn check_runtime(
     } else {
         report.skip("Hook 状态目录", "hooks.enabled 已关闭");
     }
+    if cfg.research.enabled {
+        let prompt_path = cfg.prompts_dir.join(&cfg.research.prompt_file);
+        report.check(
+            "主动研究提示词与预算",
+            (prompt_path.is_file()
+                && cfg.research.interval_secs > 0
+                && cfg.research.max_daily_runs > 0
+                && cfg.research.max_daily_runs_per_item > 0)
+                .then(|| {
+                    format!(
+                        "{}（心跳 {}s，每日预算 {} 次）",
+                        prompt_path.display(),
+                        cfg.research.interval_secs,
+                        cfg.research.max_daily_runs
+                    )
+                })
+                .context("主动研究提示词缺失或预算参数无效"),
+            "运行 aumn-agent init 同步内置提示词，或检查 [research] 配置段",
+        );
+    } else {
+        report.skip("主动研究提示词与预算", "research.enabled 已关闭");
+    }
 
     let policy = WorkspacePolicy::background(cfg);
     report.check("前台访问模式", Ok(cfg.workspace.main_mode.as_str()), "");
@@ -730,10 +752,28 @@ fn check_credentials(report: &mut Report, cfg: &AgentConfig) {
     } else {
         report.skip("后台巡检模型", "patrol.enabled 已关闭");
     }
+    if !cfg.research.enabled {
+        report.skip("主动研究模型", "research.enabled 已关闭");
+    } else if cfg.models.research.is_disabled() {
+        report.skip("主动研究模型", "models.research 已显式禁用");
+    } else {
+        let research_ready = models.is_research_model_ready();
+        let route_label = models.research_route_label();
+        report.check(
+            "主动研究模型配置与凭据",
+            research_ready
+                .then(|| format!("已配置（{route_label}）"))
+                .context("缺少可用主动研究模型凭据"),
+            "检查 [models.research]（默认 inherit 回退 worker/main；独立配置可设 AUMN_RESEARCH_API_KEY 或对应服务商凭据）",
+        );
+    }
     let uses_codex = |provider: &str| classify_provider(provider) == ProviderKind::CodexOAuth;
     if cfg.models.acp_coder.backend == AcpCoderBackend::Codex
         || uses_codex(&cfg.models.worker.provider)
         || (cfg.patrol.enabled && uses_codex(&cfg.models.patrol.provider))
+        || (cfg.research.enabled
+            && !cfg.models.research.is_inherit()
+            && uses_codex(&cfg.models.research.provider))
         || uses_codex(&cfg.models.main.provider)
         || cfg
             .models

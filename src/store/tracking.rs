@@ -721,6 +721,12 @@ impl Store {
             [&req.item_id],
             read_tracked_item,
         )?;
+        super::proactivity::enroll_proactive_research_in_tx(
+            &tx,
+            "tracked_item",
+            &req.item_id,
+            now,
+        )?;
         tx.commit()?;
         Ok((item, first_update))
     }
@@ -1330,7 +1336,7 @@ impl Store {
                 params![item_id, now],
             )?;
 
-            // 4. Cancel pending queued research wakeups for this item (literal case-sensitive prefix!).
+            // 4. Cancel pending queued research wakeups & candidate proactivity reports for this item.
             let tr_lo = format!("track_research:{item_id}:");
             let tr_hi = format!("track_research:{item_id};");
             let tr_ck = format!("track_research:{item_id}");
@@ -1341,6 +1347,36 @@ impl Store {
                    AND ((event_id >= ?1 AND event_id < ?2) OR coalesce_key = ?3)",
                 params![tr_lo, tr_hi, tr_ck, now],
             )?;
+            tx.execute(
+                "DELETE FROM proactive_research_state WHERE subject_key = ?1",
+                [super::proactivity::research_subject_key("tracked_item", item_id)],
+            )?;
+            let aborted_reports = {
+                let mut stmt = tx.prepare(
+                    "UPDATE proactivity_reports
+                     SET delivery_status = 'aborted',
+                         decision = 'skip',
+                         decision_reason = COALESCE(?2, '关联跟踪项已结束'),
+                         defer_until_ms = NULL,
+                         defer_condition = NULL,
+                         decided_at_ms = ?3,
+                         updated_at_ms = ?3
+                     WHERE tracked_item_id = ?1
+                       AND delivery_status IN ('pending_selection', 'deferred')
+                     RETURNING report_id",
+                )?;
+                let rows =
+                    stmt.query_map(params![item_id, clean_reason, now], |r| r.get::<_, String>(0))?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            for rid in aborted_reports {
+                let ev_id = format!("{}{rid}", super::proactivity::PROACTIVITY_DELIVERY_EVENT_PREFIX);
+                tx.execute(
+                    "UPDATE wakeup_events SET status = 'done', updated_at_ms = ?2
+                     WHERE status = 'pending' AND event_id = ?1",
+                    params![ev_id, now],
+                )?;
+            }
 
             // 5. Suppress any pending outbound tracking notifications associated with this item.
             let pending_deliveries = {
@@ -1377,6 +1413,20 @@ impl Store {
                     params![outbox_ev, now],
                 )?;
             }
+        } else if status == "active" {
+            let skey = super::proactivity::research_subject_key("tracked_item", item_id);
+            tx.execute(
+                "INSERT INTO proactive_research_state (
+                    subject_key, subject_kind, subject_id, consecutive_no_progress,
+                    cooldown_until_ms, last_checked_at_ms, last_progress_at_ms,
+                    last_clue_marker, daily_date, daily_run_count, updated_at_ms
+                 ) VALUES (?1, 'tracked_item', ?2, 0, 0, NULL, ?3, NULL, '', 0, ?3)
+                 ON CONFLICT(subject_key) DO UPDATE SET
+                    consecutive_no_progress = 0,
+                    cooldown_until_ms = 0,
+                    updated_at_ms = ?3",
+                params![skey, item_id, now],
+            )?;
         }
 
         let updated = tx.query_row(

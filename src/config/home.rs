@@ -22,11 +22,15 @@ const LEGACY_BUNDLED_PROMPTS: &[(&str, &[&str])] = &[
             "e259f1170b97af9734bc6c81b41a115cb0dfb0f0537b04e3b011b4920fda17db",
             "59752a46cdb011c2d63d5f53f1b44b91c06be8d904e603d87bb49f83999969b3",
             "84cd39a5eff9f6ce67fe957cb1cf58e0d84c7317343023244937e2546d5b9b1d",
+            "b75529fc69f8333c55bace60dbb7264b9ef747400d8458ce99b58e9c77c0a015",
         ],
     ),
     (
         "briefing.md",
-        &["3fcc71b07bb1cc88ef0c757506d6c8620b5ec16dd1c67bc598d94f7f665e3809"],
+        &[
+            "3fcc71b07bb1cc88ef0c757506d6c8620b5ec16dd1c67bc598d94f7f665e3809",
+            "f8d8a45761590c00d60352425e9a7b00d4203f0078d38ef96a3a1da378535019",
+        ],
     ),
     (
         "memory_archivist.md",
@@ -36,9 +40,13 @@ const LEGACY_BUNDLED_PROMPTS: &[(&str, &[&str])] = &[
         "patrol.md",
         &["784b79593d2dc90e53b02c7e6af172dfa2a106dbe8a7bd157869b182a4351215"],
     ),
+    ("proactive_research.md", &[]),
     (
         "worker_calendar.md",
-        &["7d87c93261860d6580630aad07ac0cc436f2d40af3875935cc9f6d2baaa7e8c5"],
+        &[
+            "7d87c93261860d6580630aad07ac0cc436f2d40af3875935cc9f6d2baaa7e8c5",
+            "d304511d18ba8257b1891c97f2c9a350ca18d3959b92e2e646caa97df2d6239d",
+        ],
     ),
 ];
 static SECRET_ENV_KEYS: OnceLock<Vec<String>> = OnceLock::new();

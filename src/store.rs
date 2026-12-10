@@ -12,6 +12,7 @@ use crate::mailbox::BriefingKind;
 mod approval;
 mod history;
 mod hooks;
+pub mod proactivity;
 pub mod schedule;
 mod sessions;
 mod telegram;
@@ -21,6 +22,11 @@ mod worker;
 pub(crate) use history::PreparedHistorySummary;
 pub(crate) use hooks::{ServiceHookStatus, read_service_hook_statuses};
 pub use hooks::{HookRecord, HookRunRecord, HookUpsert};
+pub use proactivity::{
+    NewProactivityReport, OUTBOX_PROACTIVITY_PREFIX, PROACTIVE_RESEARCH_EVENT_PREFIX,
+    PROACTIVITY_DELIVERY_EVENT_PREFIX, ProactiveResearchState, ProactivityReportRecord,
+    StagedTrackingResearchOutcome, clean_non_empty_opt, research_subject_key,
+};
 pub use schedule::{
     JOB_DELIVERY_EVENT_PREFIX, JOB_WORKER_EVENT_PREFIX, JobOccurrenceRecord,
     JobWorkerReportRecord, KV_USER_CURRENT_TIMEZONE, OUTBOX_SCHED_PREFIX, ScheduleJobPatch,
@@ -52,7 +58,8 @@ const MIGRATION_0009: &str = include_str!("../migrations/0009_v03_muse_kernel.sq
 const MIGRATION_0010: &str = include_str!("../migrations/0010_v03_bugfixes.sql");
 const MIGRATION_0011: &str = include_str!("../migrations/0011_chat_history_compactions.sql");
 const MIGRATION_0016: &str = include_str!("../migrations/0016_v04_schedule.sql");
-const SCHEMA_VERSION: i64 = 16;
+const MIGRATION_0017: &str = include_str!("../migrations/0017_v04_proactive_research.sql");
+const SCHEMA_VERSION: i64 = 17;
 
 #[derive(Clone)]
 pub struct Store {
@@ -442,6 +449,9 @@ impl Store {
             }
             if version < 16 {
                 tx.execute_batch(MIGRATION_0016)?;
+            }
+            if version < 17 {
+                tx.execute_batch(MIGRATION_0017)?;
             }
             if version < SCHEMA_VERSION {
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
