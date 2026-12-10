@@ -78,8 +78,12 @@ impl Scheduler {
             let sched = Arc::clone(self);
             let shutdown = shutdown.clone();
             tokio::spawn(async move {
-                if let Err(err) =
-                    cron::run(&sched.cfg.scheduler.cron_tasks, &sched.store, shutdown).await
+                if let Err(err) = cron::run(
+                    &sched.cfg,
+                    &sched.store,
+                    shutdown,
+                )
+                .await
                 {
                     warn!(%err, "could not start cron scheduler");
                 }
@@ -119,7 +123,14 @@ impl Scheduler {
         if !self.cfg.scheduler.enabled {
             return Ok(0);
         }
-        cron::enqueue_due_all(&self.cfg.scheduler.cron_tasks, &self.store, now_ms)
+        let enqueued = cron::enqueue_due_all(
+            &self.cfg.scheduler.cron_tasks,
+            &self.cfg.timezone,
+            &self.store,
+            now_ms,
+        )?;
+        crate::tools::schedule::refresh_existing_schedule_projections(&self.store, &self.cfg);
+        Ok(enqueued)
     }
 
     pub async fn tick_once(&self) -> Result<()> {

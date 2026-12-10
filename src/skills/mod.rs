@@ -30,6 +30,7 @@ const FRONTMATTER_MAX_BYTES: u64 = 64 * 1024;
 const SKILL_TOOL_MAX_OUTPUT_BYTES: usize = 64 * 1024;
 const RESIDENT_TOOL_NAMES: &[&str] = &[
     "shell",
+    "pty",
     "read",
     "write",
     "edit",
@@ -41,6 +42,7 @@ const RESIDENT_TOOL_NAMES: &[&str] = &[
     "manage_subagents",
     "manage_hooks",
     "cron",
+    "schedule",
     "tracking",
     "browser",
     "ask_advisor",

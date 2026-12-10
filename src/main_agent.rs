@@ -2,6 +2,7 @@ mod chat_commands;
 mod cron;
 mod history;
 mod models;
+mod schedule;
 mod turn;
 
 use std::collections::{HashMap, VecDeque, hash_map::Entry};
@@ -33,15 +34,17 @@ use crate::mailbox::{
 };
 use crate::skills::{LoadSkillTool, SkillUnlockSink};
 use crate::store::{
-    BriefingReceipt, CompletedChatTurn, NewWakeupEvent, OutboundDeliveryRecord, OutboxClaimOutcome,
-    PendingReschedule, STOPPED_CALENDAR_OUTBOX_PREFIX, Store, now_ms,
+    BriefingReceipt, CompletedChatTurn, NewWakeupEvent, OUTBOX_SCHED_PREFIX,
+    OutboundDeliveryRecord, OutboxClaimOutcome, PendingReschedule,
+    STOPPED_CALENDAR_OUTBOX_PREFIX, Store, now_ms,
 };
 use crate::subagents::providers::ModelRegistry;
 use crate::subagents::{StoredSubagentCompletion, SubagentRuntime};
 use crate::tools::{
-    AskAdvisorTool, BrowserTool, CalTool, CalendarQuickActTool, CronTool, DispatchSubagentTool,
-    EditTool, InboxTool, ManageHooksTool, ManageSubagentsTool, MemoryTool, ReadTool, ShellTool,
-    TavilySearchTool, TrackingTool, WorkspacePolicy, WriteTool, format_ms_in_tz,
+    AskAdvisorTool, BrowserTool, CalTool, CalendarQuickActTool, DispatchSubagentTool, EditTool,
+    InboxTool, ManageHooksTool, ManageSubagentsTool, MemoryTool, PtyManager, PtyTool, ReadTool,
+    ScheduleTool, ShellTool, TavilySearchTool, TrackingTool, WorkspacePolicy, WriteTool,
+    format_ms_in_tz,
 };
 
 use self::models::{ModelsUnavailable, PrimaryAvailability, TurnModels};
@@ -151,6 +154,7 @@ pub struct MainAgent {
     channels: ChannelRegistry,
     card_router: Arc<CardRouter>,
     hook_runner: Arc<HookRunner>,
+    pty_manager: Arc<PtyManager>,
     reminder_delivery_lock: tokio::sync::Mutex<()>,
 }
 
@@ -224,6 +228,10 @@ impl MainAgent {
             .foreground_aliases()
             .map(|alias| (alias.to_string(), PrimaryAvailability::default()))
             .collect();
+        let pty_manager = Arc::new(PtyManager::new(
+            cfg.workspace.max_pty_sessions,
+            Duration::from_secs(cfg.workspace.pty_idle_timeout_secs),
+        ));
         Self {
             cfg,
             store,
@@ -236,6 +244,7 @@ impl MainAgent {
             channels,
             card_router,
             hook_runner,
+            pty_manager,
             reminder_delivery_lock: tokio::sync::Mutex::new(()),
         }
     }
@@ -1143,7 +1152,25 @@ impl MainAgent {
                         .await?;
                     self.store.finish_briefing_delivery(id, receipt)?;
                 } else {
-                    if id.starts_with(cron::OUTBOX_PREFIX) {
+                    if id.starts_with(OUTBOX_SCHED_PREFIX) {
+                        if let Some(item_id) = reply.tracked_item_id.as_deref()
+                            && !self.store.is_tracked_item_active(item_id)?
+                        {
+                            self.store.mark_outbound_delivery_sent(id)?;
+                            return Ok(());
+                        }
+                        if reply.messages.is_empty() {
+                            ch.send_proactive_outbox_text(&chat_id, &reply.text, id)
+                                .await?;
+                        } else {
+                            let mut texts = reply.messages;
+                            if !reply.text.is_empty() {
+                                texts.push(reply.text);
+                            }
+                            ch.send_proactive_outbox_texts(&self.store, &chat_id, &texts, id)
+                                .await?;
+                        }
+                    } else if id.starts_with(cron::OUTBOX_PREFIX) {
                         if let Some(item_id) = reply.tracked_item_id.as_deref()
                             && !self.store.is_tracked_item_active(item_id)?
                         {
@@ -1786,7 +1813,16 @@ impl MainAgent {
             .tool(ShellTool {
                 policy: Arc::clone(&workspace),
                 store: Some(self.store.clone()),
-            })
+            });
+        if self.cfg.workspace.pty_enabled {
+            builder = builder.tool(PtyTool {
+                manager: Arc::clone(&self.pty_manager),
+                policy: Arc::clone(&workspace),
+                store: Some(self.store.clone()),
+                session_scope: session_key.to_string(),
+            });
+        }
+        builder = builder
             .tool(ReadTool {
                 policy: Arc::clone(&workspace),
             })
@@ -1830,12 +1866,15 @@ impl MainAgent {
                 origin_chat_id: origin_chat_id.clone(),
             });
         if self.cfg.scheduler.enabled && self.cfg.scheduler.cron_tool {
-            builder = builder.tool(CronTool {
+            let workspace_root =
+                crate::tools::schedule::resolve_schedule_projection_root(&self.cfg, Some(&workspace));
+            builder = builder.tool(ScheduleTool {
                 store: self.store.clone(),
                 default_timezone: self.cfg.timezone.clone(),
                 static_tasks: self.cfg.scheduler.cron_tasks.clone(),
                 origin_channel: origin_channel_opt.clone(),
                 origin_chat_id: origin_chat_id.clone(),
+                workspace_root,
             });
         }
         if self.cfg.tracking.enabled {

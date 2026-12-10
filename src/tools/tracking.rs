@@ -14,7 +14,7 @@ use crate::store::{
 
 use super::{AgentToolError, InboundToolCall, format_ms_in_tz, parse_flexible_time_ms};
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Default, Serialize, JsonSchema)]
 pub struct TrackingToolArgs {
     /// Operation:
     /// - `"create"`: create a tracked item (`tracked_items`) and optional initial entry
@@ -59,7 +59,7 @@ pub struct TrackingToolArgs {
     /// Optional linked `aumn-cal` Todo ID.
     #[serde(default)]
     pub cal_todo_id: Option<String>,
-    /// Optional references to memory pages, workspace `GOAL.md`, or attachment paths.
+    /// Optional references to memory pages, workspace `GOAL.md`, `goal:<goal_id>`, or attachment paths.
     #[serde(default)]
     pub refs: Option<Vec<String>>,
     /// Target status for `set_status` (`"active"` or `"completed"`) or filter for `list`.
@@ -75,7 +75,7 @@ pub struct TrackingToolArgs {
     #[serde(default)]
     pub limit: Option<usize>,
     /// Pagination cursor (`"<effective_at_ms>:<seq>"`, returned as `next_cursor`) to retrieve older timeline pages in `get` / `timeline`.
-    #[serde(default, alias = "before_cursor")]
+    #[serde(default)]
     pub cursor: Option<String>,
     /// For `bind_check`: `"shared_hook"` (e.g. `"hub-digest"`), `"dedicated_hook"`, or `"cron"`.
     #[serde(default)]
@@ -98,6 +98,122 @@ pub struct TrackingToolArgs {
     /// Optional keywords matching this tracked item in group messages.
     #[serde(default)]
     pub keywords: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct RawTrackingToolArgs {
+    op: String,
+    #[serde(default)]
+    item_id: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    background: Option<String>,
+    #[serde(default)]
+    current_state: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    effective_at: Option<String>,
+    #[serde(default)]
+    source_kind: Option<String>,
+    #[serde(default)]
+    source_event_id: Option<String>,
+    #[serde(default)]
+    source_ref: Option<String>,
+    #[serde(default)]
+    goal_id: Option<String>,
+    #[serde(default)]
+    cal_event_id: Option<String>,
+    #[serde(default)]
+    cal_todo_id: Option<String>,
+    #[serde(default)]
+    refs: Option<Vec<String>>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    query: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    cursor: Option<String>,
+    #[serde(default)]
+    before_cursor: Option<String>,
+    #[serde(default)]
+    check_kind: Option<String>,
+    #[serde(default)]
+    target_name: Option<String>,
+    #[serde(default)]
+    cron: Option<String>,
+    #[serde(default)]
+    cron_prompt: Option<String>,
+    #[serde(default)]
+    source_filter: Option<String>,
+    #[serde(default)]
+    conversation_filter: Option<String>,
+    #[serde(default)]
+    keywords: Vec<String>,
+}
+
+impl<'de> Deserialize<'de> for TrackingToolArgs {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = RawTrackingToolArgs::deserialize(deserializer)?;
+        let cursor = match raw.cursor {
+            Some(s) if !s.trim().is_empty() => Some(s),
+            Some(empty) => raw
+                .before_cursor
+                .filter(|s| !s.trim().is_empty())
+                .or(Some(empty)),
+            None => raw.before_cursor,
+        };
+        let mut refs = raw.refs;
+        if let Some(raw_gid) = raw.goal_id.as_deref() {
+            let gid = raw_gid.trim();
+            match &mut refs {
+                Some(list) => {
+                    list.retain(|r| !r.trim().starts_with("goal:"));
+                    if !gid.is_empty() {
+                        list.push(format!("goal:{gid}"));
+                    }
+                }
+                None => {
+                    refs = Some(vec![format!("__patch_goal__:{gid}")]);
+                }
+            }
+        }
+        Ok(Self {
+            op: raw.op,
+            item_id: raw.item_id,
+            title: raw.title,
+            background: raw.background,
+            current_state: raw.current_state,
+            description: raw.description,
+            effective_at: raw.effective_at,
+            source_kind: raw.source_kind,
+            source_event_id: raw.source_event_id,
+            source_ref: raw.source_ref,
+            cal_event_id: raw.cal_event_id,
+            cal_todo_id: raw.cal_todo_id,
+            refs,
+            status: raw.status,
+            reason: raw.reason,
+            query: raw.query,
+            limit: raw.limit,
+            cursor,
+            check_kind: raw.check_kind,
+            target_name: raw.target_name,
+            cron: raw.cron,
+            cron_prompt: raw.cron_prompt,
+            source_filter: raw.source_filter,
+            conversation_filter: raw.conversation_filter,
+            keywords: raw.keywords,
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -153,7 +269,17 @@ impl Tool for TrackingTool {
     }
 
     fn parameters(&self) -> Value {
-        args_schema::<Self::Args>()
+        let mut schema = args_schema::<Self::Args>();
+        if let Some(props) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+            props.insert(
+                "goal_id".into(),
+                json!({
+                    "type": ["string", "null"],
+                    "description": "Optional linked `aumn-cal` Goal ID (mirrored to the Goal panel in `aumn-cal`)."
+                }),
+            );
+        }
+        schema
     }
 
     async fn call(
@@ -165,6 +291,36 @@ impl Tool for TrackingTool {
             .await
             .map_err(AgentToolError::from)
     }
+}
+
+fn goal_id_from_refs(refs: &[String]) -> Option<&str> {
+    refs.iter()
+        .find_map(|r| r.trim().strip_prefix("goal:"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn resolve_refs_with_goal_patch(
+    incoming: Option<&[String]>,
+    existing: Option<&[String]>,
+) -> Option<Vec<String>> {
+    let list = incoming?;
+    if list.len() == 1
+        && let Some(gid) = list[0].strip_prefix("__patch_goal__:")
+    {
+        let mut base: Vec<String> = existing
+            .unwrap_or(&[])
+            .iter()
+            .filter(|r| !r.trim().starts_with("goal:"))
+            .cloned()
+            .collect();
+        let gid = gid.trim();
+        if !gid.is_empty() {
+            base.push(format!("goal:{gid}"));
+        }
+        return Some(base);
+    }
+    Some(list.to_vec())
 }
 
 impl TrackingTool {
@@ -229,6 +385,8 @@ impl TrackingTool {
                         None => format!("trk_{}", uuid::Uuid::now_v7().simple()),
                     },
                 };
+                let resolved_refs =
+                    resolve_refs_with_goal_patch(args.refs.as_deref(), None).unwrap_or_default();
                 let (item, initial_update) = self.store.create_tracked_item(&NewTrackedItem {
                     item_id,
                     title: title.to_owned(),
@@ -239,19 +397,30 @@ impl TrackingTool {
                     effective_at_ms,
                     cal_event_id: args.cal_event_id,
                     cal_todo_id: args.cal_todo_id,
-                    refs: args.refs.unwrap_or_default(),
+                    refs: resolved_refs,
                     origin_channel: self.origin_channel.clone(),
                     origin_chat_id: self.origin_chat_id.clone(),
                     source_kind: args.source_kind.or_else(|| Some("user_chat".into())),
                     source_event_id: args.source_event_id,
                     source_ref: args.source_ref,
                 })?;
+                if let Some(cal) = self.store.cal_client() {
+                    cal.mirror_tracked_item_best_effort(
+                        &self.store,
+                        &item.item_id,
+                        goal_id_from_refs(&item.refs),
+                    )
+                    .await;
+                }
                 Ok(json!({
                     "item": item_view(&item, tz),
                     "initial_update": initial_update.as_ref().map(|u| update_view(u, tz)),
                 }))
             }
             "create_entry" | "append_update" | "update" => {
+                if let Some(cal) = self.store.cal_client() {
+                    cal.pull_cal_tracking_best_effort(&self.store).await;
+                }
                 let item_id = args
                     .item_id
                     .as_deref()
@@ -305,12 +474,22 @@ impl TrackingTool {
                     require_active: true,
                 })?;
                 match outcome {
-                    AppendTrackedUpdateOutcome::Appended { item, update } => Ok(json!({
-                        "status": "appended",
-                        "deduplicated": false,
-                        "item": item_view(&item, tz),
-                        "update": update_view(&update, tz),
-                    })),
+                    AppendTrackedUpdateOutcome::Appended { item, update } => {
+                        if let Some(cal) = self.store.cal_client() {
+                            cal.mirror_tracked_item_best_effort(
+                                &self.store,
+                                &item.item_id,
+                                goal_id_from_refs(&item.refs),
+                            )
+                            .await;
+                        }
+                        Ok(json!({
+                            "status": "appended",
+                            "deduplicated": false,
+                            "item": item_view(&item, tz),
+                            "update": update_view(&update, tz),
+                        }))
+                    }
                     AppendTrackedUpdateOutcome::Deduplicated { item, existing } => Ok(json!({
                         "status": "deduplicated",
                         "deduplicated": true,
@@ -326,13 +505,18 @@ impl TrackingTool {
                 }
             }
             "update_meta" => {
+                if let Some(cal) = self.store.cal_client() {
+                    cal.pull_cal_tracking_best_effort(&self.store).await;
+                }
                 let item_id = args
                     .item_id
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| anyhow!("`item_id` is required for `update_meta`"))?;
-                self.ensure_item_visible(item_id)?;
+                let existing = self.ensure_item_visible(item_id)?;
+                let resolved_refs =
+                    resolve_refs_with_goal_patch(args.refs.as_deref(), Some(&existing.refs));
                 let updated = self
                     .store
                     .update_tracked_item_metadata(
@@ -341,12 +525,23 @@ impl TrackingTool {
                         args.background.as_deref(),
                         args.cal_event_id.as_deref(),
                         args.cal_todo_id.as_deref(),
-                        args.refs.as_deref(),
+                        resolved_refs.as_deref(),
                     )?
                     .ok_or_else(|| anyhow!("tracked item `{item_id}` not found"))?;
+                if let Some(cal) = self.store.cal_client() {
+                    cal.mirror_tracked_item_best_effort(
+                        &self.store,
+                        &updated.item_id,
+                        goal_id_from_refs(&updated.refs),
+                    )
+                    .await;
+                }
                 Ok(json!({ "item": item_view(&updated, tz) }))
             }
             "bind_check" => {
+                if let Some(cal) = self.store.cal_client() {
+                    cal.pull_cal_tracking_best_effort(&self.store).await;
+                }
                 let item_id = args
                     .item_id
                     .as_deref()
@@ -491,6 +686,9 @@ impl TrackingTool {
                 Ok(json!({ "subscription": sub }))
             }
             "set_status" | "close" | "complete" => {
+                if let Some(cal) = self.store.cal_client() {
+                    cal.pull_cal_tracking_best_effort(&self.store).await;
+                }
                 let item_id = args
                     .item_id
                     .as_deref()
@@ -505,23 +703,48 @@ impl TrackingTool {
                         .as_deref()
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
-                        .ok_or_else(|| anyhow!("`status` (`active` or `completed`) is required"))?,
+                        .ok_or_else(|| {
+                            anyhow!("`status` (`active`, `paused`, or `completed`) is required")
+                        })?,
                 };
                 ensure!(
-                    matches!(target_status, "active" | "completed"),
-                    "`status` must be `active` or `completed`"
+                    matches!(target_status, "active" | "paused" | "completed"),
+                    "`status` must be `active`, `paused`, or `completed`"
                 );
+                let db_status = if target_status == "paused" {
+                    "active"
+                } else {
+                    target_status
+                };
                 let updated = self
                     .store
-                    .set_tracked_item_status(item_id, target_status, args.reason.as_deref())?
+                    .set_tracked_item_status(item_id, db_status, args.reason.as_deref())?
                     .ok_or_else(|| anyhow!("tracked item `{item_id}` not found"))?;
+                if target_status == "paused" {
+                    self.store.set_tracked_item_cal_paused(item_id, true)?;
+                }
+                if let Some(cal) = self.store.cal_client() {
+                    cal.mirror_tracked_item_best_effort(
+                        &self.store,
+                        &updated.item_id,
+                        goal_id_from_refs(&updated.refs),
+                    )
+                    .await;
+                }
                 let active_subs = self.store.list_tracked_item_subscriptions(item_id, true)?;
+                let mut view = item_view(&updated, tz);
+                if target_status == "paused" {
+                    view["paused"] = json!(true);
+                }
                 Ok(json!({
-                    "item": item_view(&updated, tz),
+                    "item": view,
                     "active_subscriptions": active_subs.len(),
                 }))
             }
             "list" | "search" => {
+                if let Some(cal) = self.store.cal_client() {
+                    cal.pull_cal_tracking_best_effort(&self.store).await;
+                }
                 let status_filter = match args.status.as_deref().map(str::trim) {
                     Some("all") => None,
                     Some(s) if !s.is_empty() => Some(s),
@@ -547,6 +770,9 @@ impl TrackingTool {
                 }))
             }
             "get" | "timeline" => {
+                if let Some(cal) = self.store.cal_client() {
+                    cal.pull_cal_tracking_best_effort(&self.store).await;
+                }
                 let item_id = args
                     .item_id
                     .as_deref()

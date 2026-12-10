@@ -73,10 +73,21 @@ pub(crate) enum TodoWrite {
         list_slug: String,
         parent_id: Option<String>,
         scheduled_event_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        goal_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tracked_item_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        priority: Option<u8>,
         due_date: Option<String>,
         due_at_ms: Option<i64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         legacy_external_id: Option<String>,
+    },
+    Patch {
+        todo_id: String,
+        version: i64,
+        patch: serde_json::Value,
     },
     Transition {
         todo_id: String,
@@ -115,6 +126,9 @@ impl TodoWrite {
                 list_slug,
                 parent_id,
                 scheduled_event_id,
+                goal_id,
+                tracked_item_id,
+                priority,
                 due_date,
                 due_at_ms,
                 ..
@@ -127,6 +141,15 @@ impl TodoWrite {
                     "scheduled_event_id": scheduled_event_id,
                     "external_id": external_id,
                 });
+                if let Some(gid) = goal_id {
+                    body["goal_id"] = serde_json::json!(gid);
+                }
+                if let Some(tid) = tracked_item_id {
+                    body["tracked_item_id"] = serde_json::json!(tid);
+                }
+                if let Some(p) = priority {
+                    body["priority"] = serde_json::json!(p);
+                }
                 if let Some(d) = due_date {
                     body["due_date"] = serde_json::json!(d);
                 }
@@ -139,6 +162,11 @@ impl TodoWrite {
                     keyed.add_todo(&body).await
                 }
             }
+            Self::Patch {
+                todo_id,
+                version,
+                patch,
+            } => keyed.patch_todo(todo_id, patch.clone(), Some(*version)).await,
             Self::Transition {
                 todo_id,
                 action,
@@ -169,6 +197,27 @@ impl TodoWrite {
                     return Ok(None);
                 }
                 Ok(first)
+            }
+            Self::Patch {
+                todo_id,
+                version,
+                patch,
+            } => {
+                let current = cal.get_todo(todo_id).await?;
+                if version.checked_add(1) != Some(current.version) {
+                    return Ok(None);
+                }
+                if let Some(expected_fields) = patch.as_object() {
+                    let current_val = serde_json::to_value(&current)?;
+                    let all_match = expected_fields.iter().all(|(k, expected_v)| {
+                        let actual_v = current_val.get(k).unwrap_or(&serde_json::Value::Null);
+                        actual_v == expected_v
+                    });
+                    if !all_match {
+                        return Ok(None);
+                    }
+                }
+                Ok(Some(current))
             }
             Self::Transition {
                 todo_id,
@@ -374,6 +423,25 @@ impl CalendarWrite {
 }
 
 impl CalendarQuickActTool {
+    pub fn new(
+        cal: CalClient,
+        timezone: impl Into<String>,
+        card_router: Arc<CardRouter>,
+        channel: Arc<dyn Channel>,
+        origin_chat_id: Option<String>,
+    ) -> Self {
+        Self {
+            cal,
+            timezone: timezone.into(),
+            card_router,
+            channel,
+            origin_chat_id,
+            inbound: None,
+            write_lock: Arc::new(tokio::sync::Mutex::new(())),
+            pending_reschedule: None,
+        }
+    }
+
     fn ensure_inbound_pending(&self) -> Result<()> {
         if let Some((store, channel, id)) = &self.inbound {
             anyhow::ensure!(

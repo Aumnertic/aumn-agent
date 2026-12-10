@@ -273,11 +273,12 @@ async fn cron_tool_schedules_lists_delivers_via_wakeup_and_cancels() -> Result<(
                         .to_string();
                     let part = if text.contains("每周五 18:00 汇总本周待办")
                         && !text.contains("next_scheduled_at_local")
+                        && !text.contains("汇总本周待办并发给用户")
                     {
-                        assert!(tools.contains("\"name\":\"cron\""));
+                        assert!(tools.contains("\"name\":\"schedule\""));
                         json!({
                             "functionCall": {
-                                "name": "cron",
+                                "name": "schedule",
                                 "args": {
                                     "op": "create",
                                     "task_id": "friday_todo_digest",
@@ -4391,7 +4392,8 @@ morning_briefing_time = "08:30"
         .await?;
         let sets = gemini_tool_sets.lock().unwrap();
         let tools = sets.last().unwrap();
-        assert!(tools.contains(&"cron".to_string()));
+        assert!(tools.contains(&"pty".to_string()));
+        assert!(tools.contains(&"schedule".to_string()));
         assert!(tools.contains(&"tracking".to_string()));
         assert!(
             !tools.contains(&"ask_advisor".to_string()),

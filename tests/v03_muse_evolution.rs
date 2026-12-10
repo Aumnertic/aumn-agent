@@ -1426,10 +1426,10 @@ Use `demo_ping` after loading this skill.
         );
         let tools_step1 = decl_names(&reqs[0]);
         let tools_step2 = decl_names(&reqs[1]);
-        assert_eq!(tools_step1.len(), 14);
-        assert_eq!(tools_step2.len(), 15);
-        assert_eq!(&tools_step2[..14], &tools_step1[..]);
-        assert_eq!(tools_step2[14], "demo_ping");
+        assert_eq!(tools_step1.len(), 15);
+        assert_eq!(tools_step2.len(), 16);
+        assert_eq!(&tools_step2[..15], &tools_step1[..]);
+        assert_eq!(tools_step2[15], "demo_ping");
     }
 
     // Turn 2 (< 4h): session retains `demo_ping` in its toolset automatically
@@ -1437,8 +1437,8 @@ Use `demo_ping` after loading this skill.
     {
         let reqs = state.gemini_requests.lock().unwrap();
         let tools_turn2 = decl_names(reqs.last().unwrap());
-        assert_eq!(tools_turn2.len(), 15);
-        assert_eq!(tools_turn2[14], "demo_ping");
+        assert_eq!(tools_turn2.len(), 16);
+        assert_eq!(tools_turn2[15], "demo_ping");
     }
 
     // Simulate > 4 hours of inactivity -> Turn 3 rotates to `#s1`, drops unlocked tools back to 14, and attaches carryover_summary
@@ -1454,7 +1454,7 @@ Use `demo_ping` after loading this skill.
         let reqs = state.gemini_requests.lock().unwrap();
         let turn3 = reqs.last().unwrap();
         let tools_turn3 = decl_names(turn3);
-        assert_eq!(tools_turn3.len(), 14, "rotation must reset unlocked tools");
+        assert_eq!(tools_turn3.len(), 15, "rotation must reset unlocked tools");
         assert!(!tools_turn3.contains(&"demo_ping".to_string()));
         let req3_str = serde_json::to_string(turn3)?;
         assert!(req3_str.contains("上一段会话要点衔接"));

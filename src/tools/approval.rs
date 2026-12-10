@@ -351,6 +351,10 @@ impl Permit {
         self.persist(ReceiptState::Started, false)
     }
 
+    pub(crate) fn mark_started(&self) -> Result<()> {
+        self.claim()
+    }
+
     pub(crate) fn spawn(&self, cmd: &mut Command) -> Result<Child> {
         self.claim()?;
         match cmd.spawn() {

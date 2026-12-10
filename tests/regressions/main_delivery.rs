@@ -355,6 +355,10 @@ async fn multi_bubble_delimiter_replies_keep_their_chat_and_resume_after_partial
         let main = build_main(&cfg, store.clone(), tg.clone(), &tx);
         Ok((store, tg, main))
     };
+    let tg_bubbles: Vec<String> = SPLIT_BUBBLES
+        .iter()
+        .map(|b| aumn_agent::channels::telegram::html::markdown_to_telegram_html(b))
+        .collect();
     let sent_texts = || {
         state
             .tg_sent_messages
@@ -363,6 +367,7 @@ async fn multi_bubble_delimiter_replies_keep_their_chat_and_resume_after_partial
             .iter()
             .map(|message| {
                 assert_eq!(message["chat_id"], "20002");
+                assert_eq!(message["parse_mode"], "HTML");
                 message["text"].as_str().unwrap().to_owned()
             })
             .collect::<Vec<_>>()
@@ -380,7 +385,7 @@ async fn multi_bubble_delimiter_replies_keep_their_chat_and_resume_after_partial
     let outbox_id = "outbox_reply_telegram_101";
     assert!(!store.is_inbound_update_pending("telegram", 101)?);
     assert!(store.is_outbox_pending(outbox_id)?);
-    assert_eq!(sent_texts(), SPLIT_BUBBLES[..1]);
+    assert_eq!(sent_texts(), tg_bubbles[..1]);
     drop((main, tg, router, store));
 
     let (store, _, main) = open()?;
@@ -395,24 +400,24 @@ async fn multi_bubble_delimiter_replies_keep_their_chat_and_resume_after_partial
         .await
         .unwrap_err();
     assert_eq!(error.to_string(), "Telegram is unavailable");
-    assert_eq!(sent_texts(), SPLIT_BUBBLES[..1]);
+    assert_eq!(sent_texts(), tg_bubbles[..1]);
 
     let lost_response = main.handle_event(delivery.clone()).await.unwrap_err();
     assert!(lost_response.is::<aumn_agent::channels::telegram::TelegramTransportError>());
     assert!(store.is_outbox_pending(outbox_id)?);
-    assert_eq!(sent_texts(), SPLIT_BUBBLES[..3]);
+    assert_eq!(sent_texts(), tg_bubbles[..3]);
     main.handle_event(delivery.clone()).await?;
     main.handle_event(delivery).await?;
     assert!(store.is_outbox_sent(outbox_id)?);
     assert_eq!(
         sent_texts(),
         [
-            SPLIT_BUBBLES[0],
-            SPLIT_BUBBLES[1],
-            SPLIT_BUBBLES[2],
-            SPLIT_BUBBLES[2],
-            SPLIT_BUBBLES[3],
-            SPLIT_BUBBLES[4],
+            tg_bubbles[0].as_str(),
+            tg_bubbles[1].as_str(),
+            tg_bubbles[2].as_str(),
+            tg_bubbles[2].as_str(),
+            tg_bubbles[3].as_str(),
+            tg_bubbles[4].as_str(),
         ]
     );
     assert_eq!(

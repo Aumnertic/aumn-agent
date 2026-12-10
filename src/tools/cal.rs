@@ -1,32 +1,75 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use reqwest::Method;
 use rig_core::tool::{Tool, ToolContext, args_schema};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::{
     AgentToolError, CalendarQuickActArgs, CalendarQuickActTool,
     calendar::{LegacyTodoPosition, TodoWrite},
-    parse_flexible_time_ms,
+    InboundToolCall, parse_flexible_time_ms,
 };
+use crate::cal_client::CalMilestone;
 use crate::inbox_client::url_encode;
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct CalArgs {
     #[serde(flatten)]
     pub calendar: CalendarQuickActArgs,
-    /// Todo ID for complete_todo, reopen_todo, cancel_todo.
+    /// Todo ID for update_todo, confirm_todo, dismiss_todo, complete_todo, reopen_todo, cancel_todo.
+    #[serde(default)]
     pub todo_id: Option<String>,
-    /// Version from the current Todo, required for Todo transitions.
+    /// Goal ID for get_goal, update_goal, complete_goal, pause_goal, reopen_goal, archive_goal, toggle_goal_milestone, or linking a Todo.
+    #[serde(default)]
+    pub goal_id: Option<String>,
+    /// Optional tracked_item_id when linking a Todo in aumn-cal.
+    #[serde(default)]
+    pub tracked_item_id: Option<String>,
+    /// Version from the current Todo or Goal (optional on update_todo/goal ops; required for Todo state transitions).
+    #[serde(default)]
     pub version: Option<i64>,
-    /// YYYY-MM-DD for a date-only Todo, or a datetime for a precise deadline.
+    /// YYYY-MM-DD for a date-only Todo (or Goal `target_date` fallback), or a datetime for a precise Todo deadline (`""` clears due on update_todo).
+    #[serde(default)]
     pub due: Option<String>,
+    /// Notes for Todos or summary/vision for Goals.
+    #[serde(default)]
     pub notes: Option<String>,
+    /// Goal summary / success criteria (alias for `notes` on Goal operations).
+    #[serde(default)]
+    pub summary: Option<String>,
+    /// Goal horizon: `"short"` | `"quarter"` | `"semester"` | `"year"` | `"long_term"`.
+    #[serde(default)]
+    pub horizon: Option<String>,
+    /// Goal target date (`YYYY-MM-DD`).
+    #[serde(default)]
+    pub target_date: Option<String>,
+    /// Goal milestones list (`[{id?, title, done?, target_date?}]`) for `add_goal` / `update_goal`.
+    #[serde(default)]
+    pub milestones: Option<Vec<CalMilestone>>,
+    /// Milestone ID for `toggle_goal_milestone`.
+    #[serde(default)]
+    pub milestone_id: Option<String>,
+    /// Explicit Goal progress percentage (`0..=100`) override; omit to auto-compute from milestones, todos, and tracking.
+    #[serde(default)]
+    pub progress_pct: Option<u8>,
+    /// Set `true` on `update_goal` to clear a manual `progress_pct` override back to automatic rollup.
+    #[serde(default)]
+    pub auto_progress: Option<bool>,
+    /// Priority (`0` low .. `3` urgent) for Todos or Goals.
+    #[serde(default)]
+    pub priority: Option<u8>,
+    /// Optional status transition reason for Goal operations.
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
     pub list: Option<String>,
+    #[serde(default)]
     pub parent_id: Option<String>,
+    #[serde(default)]
     pub scheduled_event_id: Option<String>,
-    /// Status filter for list_todos, such as todo or done.
+    /// Status filter for list_todos or list_goals.
+    #[serde(default)]
     pub status: Option<String>,
 }
 
@@ -59,6 +102,12 @@ impl CalTool {
                 if let Some(list) = &args.list {
                     params.push(format!("list_slug={}", url_encode(list)));
                 }
+                if let Some(gid) = &args.goal_id {
+                    params.push(format!("goal_id={}", url_encode(gid)));
+                }
+                if let Some(tid) = &args.tracked_item_id {
+                    params.push(format!("tracked_item_id={}", url_encode(tid)));
+                }
                 let path = if params.is_empty() {
                     "/v1/todos".to_string()
                 } else {
@@ -75,6 +124,9 @@ impl CalTool {
                     .filter(|s| !s.is_empty())
                     .context("title is required")?
                     .to_owned();
+                if let Some(p) = args.priority {
+                    ensure!(p <= 3, "priority must be 0..=3");
+                }
                 let (due_date, due_at_ms) = if let Some(due) = &args.due {
                     if let Ok(date) = due.trim().parse::<jiff::civil::Date>() {
                         (Some(date.to_string()), None)
@@ -96,6 +148,9 @@ impl CalTool {
                             list_slug: args.list.as_deref().unwrap_or("inbox").to_owned(),
                             parent_id: args.parent_id.clone(),
                             scheduled_event_id: args.scheduled_event_id.clone(),
+                            goal_id: args.goal_id.clone(),
+                            tracked_item_id: args.tracked_item_id.clone(),
+                            priority: args.priority,
                             due_date,
                             due_at_ms,
                             legacy_external_id: None,
@@ -104,8 +159,253 @@ impl CalTool {
                     )
                     .await
             }
+            "update_todo" | "edit_todo" => {
+                let todo_id = args
+                    .todo_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .context("todo_id is required for update_todo")?
+                    .to_owned();
+                if let Some(p) = args.priority {
+                    ensure!(p <= 3, "priority must be 0..=3");
+                }
+                let version = match args.version {
+                    Some(v) => v,
+                    None => cal.get_todo(&todo_id).await?.version,
+                };
+                let mut patch = serde_json::Map::new();
+                if let Some(title) = args
+                    .calendar
+                    .title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    patch.insert("title".into(), json!(title));
+                }
+                if let Some(notes) = &args.notes {
+                    patch.insert("notes".into(), json!(notes));
+                }
+                if let Some(list) = &args.list {
+                    patch.insert("list_slug".into(), json!(list));
+                }
+                if let Some(parent_id) = &args.parent_id {
+                    let v = parent_id.trim();
+                    patch.insert(
+                        "parent_id".into(),
+                        if v.is_empty() { Value::Null } else { json!(v) },
+                    );
+                }
+                if let Some(ev_id) = &args.scheduled_event_id {
+                    let v = ev_id.trim();
+                    patch.insert(
+                        "scheduled_event_id".into(),
+                        if v.is_empty() { Value::Null } else { json!(v) },
+                    );
+                }
+                if let Some(gid) = &args.goal_id {
+                    let v = gid.trim();
+                    patch.insert(
+                        "goal_id".into(),
+                        if v.is_empty() { Value::Null } else { json!(v) },
+                    );
+                }
+                if let Some(tid) = &args.tracked_item_id {
+                    let v = tid.trim();
+                    patch.insert(
+                        "tracked_item_id".into(),
+                        if v.is_empty() { Value::Null } else { json!(v) },
+                    );
+                }
+                if let Some(p) = args.priority {
+                    patch.insert("priority".into(), json!(p));
+                }
+                if let Some(due) = &args.due {
+                    let raw = due.trim();
+                    if raw.is_empty() {
+                        patch.insert("due_date".into(), Value::Null);
+                        patch.insert("due_at_ms".into(), Value::Null);
+                    } else if let Ok(date) = raw.parse::<jiff::civil::Date>() {
+                        patch.insert("due_date".into(), json!(date.to_string()));
+                        patch.insert("due_at_ms".into(), Value::Null);
+                    } else {
+                        let ms = parse_flexible_time_ms(raw, &self.0.timezone)?;
+                        patch.insert("due_date".into(), Value::Null);
+                        patch.insert("due_at_ms".into(), json!(ms));
+                    }
+                }
+                ensure!(
+                    !patch.is_empty(),
+                    "update_todo requires at least one field to update"
+                );
+                self.0
+                    .execute_todo_intent(
+                        TodoWrite::Patch {
+                            todo_id,
+                            version,
+                            patch: Value::Object(patch),
+                        },
+                        None,
+                    )
+                    .await
+            }
+            "list_goals" => {
+                cal.list_goals(
+                    args.status.as_deref(),
+                    args.horizon.as_deref(),
+                    args.calendar.category.as_deref(),
+                )
+                .await
+            }
+            "get_goal" => {
+                let gid = args
+                    .goal_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .context("goal_id is required for get_goal")?;
+                cal.get_goal(gid).await
+            }
+            "add_goal" => {
+                let title = args
+                    .calendar
+                    .title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .context("title is required for add_goal")?;
+                let mut body = json!({
+                    "title": title,
+                    "summary": args.summary.as_deref().or(args.notes.as_deref()).unwrap_or_default(),
+                    "category": args.calendar.category.as_deref().unwrap_or("general"),
+                    "horizon": args.horizon.as_deref().unwrap_or("quarter"),
+                });
+                if let Some(gid) = args.goal_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    body["id"] = json!(gid);
+                }
+                if let Some(td) = args
+                    .target_date
+                    .as_deref()
+                    .or(args.due.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    body["target_date"] = json!(td);
+                }
+                if let Some(ms) = &args.milestones {
+                    body["milestones"] = serde_json::to_value(ms)?;
+                }
+                if let Some(pct) = args.progress_pct {
+                    body["progress_pct"] = json!(pct);
+                }
+                if let Some(p) = args.priority {
+                    body["priority"] = json!(p);
+                }
+                let keyed = match InboundToolCall::from_context(context)
+                    .map_err(|e| anyhow::anyhow!(e.0))?
+                {
+                    Some(k) => cal.with_write_key(&k),
+                    None => cal.clone(),
+                };
+                let goal = keyed.add_goal(&body).await?;
+                Ok(serde_json::to_value(goal)?)
+            }
+            "update_goal" | "edit_goal" => {
+                let gid = args
+                    .goal_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .context("goal_id is required for update_goal")?;
+                let mut patch = serde_json::Map::new();
+                if let Some(title) = args
+                    .calendar
+                    .title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    patch.insert("title".into(), json!(title));
+                }
+                if let Some(sum) = args.summary.as_ref().or(args.notes.as_ref()) {
+                    patch.insert("summary".into(), json!(sum));
+                }
+                if let Some(cat) = &args.calendar.category {
+                    patch.insert("category".into(), json!(cat));
+                }
+                if let Some(h) = &args.horizon {
+                    patch.insert("horizon".into(), json!(h));
+                }
+                if let Some(td) = args.target_date.as_ref().or(args.due.as_ref()) {
+                    let v = td.trim();
+                    patch.insert(
+                        "target_date".into(),
+                        if v.is_empty() { Value::Null } else { json!(v) },
+                    );
+                }
+                if let Some(ms) = &args.milestones {
+                    patch.insert("milestones".into(), serde_json::to_value(ms)?);
+                }
+                if args.auto_progress == Some(true) {
+                    patch.insert("progress_pct".into(), Value::Null);
+                } else if let Some(pct) = args.progress_pct {
+                    patch.insert("progress_pct".into(), json!(pct));
+                }
+                if let Some(p) = args.priority {
+                    patch.insert("priority".into(), json!(p));
+                }
+                ensure!(
+                    !patch.is_empty(),
+                    "update_goal requires at least one field to update"
+                );
+                let goal = cal
+                    .patch_goal(gid, Value::Object(patch), args.version)
+                    .await?;
+                Ok(serde_json::to_value(goal)?)
+            }
+            op @ ("complete_goal"
+            | "pause_goal"
+            | "reopen_goal"
+            | "archive_goal"
+            | "toggle_goal_milestone") => {
+                let gid = args
+                    .goal_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .context("goal_id is required")?;
+                let action = match op {
+                    "complete_goal" => "complete",
+                    "pause_goal" => "pause",
+                    "reopen_goal" => "reopen",
+                    "archive_goal" => "archive",
+                    "toggle_goal_milestone" => "toggle_milestone",
+                    _ => unreachable!(),
+                };
+                if action == "toggle_milestone" {
+                    ensure!(
+                        args.milestone_id
+                            .as_deref()
+                            .is_some_and(|s| !s.trim().is_empty()),
+                        "milestone_id is required for toggle_goal_milestone"
+                    );
+                }
+                let goal = cal
+                    .transition_goal(
+                        gid,
+                        action,
+                        args.version,
+                        args.reason.as_deref(),
+                        args.milestone_id.as_deref(),
+                    )
+                    .await?;
+                Ok(serde_json::to_value(goal)?)
+            }
             op => {
                 let (action, expected_status) = match op {
+                    "confirm_todo" => ("confirm", "todo"),
+                    "dismiss_todo" => ("dismiss", "dismissed"),
                     "complete_todo" => ("complete", "done"),
                     "reopen_todo" => ("reopen", "todo"),
                     "cancel_todo" => ("cancel", "cancelled"),
@@ -116,7 +416,10 @@ impl CalTool {
                     .as_deref()
                     .context("todo_id is required")?
                     .to_owned();
-                let version = args.version.context("version is required")?;
+                let version = match args.version {
+                    Some(v) => v,
+                    None => cal.get_todo(&todo_id).await?.version,
+                };
                 self.0
                     .execute_todo_intent(
                         TodoWrite::Transition {
@@ -140,7 +443,11 @@ impl Tool for CalTool {
     type Error = AgentToolError;
 
     fn description(&self) -> String {
-        "Read the local calendar and personal todos. Operations: agenda, list, list_todos. For explicit user requests use create_confirmed, reschedule, update, cancel, restore, add_todo, propose_todo (send a confirmation card), complete_todo, reopen_todo, cancel_todo.".into()
+        "Read and manage the local calendar, personal todos, and long-horizon goals in aumn-cal. \
+         Read ops: agenda, list, list_todos, list_goals, get_goal. \
+         Event ops: create_confirmed, reschedule, update, cancel, restore. \
+         Todo ops: add_todo, propose_todo (sends confirmation card), update_todo, confirm_todo, dismiss_todo, complete_todo, reopen_todo, cancel_todo (supports subtasks via parent_id, priority 0..3, list, goal_id, tracked_item_id). \
+         Goal ops: add_goal, update_goal, complete_goal, pause_goal, reopen_goal, archive_goal, toggle_goal_milestone.".into()
     }
 
     fn parameters(&self) -> Value {

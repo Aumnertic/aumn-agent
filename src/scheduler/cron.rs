@@ -246,19 +246,21 @@ impl CronOccurrence {
 
 pub(crate) fn enqueue_due_all(
     configs: &[CronTaskConfig],
+    default_timezone: &str,
     store: &Store,
     now: i64,
 ) -> Result<usize> {
     let tasks = compile_tasks(configs)?;
-    enqueue_due(&tasks, store, now)
+    enqueue_due_with_tz(&tasks, default_timezone, store, now)
 }
 
 pub(super) async fn run(
-    configs: &[CronTaskConfig],
+    cfg: &crate::config::AgentConfig,
     store: &Store,
     shutdown: CancellationToken,
 ) -> Result<()> {
-    let tasks = compile_tasks(configs)?;
+    let tasks = compile_tasks(&cfg.scheduler.cron_tasks)?;
+    crate::tools::schedule::refresh_existing_schedule_projections(store, cfg);
     let mut ticker = tokio::time::interval(Duration::from_secs(10));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -267,15 +269,26 @@ pub(super) async fn run(
             _ = shutdown.cancelled() => return Ok(()),
             _ = ticker.tick() => {}
         }
-        if let Err(err) = enqueue_due(&tasks, store, now_ms()) {
-            warn!(%err, "could not enqueue due cron tasks");
+        match enqueue_due_with_tz(&tasks, &cfg.timezone, store, now_ms()) {
+            Ok(_) => crate::tools::schedule::refresh_existing_schedule_projections(store, cfg),
+            Err(err) => warn!(%err, "could not enqueue due cron tasks"),
         }
     }
 }
 
+#[cfg(test)]
 fn enqueue_due(tasks: &[CronTask<'_>], store: &Store, now: i64) -> Result<usize> {
-    // Match only the current UTC minute. A skipped local minute never matches,
-    // and repeated local minutes have distinct timestamps.
+    enqueue_due_with_tz(tasks, "UTC", store, now)
+}
+
+fn enqueue_due_with_tz(
+    tasks: &[CronTask<'_>],
+    default_timezone: &str,
+    store: &Store,
+    now: i64,
+) -> Result<usize> {
+    // Match only the current UTC minute for static config tasks. A skipped local minute
+    // never matches, and repeated local minutes have distinct timestamps.
     let scheduled_at_ms = now.div_euclid(MINUTE_MS) * MINUTE_MS;
     let scheduled_at = Timestamp::from_millisecond(scheduled_at_ms)?;
     let mut enqueued = 0;
@@ -302,46 +315,7 @@ fn enqueue_due(tasks: &[CronTask<'_>], store: &Store, now: i64) -> Result<usize>
             })?);
         }
     }
-    for dyn_task in store.list_scheduled_cron_tasks(false, None)? {
-        if static_ids.contains(dyn_task.task_id.as_str()) {
-            continue;
-        }
-        if scheduled_at_ms <= dyn_task.created_at_ms {
-            continue;
-        }
-        if let Some(item_id) = dyn_task.tracked_item_id.as_deref()
-            && !store.is_tracked_item_active(item_id)?
-        {
-            continue;
-        }
-        let Ok(cron) = parse_five_field_cron(&dyn_task.cron_expr, &dyn_task.task_id) else {
-            warn!(task_id = %dyn_task.task_id, "skipping dynamic cron task with invalid expression");
-            continue;
-        };
-        let Ok(tz) = TimeZone::get(&dyn_task.timezone) else {
-            warn!(task_id = %dyn_task.task_id, "skipping dynamic cron task with invalid timezone");
-            continue;
-        };
-        if cron_matches_at(&cron, &tz, scheduled_at)? {
-            let occurrence = CronOccurrence {
-                task_id: dyn_task.task_id.clone(),
-                scheduled_at_ms,
-            };
-            enqueued += usize::from(store.enqueue_wakeup_event(&NewWakeupEvent {
-                event_id: occurrence.event_id(),
-                source_kind: "timer_task".into(),
-                priority: PRIORITY_TIMER_TASK,
-                channel: dyn_task.target_channel.clone(),
-                chat_id: dyn_task.target_chat_id.clone(),
-                coalesce_key: None,
-                respect_quiet: false,
-                payload_json: serde_json::to_string(&occurrence)?,
-                debounce_ms: 0,
-                max_coalesce_ms: 0,
-                available_at_ms: Some(scheduled_at_ms),
-            })?);
-        }
-    }
+    enqueued += store.enqueue_due_scheduled_jobs(default_timezone, &static_ids, now)?;
     Ok(enqueued)
 }
 

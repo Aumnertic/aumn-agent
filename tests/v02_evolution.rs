@@ -160,6 +160,7 @@ mod gemini {
             tools,
             [
                 "shell",
+                "pty",
                 "read",
                 "write",
                 "edit",
@@ -170,7 +171,7 @@ mod gemini {
                 "dispatch_subagent",
                 "manage_subagents",
                 "manage_hooks",
-                "cron",
+                "schedule",
                 "tracking",
             ]
         );

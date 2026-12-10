@@ -21,6 +21,7 @@ const LEGACY_BUNDLED_PROMPTS: &[(&str, &[&str])] = &[
             "c4ee9dae44e268f3792d1471c35301fd0bbe84a86001f204456654c7adfe7f22",
             "e259f1170b97af9734bc6c81b41a115cb0dfb0f0537b04e3b011b4920fda17db",
             "59752a46cdb011c2d63d5f53f1b44b91c06be8d904e603d87bb49f83999969b3",
+            "84cd39a5eff9f6ce67fe957cb1cf58e0d84c7317343023244937e2546d5b9b1d",
         ],
     ),
     (
@@ -82,13 +83,19 @@ pub fn migrate(path: &Path) -> Result<()> {
     {
         workspace.insert("main_mode", value("full-access"));
     }
+    if !workspace.contains_key("pty_enabled") {
+        workspace.insert("pty_enabled", value(true));
+    }
     let scheduler = doc
         .entry("scheduler")
         .or_insert_with(|| Item::Table(Table::new()))
         .as_table_like_mut()
         .context("scheduler must be a TOML table")?;
+    let legacy_schedule_tool = scheduler
+        .remove("schedule_tool")
+        .and_then(|item| item.as_bool());
     if !scheduler.contains_key("cron_tool") {
-        scheduler.insert("cron_tool", value(true));
+        scheduler.insert("cron_tool", value(legacy_schedule_tool.unwrap_or(true)));
     }
     let tracking = doc
         .entry("tracking")

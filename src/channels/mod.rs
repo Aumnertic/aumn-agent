@@ -160,6 +160,20 @@ pub trait Channel: Send + Sync {
     ) -> Result<()> {
         self.send_outbox_text(chat_id, text, delivery_id).await
     }
+    async fn send_proactive_outbox_texts(
+        &self,
+        store: &Store,
+        chat_id: &str,
+        texts: &[String],
+        delivery_id: &str,
+    ) -> Result<()> {
+        let sent = store.outbox_text_parts_sent(delivery_id)?;
+        for (index, text) in texts.iter().enumerate().skip(sent) {
+            self.send_proactive_text(chat_id, text).await?;
+            store.mark_outbox_text_part(delivery_id, index)?;
+        }
+        Ok(())
+    }
     async fn send_proactive_card(&self, chat_id: &str, card: &OutboundCard) -> Result<String> {
         self.send_card(chat_id, card).await
     }

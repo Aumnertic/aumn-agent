@@ -1696,6 +1696,27 @@ impl ConfigWorkspace {
             false,
             &[],
         );
+        push(
+            &mut entries,
+            "workspace.pty_enabled",
+            json!(eff.workspace.pty_enabled),
+            false,
+            &["AUMN_PTY_ENABLED"],
+        );
+        push(
+            &mut entries,
+            "workspace.max_pty_sessions",
+            json!(eff.workspace.max_pty_sessions),
+            false,
+            &[],
+        );
+        push(
+            &mut entries,
+            "workspace.pty_idle_timeout_secs",
+            json!(eff.workspace.pty_idle_timeout_secs),
+            false,
+            &[],
+        );
 
         push(
             &mut entries,
@@ -1915,7 +1936,10 @@ impl ConfigWorkspace {
 
     /// Read any dotted config key or secret key (`GEMINI_API_KEY` / `secrets.GEMINI_API_KEY`).
     pub fn get_entry(&self, raw_key: &str, reveal: bool) -> Result<ConfigEntry> {
-        let key = raw_key.trim();
+        let key = match raw_key.trim() {
+            "scheduler.schedule_tool" => "scheduler.cron_tool",
+            other => other,
+        };
         ensure!(!key.is_empty(), "配置键名不能为空");
 
         if let Some(env_key) = self.classify_as_secret_env_key(key) {
@@ -2061,7 +2085,10 @@ impl ConfigWorkspace {
 
     /// Type-aware & validated setter across `agent.toml`, `secrets.env`, and `mcp/config.toml`.
     pub fn set_key(&mut self, raw_key: &str, raw_value: &str) -> Result<SetOutcome> {
-        let key = raw_key.trim();
+        let key = match raw_key.trim() {
+            "scheduler.schedule_tool" => "scheduler.cron_tool",
+            other => other,
+        };
         ensure!(!key.is_empty(), "配置键名不能为空");
 
         // 1. Check credential routing to secrets.env
@@ -2129,7 +2156,10 @@ impl ConfigWorkspace {
 
     /// Remove an explicit override, optional route, dynamic entry, or secret key.
     pub fn unset_key(&mut self, raw_key: &str) -> Result<UnsetOutcome> {
-        let key = raw_key.trim();
+        let key = match raw_key.trim() {
+            "scheduler.schedule_tool" => "scheduler.cron_tool",
+            other => other,
+        };
         ensure!(!key.is_empty(), "配置键名不能为空");
 
         // Credential aliases unset both `agent.toml` field and canonical `secrets.env` key in profile mode
@@ -2208,6 +2238,17 @@ impl ConfigWorkspace {
                 }
                 _ => bail!("无效的模型别名路径 `{key}`"),
             };
+            self.modified_keys.insert(key.to_string());
+            return Ok(UnsetOutcome {
+                canonical_key: key.to_string(),
+                target_file: "agent.toml",
+                removed,
+            });
+        }
+
+        if key == "scheduler.cron_tool" {
+            let mut removed = remove_toml_path(&mut self.agent_doc, &["scheduler", "cron_tool"]);
+            removed |= remove_toml_path(&mut self.agent_doc, &["scheduler", "schedule_tool"]);
             self.modified_keys.insert(key.to_string());
             return Ok(UnsetOutcome {
                 canonical_key: key.to_string(),
@@ -3210,13 +3251,23 @@ impl ConfigWorkspace {
             | "browser.enabled"
             | "patrol.enabled"
             | "scheduler.enabled"
-            | "scheduler.cron_tool"
+            | "scheduler.cron_tool" => {
+                remove_toml_path(&mut self.agent_doc, &["scheduler", "schedule_tool"]);
+                ValSpec::Set(TomlValue::from(parse_bool_strict(key, raw_val)?), false)
+            }
             | "tracking.enabled"
             | "hooks.enabled"
             | "hooks.seed_builtins"
             | "memory.enabled"
             | "memory.auto_git_commit"
-            | "skills.enabled" => ValSpec::Set(TomlValue::from(parse_bool_strict(key, raw_val)?), false),
+            | "skills.enabled"
+            | "workspace.pty_enabled" => ValSpec::Set(TomlValue::from(parse_bool_strict(key, raw_val)?), false),
+
+            "workspace.max_pty_sessions" | "workspace.pty_idle_timeout_secs" => {
+                let n = parse_i64_u64(key, raw_val, false)?;
+                ensure!(n >= 1, "配置项 `{key}` 必须大于等于 1");
+                ValSpec::Set(TomlValue::from(n), false)
+            }
 
             // Unsigned integers
             "identity.break_glass_debounce_ms"
@@ -3342,6 +3393,11 @@ impl ConfigWorkspace {
                 }
                 return None;
             }
+        }
+        if key == "scheduler.cron_tool" {
+            return (toml_doc_has_path(&self.agent_doc, &["scheduler", "cron_tool"])
+                || toml_doc_has_path(&self.agent_doc, &["scheduler", "schedule_tool"]))
+            .then_some(ValueSource::AgentToml);
         }
         let segs: Vec<&str> = key.split('.').collect();
         toml_doc_has_path(&self.agent_doc, &segs).then_some(ValueSource::AgentToml)
@@ -3674,6 +3730,9 @@ fn validate_known_agent_toml_key(key: &str) -> Result<()> {
             | "workspace.shell_timeout_secs"
             | "workspace.max_shell_timeout_secs"
             | "workspace.max_output_bytes"
+            | "workspace.pty_enabled"
+            | "workspace.max_pty_sessions"
+            | "workspace.pty_idle_timeout_secs"
             | "inspect.allowed_roots"
             | "inspect.max_output_bytes"
             | "inspect.git_timeout_ms"

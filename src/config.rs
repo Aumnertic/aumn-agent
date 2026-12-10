@@ -211,6 +211,9 @@ pub struct WorkspaceToolsConfig {
     pub max_shell_timeout_secs: u64,
     pub max_output_bytes: usize,
     pub main_mode: MainMode,
+    pub pty_enabled: bool,
+    pub max_pty_sessions: usize,
+    pub pty_idle_timeout_secs: u64,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -238,6 +241,9 @@ impl Default for WorkspaceToolsConfig {
             max_shell_timeout_secs: 120,
             max_output_bytes: 32 * 1024,
             main_mode: MainMode::default(),
+            pty_enabled: true,
+            max_pty_sessions: 8,
+            pty_idle_timeout_secs: 1800,
         }
     }
 }
@@ -839,8 +845,7 @@ impl Default for PatrolConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Clone, Serialize)]
 pub struct SchedulerConfig {
     pub enabled: bool,
     pub cron_tool: bool,
@@ -850,6 +855,57 @@ pub struct SchedulerConfig {
     pub default_reminder_lead_mins: Vec<i64>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub cron_tasks: Vec<CronTaskConfig>,
+}
+
+#[derive(Deserialize)]
+#[serde(default)]
+struct RawSchedulerConfig {
+    enabled: bool,
+    cron_tool: Option<bool>,
+    schedule_tool: Option<bool>,
+    tick_secs: u64,
+    morning_briefing_time: String,
+    evening_briefing_time: String,
+    default_reminder_lead_mins: Vec<i64>,
+    cron_tasks: Vec<CronTaskConfig>,
+}
+
+impl Default for RawSchedulerConfig {
+    fn default() -> Self {
+        let base = SchedulerConfig::default();
+        Self {
+            enabled: base.enabled,
+            cron_tool: None,
+            schedule_tool: None,
+            tick_secs: base.tick_secs,
+            morning_briefing_time: base.morning_briefing_time,
+            evening_briefing_time: base.evening_briefing_time,
+            default_reminder_lead_mins: base.default_reminder_lead_mins,
+            cron_tasks: base.cron_tasks,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for SchedulerConfig {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = RawSchedulerConfig::deserialize(deserializer)?;
+        let default_cron_tool = Self::default().cron_tool;
+        Ok(Self {
+            enabled: raw.enabled,
+            cron_tool: raw
+                .cron_tool
+                .or(raw.schedule_tool)
+                .unwrap_or(default_cron_tool),
+            tick_secs: raw.tick_secs,
+            morning_briefing_time: raw.morning_briefing_time,
+            evening_briefing_time: raw.evening_briefing_time,
+            default_reminder_lead_mins: raw.default_reminder_lead_mins,
+            cron_tasks: raw.cron_tasks,
+        })
+    }
 }
 
 impl Default for SchedulerConfig {
@@ -1305,6 +1361,12 @@ impl AgentConfig {
         }
         if let Some(auth_path) = lookup("AUMN_CODEX_AUTH_PATH").filter(|p| !p.trim().is_empty()) {
             self.models.worker.codex_auth_path = PathBuf::from(auth_path);
+        }
+        if let Some(pty_enabled) = lookup("AUMN_PTY_ENABLED")
+            .as_deref()
+            .and_then(parse_env_bool)
+        {
+            self.workspace.pty_enabled = pty_enabled;
         }
     }
 

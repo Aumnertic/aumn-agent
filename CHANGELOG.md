@@ -2,6 +2,35 @@
 
 All notable changes to `aumn-agent` are documented in this file.
 
+## [0.4.0] - 2026-12-10
+
+### Added
+- **三层持久化调度体系与 `schedule` 工具（参考 Muse 调度内核）**：
+  - 新增 `scheduled_jobs`、`job_occurrences`、`job_worker_reports` 三层领域表（`0016_v04_schedule.sql`），将任务定义、单槽期次（周期积压时新期次自动 `superseded` 取代未启动旧期次，跨长停机按多级时间窗快进）与执行报告落盘同 `wakeup_events` 热派发队列解耦，并无损迁移兼容 `v0.3` 的 `scheduled_cron_tasks`；
+  - 原 `cron` 工具升级为 `schedule`（支持 `cron` 五段式、`daily` 每日时刻/时间窗/`anytime`、`once` 一次性定点或延时任务，支持 `create / update / pause / resume / list / get / reports / cancel / set_timezone`），支持 `@user.current` 随行符号时区动态重算、整点/半点提前最多 5 分钟预备与 `natural` 自然随机感抖动投递，并在工作区自动同步 `schedules/<job_id>.md` 只读投影；
+  - 执行与送达两段解耦：到点先由独立只读 Scheduled Job Worker（开放 `inbox`、`cal`、`memory`、`read`、`web_search` 与只读 MCP）产出持久化 Markdown 报告；再由主 Agent 结合目标会话近期对话、安静时段与免打扰状态执行 `notify / defer / skip` 选发裁决（自动避让同会话在途前台 `user_chat`），`notify` 决定与 `outbound_deliveries` 及会话历史原子提交，重启或渠道短暂不可用时无需重跑 Worker 即可直接恢复送达。
+- **可交互子代理会话（Interactive ACP / Multi-turn Subagents）**：
+  - `dispatch_subagent` 新增 `interactive = true` 模式，支持保持 `agy acp --sandbox` 持久 JSON-RPC 会话、`codex` 同一受管 Git Worktree 多轮上下文续写与 `assistant_worker` 多轮交互会话；
+  - `manage_subagents` 新增 `send_input`（多轮追加指令）、`respond_permission`（处理 ACP 权限请求）、`read_output`（拉取流式输出）与 `close`（正常收尾），并通过同步协调器保证前台 `wait_ms` 超时后子代理进入 `waiting_permission / waiting_input` 时可靠补投后台唤醒事件。
+- **沙箱化可交互伪终端工具（`pty`）**：
+  - 新增基于原生 POSIX `openpty` 与受控终端（`setsid` + `TIOCSCTTY`）的 `pty` 工具（支持 `spawn / write / read / resize / list / kill`、命名控制按键、跨块 UTF-8 多字节完整性缓冲与 `TIOCGPGRP` 前台作业进程组清理），复用 macOS Seatbelt / Linux `bwrap` 沙箱与前台审批流；
+  - 默认开箱启用（`workspace.pty_enabled = true`，支持 `AUMN_PTY_ENABLED`、`max_pty_sessions`、`pty_idle_timeout_secs`），并接入 `aumn-agent config` 交互面板与 `aumn-agent doctor` 沙箱 TTY 探针自检。
+- **Telegram 通道专属程序化 Markdown 转 HTML 渲染**：
+  - 在 `TelegramChannel` 出箱层内置零外部依赖的 CommonMark/GFM -> Telegram `HTML` 转换器（覆盖标题、粗斜体及嵌套强调、行内与带语言围栏代码块、引用块、列表/任务清单、表格 `<pre>` 化、安全链接/自动链接与 `||剧透||`，原子保护 `__dunder__`、`_path_` 与裸 URL 中的下划线）；
+  - 实现 4096 字符上限内自动闭合与重开 HTML 标签栈的分片器，过滤零可见字符空标签气泡，并在 Telegram 返回实体解析错误时自动脱标签降级为纯文本发送。
+- **`aumn-cal` 长周期目标（Goals）、扩展待办与 `tracking` 双向协同**：
+  - `CalClient` 与 `cal` 工具新增 Goal 全生命周期操作（`list_goals / get_goal / add_goal / update_goal / complete_goal / pause_goal / reopen_goal / archive_goal / toggle_goal_milestone`）与待办增强操作（`update_todo / confirm_todo / dismiss_todo`，支持子任务 `parent_id`、`goal_id`、`tracked_item_id`）；
+  - `tracking` 事项与进展时间线支持同步投影至 `aumn-cal` 的 Tracking / Goal 面板。
+
+### Changed
+- **主动多气泡通知遵循免打扰（DND）**：新增 `Channel::send_proactive_outbox_texts`，使主 Agent 选发拆分为多条 `---` 气泡的定时主动通知同样遵循 Telegram `/dnd` 静音设置。
+- **内置提示词升级**：更新 `assistant.md` 工具路由决策树（接入 `schedule`、`pty`、可交互子代理及 `aumn-cal` Goal 管理），保留未修改旧版内置提示词的自动哈希识别升级。
+
+### Fixed & Security
+- 修复 Telegram 官方贴纸同时携带 `thumbnail` 与旧版 `thumb` 字段触发 `serde` `duplicate field` 导致整批 `getUpdates` 队头死锁的问题，并将 `getUpdates` 改为单条 Update 独立反序列化隔离畸形消息。
+- 移除 `ScheduleToolArgs`、`SchedulerConfig` 与 `TrackingToolArgs` 中的 `serde(alias)` 同包双键冲突风险，支持新旧兼容字段同时传入及 `schedule_expr` 部分字段更新。
+- 加固交互式 ACP `respond_permission` 路径校验，统一并入 `WorkspacePolicy` 受保护路径并解析工作区内相对软链，防止借相对符号链接越权读写 `agent.db`、`secrets.env` 或 `prompts` 目录。
+
 ## [0.3.0] - 2026-12-09
 
 ### Added

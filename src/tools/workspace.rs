@@ -156,6 +156,18 @@ impl WorkspacePolicy {
         !self.foreground && self.mode == MainMode::WorkspaceWrite
     }
 
+    pub(crate) fn is_foreground(&self) -> bool {
+        self.foreground
+    }
+
+    pub(crate) fn access_scope_description(&self) -> &str {
+        self.access_scope()
+    }
+
+    pub(crate) fn resolve_pty_cwd(&self, cwd: Option<&str>) -> Result<PathBuf> {
+        self.resolve_cwd(cwd)
+    }
+
     pub(crate) fn protected_paths(&self) -> &[PathBuf] {
         &self.private_paths
     }

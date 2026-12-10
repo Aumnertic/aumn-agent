@@ -270,6 +270,15 @@ impl WakeupDispatcher {
         if recovered > 0 {
             info!(recovered, "recovered interrupted wakeup_events on startup");
         }
+        let recovered_sched = self
+            .store
+            .recover_scheduled_occurrences_and_reports(now_ms())?;
+        if recovered_sched > 0 {
+            info!(
+                recovered_sched,
+                "recovered scheduled job occurrences and reports on startup"
+            );
+        }
 
         if self.cfg.hooks.enabled {
             self.hook_runner.seed_builtin_hooks()?;
@@ -432,7 +441,39 @@ impl WakeupDispatcher {
                 } else {
                     false
                 };
-                if still_pending_outbox {
+                let deferred_until = if record
+                    .event_id
+                    .starts_with(crate::store::JOB_DELIVERY_EVENT_PREFIX)
+                {
+                    let occ_id = serde_json::from_str::<serde_json::Value>(&record.payload_json)
+                        .ok()
+                        .and_then(|v| {
+                            v.get("occurrence_id")
+                                .and_then(|id| id.as_str())
+                                .map(str::to_owned)
+                        })
+                        .or_else(|| {
+                            record
+                                .event_id
+                                .strip_prefix(crate::store::JOB_DELIVERY_EVENT_PREFIX)
+                                .map(str::to_owned)
+                        });
+                    occ_id.and_then(|oid| {
+                        self.store
+                            .scheduled_report_defer_until(&oid)
+                            .ok()
+                            .flatten()
+                    })
+                } else {
+                    None
+                };
+                if let Some(until_ms) = deferred_until {
+                    let _ = self.store.defer_wakeup_event_exact(
+                        &record.event_id,
+                        &token,
+                        until_ms,
+                    );
+                } else if still_pending_outbox {
                     let _ = self.store.defer_wakeup_event(
                         &record.event_id,
                         &token,
@@ -465,6 +506,16 @@ impl WakeupDispatcher {
                         .and_then(|p| p.inbound_update_id.map(|uid| (p.channel, uid)))
                         .and_then(|(ch, uid)| self.store.is_inbound_update_pending(&ch, uid).ok())
                         .map_or(5, |still_pending| if still_pending { i64::MAX } else { 1 })
+                } else if let Some(occ_id) = record
+                    .event_id
+                    .strip_prefix(crate::store::JOB_WORKER_EVENT_PREFIX)
+                {
+                    self.store
+                        .scheduled_worker_max_retries(occ_id)
+                        .ok()
+                        .flatten()
+                        .unwrap_or(3)
+                        .max(1)
                 } else {
                     5
                 };
@@ -530,6 +581,27 @@ impl WakeupDispatcher {
                 }
                 Ok(())
             }
+            "worker_handoff"
+                if record
+                    .event_id
+                    .starts_with(crate::store::JOB_DELIVERY_EVENT_PREFIX) =>
+            {
+                let occ_id = serde_json::from_str::<serde_json::Value>(&record.payload_json)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("occurrence_id")
+                            .and_then(|id| id.as_str())
+                            .map(str::to_owned)
+                    })
+                    .or_else(|| {
+                        record
+                            .event_id
+                            .strip_prefix(crate::store::JOB_DELIVERY_EVENT_PREFIX)
+                            .map(str::to_owned)
+                    })
+                    .ok_or_else(|| anyhow::anyhow!("job_delivery missing occurrence_id"))?;
+                self.main_agent.deliver_scheduled_job_report(&occ_id).await
+            }
             "worker_handoff" => {
                 let StoredWorkerHandoff { handoff, urgent } =
                     serde_json::from_str(&record.payload_json)?;
@@ -561,6 +633,27 @@ impl WakeupDispatcher {
                     .as_str()
                     .ok_or_else(|| anyhow::anyhow!("outbox_delivery missing delivery_id"))?;
                 self.main_agent.deliver_outbox_strict(delivery_id).await
+            }
+            "timer_task"
+                if record
+                    .event_id
+                    .starts_with(crate::store::JOB_WORKER_EVENT_PREFIX) =>
+            {
+                let occ_id = serde_json::from_str::<serde_json::Value>(&record.payload_json)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("occurrence_id")
+                            .and_then(|id| id.as_str())
+                            .map(str::to_owned)
+                    })
+                    .or_else(|| {
+                        record
+                            .event_id
+                            .strip_prefix(crate::store::JOB_WORKER_EVENT_PREFIX)
+                            .map(str::to_owned)
+                    })
+                    .ok_or_else(|| anyhow::anyhow!("job_worker missing occurrence_id"))?;
+                self.main_agent.run_scheduled_job_worker(&occ_id).await
             }
             "timer_task" if record.event_id.starts_with(EVENT_PREFIX) => {
                 let occurrence: CronOccurrence = serde_json::from_str(&record.payload_json)?;

@@ -335,6 +335,21 @@ async fn check_shell(
             report.skip(label, "需要先修复 bash 或主 Agent 工作目录");
         }
     }
+    let pty_label = "PTY（交互式终端）";
+    if !cfg.workspace.pty_enabled {
+        report.skip(pty_label, "workspace.pty_enabled 已关闭");
+    } else if let Some(cwd) = cwd.filter(|_| ready) {
+        let pty_res = crate::tools::pty::probe_pty_sandbox(&foreground, cwd)
+            .await
+            .map(|()| "openpty 与受控 TTY 沙箱可用");
+        report.check(
+            pty_label,
+            pty_res,
+            "检查宿主机 devpts / openpty 权限及 Shell 沙箱配置",
+        );
+    } else {
+        report.skip(pty_label, "需要先修复 bash 或主 Agent 工作目录");
+    }
 }
 
 async fn check_builtin_python(

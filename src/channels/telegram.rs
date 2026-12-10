@@ -1,3 +1,4 @@
+pub mod html;
 pub(crate) mod media;
 mod pairing;
 use media::FileRef;
@@ -24,21 +25,6 @@ use crate::store::{InboundUpdateRecord, KV_TG_OFFSET, Store, now_ms};
 pub use pairing::confirm_pairing;
 
 pub(crate) const TEXT_CHAR_LIMIT: usize = 4096;
-
-fn text_parts(mut text: &str) -> impl Iterator<Item = &str> {
-    std::iter::from_fn(move || {
-        if text.is_empty() {
-            return None;
-        }
-        let end = text
-            .char_indices()
-            .nth(TEXT_CHAR_LIMIT)
-            .map_or(text.len(), |(at, _)| at);
-        let (part, remaining) = text.split_at(end);
-        text = remaining;
-        Some(part)
-    })
-}
 
 /// Sanitizes `reqwest::Error` at the Telegram HTTP boundary so neither `Display` nor `Debug`
 /// (`?err`) can EVER leak the `/bot<TELEGRAM_BOT_TOKEN>/...` request URL into logs!
@@ -396,14 +382,52 @@ impl TelegramChannel {
             Some(id) => self.store.outbox_text_parts_sent(id)?,
             None => 0,
         };
+        let rendered_parts: Vec<String> = texts
+            .flat_map(|bubble| {
+                let converted = html::markdown_to_telegram_html(bubble);
+                html::split_telegram_html_parts(&converted, TEXT_CHAR_LIMIT)
+            })
+            .filter(|part| !html::strip_telegram_html_tags(part).trim().is_empty())
+            .collect();
         let mut last_id = String::new();
-        for (index, part) in texts.flat_map(text_parts).enumerate().skip(sent) {
-            let env = self
+        for (index, part) in rendered_parts.iter().enumerate().skip(sent) {
+            let mut env = self
                 .post_message(
-                    serde_json::json!({"chat_id": chat_id, "text": part, "disable_web_page_preview": true}),
+                    serde_json::json!({
+                        "chat_id": chat_id,
+                        "text": part,
+                        "parse_mode": "HTML",
+                        "disable_web_page_preview": true,
+                    }),
                     silent,
                 )
                 .await?;
+            if !env.ok
+                && env
+                    .description
+                    .as_deref()
+                    .is_some_and(|d| d.to_ascii_lowercase().contains("can't parse entities"))
+            {
+                warn!(
+                    chat_id,
+                    desc = ?env.description,
+                    "Telegram rejected HTML entities; falling back to plain text for message part"
+                );
+                let plain_fallback: String = html::strip_telegram_html_tags(part)
+                    .chars()
+                    .take(TEXT_CHAR_LIMIT)
+                    .collect();
+                env = self
+                    .post_message(
+                        serde_json::json!({
+                            "chat_id": chat_id,
+                            "text": plain_fallback,
+                            "disable_web_page_preview": true,
+                        }),
+                        silent,
+                    )
+                    .await?;
+            }
             if !env.ok {
                 bail!(
                     "Telegram sendMessage failed: {}",
@@ -870,6 +894,23 @@ impl Channel for TelegramChannel {
     ) -> Result<()> {
         self.send_text_parts(chat_id, text, Some(delivery_id), self.dnd_active(chat_id)?)
             .await?;
+        Ok(())
+    }
+
+    async fn send_proactive_outbox_texts(
+        &self,
+        _store: &Store,
+        chat_id: &str,
+        texts: &[String],
+        delivery_id: &str,
+    ) -> Result<()> {
+        self.send_text_sequence(
+            chat_id,
+            texts.iter().map(String::as_str),
+            Some(delivery_id),
+            self.dnd_active(chat_id)?,
+        )
+        .await?;
         Ok(())
     }
 

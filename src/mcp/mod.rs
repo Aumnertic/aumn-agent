@@ -247,6 +247,18 @@ impl McpManager {
             .await
     }
 
+    pub async fn read_only_tools_for(&self, role: &str, task_goal: &str) -> Vec<DynamicTool> {
+        self.guarded_tools_with_info_for(role, task_goal, None)
+            .await
+            .into_iter()
+            .filter(|(info, _)| {
+                info.annotations.read_only_hint == Some(true)
+                    && info.annotations.destructive_hint != Some(true)
+            })
+            .map(|(_, tool)| tool)
+            .collect()
+    }
+
     pub async fn dynamic_tools_for_session(
         &self,
         role: &str,

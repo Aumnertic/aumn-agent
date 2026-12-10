@@ -79,10 +79,47 @@ fn deterministic_payload_digest(trigger_kind: &str, candidate_context: &str) -> 
 }
 
 fn next_due_check_ms_for_item(store: &Store, item_id: &str, now: i64) -> Result<Option<i64>> {
-    let tasks = store.list_scheduled_cron_tasks(false, Some(item_id))?;
     let mut earliest: Option<i64> = None;
+    let mut covered_job_ids = std::collections::HashSet::new();
+    // Include all scheduled jobs (including paused/cancelled) in `covered_job_ids` so paused jobs
+    // are NOT treated as active due checks via their legacy `scheduled_cron_tasks` mirror row!
+    for job in store.list_scheduled_jobs(true, Some(item_id))? {
+        covered_job_ids.insert(job.job_id.clone());
+        if !job.enabled || job.status != "active" {
+            continue;
+        }
+        let tz = job
+            .next_resolved_tz
+            .as_deref()
+            .unwrap_or(job.timezone_ref.as_str());
+        let candidate_ms = job
+            .next_worker_at_ms
+            .or(job.next_planned_at_ms)
+            .filter(|&ms| ms > now)
+            .or_else(|| {
+                crate::store::schedule::compute_slot_for_params(
+                    &job.job_id,
+                    job.version,
+                    &job.schedule_kind,
+                    &job.schedule_expr,
+                    &job.timing_mode,
+                    job.window_mins,
+                    job.prep_lead_mins,
+                    tz,
+                    now,
+                    now,
+                )
+                .ok()
+                .flatten()
+                .map(|s| s.worker_dispatch_at_ms)
+            });
+        if let Some(next_ms) = candidate_ms {
+            earliest = Some(earliest.map_or(next_ms, |cur| cur.min(next_ms)));
+        }
+    }
+    let tasks = store.list_scheduled_cron_tasks(false, Some(item_id))?;
     for task in tasks {
-        if task.status != "active" {
+        if covered_job_ids.contains(&task.task_id) || task.status != "active" {
             continue;
         }
         if let Ok(Some(next_ms)) =
@@ -105,7 +142,7 @@ pub fn enqueue_tracking_research(
     let Some(item) = store.get_tracked_item(&payload.item_id)? else {
         return Ok(false);
     };
-    if item.status != "active" {
+    if item.status != "active" || store.is_tracked_item_cal_paused(&payload.item_id)? {
         return Ok(false);
     }
     let suffix = match (
@@ -612,6 +649,9 @@ pub async fn run_tracking_research_with_worker_target(
     if let Some(existing) = store.get_tracking_research_run(run_id)? {
         return Ok(existing);
     }
+    if store.cal_client().is_some() {
+        cal.pull_cal_tracking_best_effort(store).await;
+    }
     let now = now_ms();
     let Some((item, timeline)) = store.get_tracked_item_with_timeline(item_id, 10)? else {
         let aborted = TrackingResearchRun {
@@ -630,15 +670,20 @@ pub async fn run_tracking_research_with_worker_target(
         return Ok(aborted);
     };
 
-    // Gate 1: Re-check item status before spending any model tokens!
-    if item.status != "active" {
+    // Gate 1: Re-check item status (including Cal Web UI pause) before spending any model tokens!
+    let is_paused = store.is_tracked_item_cal_paused(item_id)?;
+    if item.status != "active" || is_paused {
         let aborted = TrackingResearchRun {
             run_id: run_id.to_owned(),
             item_id: item_id.to_owned(),
             trigger_kind: trigger_kind.to_owned(),
             appended_updates: 0,
             decision: "inactive_abort".into(),
-            reason: "事项已结项，跳过后台核查".into(),
+            reason: if is_paused {
+                "事项已在 Cal 面板暂停，跳过后台核查".into()
+            } else {
+                "事项已结项，跳过后台核查".into()
+            },
             summary: String::new(),
             delivery_id: None,
             delivered: false,
@@ -723,7 +768,10 @@ pub async fn run_tracking_research_with_worker_target(
     let report: TrackingWorkerReport = serde_json::from_str(json_slice)
         .with_context(|| format!("tracking worker returned non-JSON report: {raw_out}"))?;
 
-    commit_tracking_worker_report_inner(
+    if store.cal_client().is_some() {
+        cal.pull_cal_tracking_best_effort(store).await;
+    }
+    let outcome = commit_tracking_worker_report_inner(
         cfg,
         store,
         run_id,
@@ -733,7 +781,12 @@ pub async fn run_tracking_research_with_worker_target(
         override_channel,
         override_chat_id,
         linked_cron_task_id,
-    )
+    )?;
+    if store.cal_client().is_some() && outcome.appended_updates > 0 {
+        cal.mirror_tracked_item_best_effort(store, item_id, None)
+            .await;
+    }
+    Ok(outcome)
 }
 
 /// Applies Gate 2 (re-checking active item status before writing AND before notifying),

@@ -264,6 +264,7 @@ impl UserTurn<'_> {
                             PendingToolCall::Execute(call) => {
                                 let name = match call.name().as_str() {
                                     "calendar_quick_act" => "cal",
+                                    "cron" => "schedule",
                                     name => name,
                                 };
                                 let args = call.tool_call().function.arguments_json();
@@ -487,7 +488,9 @@ fn replay_key(name: &str, args: &str, policy: &crate::tools::WorkspacePolicy) ->
                 args.timeout_secs = Some(timeout.as_secs());
                 serde_json::to_string(&args).ok()
             }),
+        "pty" => normalize::<crate::tools::PtyToolArgs>(args),
         "manage_hooks" => normalize::<crate::tools::hooks::ManageHooksArgs>(args),
+        "schedule" => normalize::<crate::tools::ScheduleToolArgs>(args),
         "cron" => normalize::<crate::tools::CronToolArgs>(args),
         "tracking" => normalize::<crate::tools::TrackingToolArgs>(args),
         "browser" => normalize::<crate::tools::BrowserToolArgs>(args),
@@ -495,6 +498,7 @@ fn replay_key(name: &str, args: &str, policy: &crate::tools::WorkspacePolicy) ->
         "web_search" => normalize::<crate::tools::TavilySearchArgs>(args),
         "inbox" => normalize::<InboxArgs>(args),
         "dispatch_subagent" => normalize::<DispatchSubagentArgs>(args),
+        "manage_subagents" => normalize::<crate::tools::ManageSubagentsArgs>(args),
         _ => serde_json::from_str::<Value>(args).ok().map(|mut v| {
             v.sort_all_objects();
             v.to_string()
@@ -520,11 +524,28 @@ fn may_have_side_effects(name: &str, args: &str) -> bool {
         | "tool_describe"
         | "ask_advisor"
         | "web_search" => false,
+        "pty" => !field_is("action", &["read", "poll", "list"]),
         "inbox" => field_is("op", &["set_policy"]),
-        "cal" => !field_is("op", &["agenda", "list", "list_todos"]),
-        "manage_subagents" => field_is("action", &["cancel"]),
+        "cal" => !field_is(
+            "op",
+            &["agenda", "list", "list_todos", "list_goals", "get_goal"],
+        ),
+        "manage_subagents" => field_is(
+            "action",
+            &[
+                "cancel",
+                "send_input",
+                "prompt",
+                "reply",
+                "interact",
+                "respond_permission",
+                "permission",
+                "close",
+                "finish",
+            ],
+        ),
         "manage_hooks" => !field_is("op", &["list", "get"]),
-        "cron" => !field_is("op", &["list", "get"]),
+        "schedule" | "cron" => !field_is("op", &["list", "get", "reports"]),
         "tracking" => !field_is("op", &["list", "search", "get", "timeline"]),
         "browser" => !field_is("action", &["snapshot", "read", "screenshot"]),
         _ => true,

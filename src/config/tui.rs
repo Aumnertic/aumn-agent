@@ -2800,6 +2800,24 @@ fn build_all_items(ws: &ConfigWorkspace) -> Vec<TuiItem> {
     ));
     items.push(mk_entry(
         8,
+        "启用交互式终端 PTY (workspace.pty_enabled)",
+        "workspace.pty_enabled",
+        ItemKind::Bool,
+    ));
+    items.push(mk_entry(
+        8,
+        "单会话最大并行 PTY 数 (workspace.max_pty_sessions)",
+        "workspace.max_pty_sessions",
+        ItemKind::Text { hint: "正整数" },
+    ));
+    items.push(mk_entry(
+        8,
+        "PTY 空闲回收秒数 (workspace.pty_idle_timeout_secs)",
+        "workspace.pty_idle_timeout_secs",
+        ItemKind::Text { hint: "正整数（秒）" },
+    ));
+    items.push(mk_entry(
+        8,
         "只读审查允许目录 (inspect.allowed_roots)",
         "inspect.allowed_roots",
         ItemKind::Text {

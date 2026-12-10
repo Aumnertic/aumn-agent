@@ -12,6 +12,7 @@ use crate::mailbox::BriefingKind;
 mod approval;
 mod history;
 mod hooks;
+pub mod schedule;
 mod sessions;
 mod telegram;
 mod tracking;
@@ -20,6 +21,11 @@ mod worker;
 pub(crate) use history::PreparedHistorySummary;
 pub(crate) use hooks::{ServiceHookStatus, read_service_hook_statuses};
 pub use hooks::{HookRecord, HookRunRecord, HookUpsert};
+pub use schedule::{
+    JOB_DELIVERY_EVENT_PREFIX, JOB_WORKER_EVENT_PREFIX, JobOccurrenceRecord,
+    JobWorkerReportRecord, KV_USER_CURRENT_TIMEZONE, OUTBOX_SCHED_PREFIX, ScheduleJobPatch,
+    ScheduledJobRecord, occurrence_id_for,
+};
 pub(crate) use sessions::SessionEnd;
 pub use sessions::{ChatSessionState, UnlockedSkillTool};
 pub(crate) use telegram::{ControlChange, KV_TG_OFFSET, STOPPED_CALENDAR_OUTBOX_PREFIX};
@@ -45,7 +51,8 @@ const MIGRATION_0008: &str = include_str!("../migrations/0008_telegram_pairing.s
 const MIGRATION_0009: &str = include_str!("../migrations/0009_v03_muse_kernel.sql");
 const MIGRATION_0010: &str = include_str!("../migrations/0010_v03_bugfixes.sql");
 const MIGRATION_0011: &str = include_str!("../migrations/0011_chat_history_compactions.sql");
-const SCHEMA_VERSION: i64 = 15;
+const MIGRATION_0016: &str = include_str!("../migrations/0016_v04_schedule.sql");
+const SCHEMA_VERSION: i64 = 16;
 
 #[derive(Clone)]
 pub struct Store {
@@ -54,6 +61,7 @@ pub struct Store {
     inbound_progress: Arc<tokio::sync::Notify>,
     telegram_stop: Arc<tokio::sync::Notify>,
     wakeup_notify: Arc<tokio::sync::Notify>,
+    cal_mirror: Arc<Mutex<Option<crate::cal_client::CalClient>>>,
 }
 
 impl std::fmt::Debug for Store {
@@ -432,6 +440,9 @@ impl Store {
             if version < 15 {
                 Self::migrate_to_v15(&tx)?;
             }
+            if version < 16 {
+                tx.execute_batch(MIGRATION_0016)?;
+            }
             if version < SCHEMA_VERSION {
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             }
@@ -444,7 +455,18 @@ impl Store {
             inbound_progress: Arc::new(tokio::sync::Notify::new()),
             telegram_stop: Arc::new(tokio::sync::Notify::new()),
             wakeup_notify: Arc::new(tokio::sync::Notify::new()),
+            cal_mirror: Arc::new(Mutex::new(None)),
         })
+    }
+
+    pub fn attach_cal_client(&self, cal: crate::cal_client::CalClient) {
+        if let Ok(mut guard) = self.cal_mirror.lock() {
+            *guard = Some(cal);
+        }
+    }
+
+    pub fn cal_client(&self) -> Option<crate::cal_client::CalClient> {
+        self.cal_mirror.lock().ok().and_then(|g| g.clone())
     }
 
     fn migrate_to_v15(tx: &rusqlite::Transaction<'_>) -> Result<()> {

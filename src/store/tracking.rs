@@ -258,6 +258,19 @@ impl Store {
                 existing.status
             );
         }
+        if let Some((sj_status, sj_kind)) = tx
+            .query_row(
+                "SELECT status, schedule_kind FROM scheduled_jobs WHERE job_id = ?1",
+                [&task.task_id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()?
+        {
+            bail!(
+                "scheduled job `{}` already exists (kind `{sj_kind}`, status `{sj_status}`)",
+                task.task_id
+            );
+        }
         if let Some(item_id) = task.tracked_item_id.as_deref().filter(|s| !s.is_empty()) {
             let item_active: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM tracked_items WHERE item_id = ?1 AND status = 'active')",
@@ -283,6 +296,36 @@ impl Store {
                 task.target_channel,
                 task.target_chat_id,
                 task.tracked_item_id,
+                task.status,
+                task.cancel_reason,
+                task.created_at_ms,
+                task.updated_at_ms,
+            ],
+        )?;
+        tx.execute(
+            "INSERT INTO scheduled_jobs (
+                job_id, version, title, body, owner, schedule_kind, schedule_expr,
+                timezone_ref, timing_mode, window_mins, prep_lead_mins, missed_policy,
+                grace_mins, target_channel, target_chat_id, tracked_item_id, enabled,
+                status, status_reason, timeout_secs, max_retries, next_planned_at_ms,
+                next_worker_at_ms, next_deliver_at_ms, next_resolved_tz, created_at_ms, updated_at_ms
+            ) VALUES (
+                ?1, 1, ?2, ?3, 'user', 'cron', ?4,
+                ?5, 'exact', 0, 0, 'skip',
+                60, ?6, ?7, ?8, ?9,
+                ?10, ?11, 180, 3, NULL,
+                NULL, NULL, ?5, ?12, ?13
+            )",
+            params![
+                task.task_id,
+                task.title,
+                task.prompt,
+                task.cron_expr,
+                task.timezone,
+                task.target_channel,
+                task.target_chat_id,
+                task.tracked_item_id,
+                i64::from(task.status == "active"),
                 task.status,
                 task.cancel_reason,
                 task.created_at_ms,
@@ -367,18 +410,51 @@ impl Store {
             item_active,
             "cannot bind subscription to missing or completed tracked item `{item_id}`"
         );
-        let existing = tx
+        let existing_cron = tx
             .query_row(
                 &format!("SELECT {CRON_COLS} FROM scheduled_cron_tasks WHERE task_id = ?1"),
                 [task_id],
                 read_cron_task,
             )
-            .optional()?
-            .ok_or_else(|| anyhow::anyhow!("scheduled cron task `{task_id}` not found"))?;
-        ensure!(
-            existing.status == "active",
-            "scheduled cron task `{task_id}` is already cancelled"
-        );
+            .optional()?;
+        let sj_row = tx
+            .query_row(
+                "SELECT title, schedule_expr, COALESCE(next_resolved_tz, timezone_ref), body,
+                        target_channel, target_chat_id, status, status_reason, created_at_ms
+                 FROM scheduled_jobs WHERE job_id = ?1",
+                [task_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, Option<String>>(5)?,
+                        r.get::<_, String>(6)?,
+                        r.get::<_, Option<String>>(7)?,
+                        r.get::<_, i64>(8)?,
+                    ))
+                },
+            )
+            .optional()?;
+        match (&existing_cron, &sj_row) {
+            (_, Some((_, _, _, _, _, _, status, _, _))) => {
+                ensure!(
+                    status != "cancelled",
+                    "scheduled job `{task_id}` is already cancelled"
+                );
+            }
+            (Some(existing), None) => {
+                ensure!(
+                    existing.status == "active",
+                    "scheduled cron task `{task_id}` is already cancelled"
+                );
+            }
+            (None, None) => {
+                bail!("scheduled cron task `{task_id}` not found");
+            }
+        }
         let now = now_ms();
         let kw_json = serde_json::to_string(keywords)?;
         // Deactivate any prior cron subscription on another item before transferring ownership.
@@ -394,6 +470,12 @@ impl Store {
              WHERE task_id = ?1",
             params![task_id, item_id, now],
         )?;
+        tx.execute(
+            "UPDATE scheduled_jobs
+             SET tracked_item_id = ?2, updated_at_ms = ?3
+             WHERE job_id = ?1",
+            params![task_id, item_id, now],
+        )?;
         let sub_id = format!("sub_cron_{item_id}_{task_id}");
         tx.execute(
             "INSERT INTO tracked_item_subscriptions (
@@ -406,11 +488,34 @@ impl Store {
                 updated_at_ms = excluded.updated_at_ms",
             params![sub_id, item_id, task_id, kw_json, now],
         )?;
-        let saved = tx.query_row(
-            &format!("SELECT {CRON_COLS} FROM scheduled_cron_tasks WHERE task_id = ?1"),
-            [task_id],
-            read_cron_task,
-        )?;
+        let saved = match tx
+            .query_row(
+                &format!("SELECT {CRON_COLS} FROM scheduled_cron_tasks WHERE task_id = ?1"),
+                [task_id],
+                read_cron_task,
+            )
+            .optional()?
+        {
+            Some(row) => row,
+            None => {
+                let (title, expr, tz, prompt, ch, cid, status, reason, created_at_ms) =
+                    sj_row.expect("checked sj_row");
+                ScheduledCronTaskRecord {
+                    task_id: task_id.to_owned(),
+                    title,
+                    cron_expr: expr,
+                    timezone: tz,
+                    prompt,
+                    target_channel: ch,
+                    target_chat_id: cid,
+                    tracked_item_id: Some(item_id.to_owned()),
+                    status,
+                    cancel_reason: reason,
+                    created_at_ms,
+                    updated_at_ms: now,
+                }
+            }
+        };
         let sub = tx.query_row(
             &format!("SELECT {SUB_COLS} FROM tracked_item_subscriptions WHERE sub_id = ?1"),
             [&sub_id],
@@ -436,7 +541,16 @@ impl Store {
              WHERE task_id = ?1 AND status = 'active'",
             params![task_id, reason, now],
         )?;
-        if changed > 0 {
+        let sj_changed = tx.execute(
+            "UPDATE scheduled_jobs
+             SET version = version + 1, enabled = 0, status = 'cancelled',
+                 status_reason = COALESCE(?2, status_reason),
+                 next_planned_at_ms = NULL, next_worker_at_ms = NULL, next_deliver_at_ms = NULL,
+                 updated_at_ms = ?3
+             WHERE job_id = ?1 AND status != 'cancelled'",
+            params![task_id, reason, now],
+        )?;
+        if changed > 0 || sj_changed > 0 {
             let prefix_lo = format!("cron:{task_id}:");
             let prefix_hi = format!("cron:{task_id};");
             tx.execute(
@@ -444,6 +558,35 @@ impl Store {
                  SET status = 'done', updated_at_ms = ?3
                  WHERE status = 'pending' AND event_id >= ?1 AND event_id < ?2",
                 params![prefix_lo, prefix_hi, now],
+            )?;
+            tx.execute(
+                "UPDATE job_worker_reports
+                 SET delivery_status = 'aborted',
+                     decision = 'skip',
+                     decision_reason = COALESCE(?2, 'job cancelled'),
+                     defer_until_ms = NULL,
+                     defer_condition = NULL,
+                     decided_at_ms = ?3,
+                     updated_at_ms = ?3
+                 WHERE job_id = ?1 AND delivery_status IN ('pending_selection', 'deferred')",
+                params![task_id, reason, now],
+            )?;
+            tx.execute(
+                "UPDATE job_occurrences
+                 SET status = 'cancelled', updated_at_ms = ?2
+                 WHERE job_id = ?1 AND status IN ('queued', 'report_ready')",
+                params![task_id, now],
+            )?;
+            let jw_lo = format!("job_worker:occ:{task_id}:");
+            let jw_hi = format!("job_worker:occ:{task_id};");
+            let jd_lo = format!("job_delivery:occ:{task_id}:");
+            let jd_hi = format!("job_delivery:occ:{task_id};");
+            tx.execute(
+                "UPDATE wakeup_events
+                 SET status = 'done', updated_at_ms = ?5
+                 WHERE status = 'pending'
+                   AND ((event_id >= ?1 AND event_id < ?2) OR (event_id >= ?3 AND event_id < ?4))",
+                params![jw_lo, jw_hi, jd_lo, jd_hi, now],
             )?;
             tx.execute(
                 "UPDATE tracked_item_subscriptions
@@ -650,6 +793,11 @@ impl Store {
             )
             .optional()?
         {
+            ensure!(
+                existing.item_id == req.item_id,
+                "tracked update_id `{update_id}` belongs to another tracked item `{}`",
+                existing.item_id
+            );
             return Ok(AppendTrackedUpdateOutcome::Deduplicated { item, existing });
         }
 
@@ -694,7 +842,7 @@ impl Store {
         )?;
         tx.execute(
             "UPDATE tracked_items
-             SET current_state = ?2, updated_at_ms = ?3
+             SET current_state = ?2, updated_at_ms = MAX(updated_at_ms + 1, ?3)
              WHERE item_id = ?1",
             params![req.item_id, top_state, now],
         )?;
@@ -742,13 +890,26 @@ impl Store {
             .filter(|s| !s.is_empty())
             .unwrap_or(&existing.title);
         let next_bg = background.map(str::trim).unwrap_or(&existing.background);
-        let next_ev = cal_event_id.or(existing.cal_event_id.as_deref());
-        let next_todo = cal_todo_id.or(existing.cal_todo_id.as_deref());
+        let next_ev = match cal_event_id {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                (!trimmed.is_empty()).then_some(trimmed)
+            }
+            None => existing.cal_event_id.as_deref(),
+        };
+        let next_todo = match cal_todo_id {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                (!trimmed.is_empty()).then_some(trimmed)
+            }
+            None => existing.cal_todo_id.as_deref(),
+        };
         let next_refs = serde_json::to_string(refs.unwrap_or(&existing.refs))?;
         let now = now_ms();
         tx.execute(
             "UPDATE tracked_items
-             SET title = ?2, background = ?3, cal_event_id = ?4, cal_todo_id = ?5, refs_json = ?6, updated_at_ms = ?7
+             SET title = ?2, background = ?3, cal_event_id = ?4, cal_todo_id = ?5, refs_json = ?6,
+                 updated_at_ms = MAX(updated_at_ms + 1, ?7)
              WHERE item_id = ?1",
             params![item_id, next_title, next_bg, next_ev, next_todo, next_refs, now],
         )?;
@@ -957,6 +1118,22 @@ impl Store {
         Ok(active.into_iter().map(|(_, item)| item).collect())
     }
 
+    pub fn is_tracked_item_cal_paused(&self, item_id: &str) -> Result<bool> {
+        let key = format!("cal_tracking_paused:{item_id}");
+        Ok(self
+            .get_kv(&key)?
+            .is_some_and(|v| v.trim() == "1"))
+    }
+
+    pub fn set_tracked_item_cal_paused(&self, item_id: &str, paused: bool) -> Result<()> {
+        let key = format!("cal_tracking_paused:{item_id}");
+        if paused {
+            self.set_kv(&key, "1")
+        } else {
+            self.delete_kv(&key)
+        }
+    }
+
     /// Mirrors Muse `tracking.set_status(goal_id, status, reason)`:
     /// Atomically updates status & reason, and on `'completed'` tears down dedicated hooks
     /// (plus queued wakes/handoffs), linked cron tasks, shared hook subscriptions, pending
@@ -978,14 +1155,18 @@ impl Store {
         let changed = tx.execute(
             "UPDATE tracked_items
              SET status = ?2,
-                 status_reason = COALESCE(?3, status_reason),
-                 updated_at_ms = ?4
+                 status_reason = CASE WHEN ?2 = 'active' THEN ?3 ELSE COALESCE(?3, status_reason) END,
+                 updated_at_ms = MAX(updated_at_ms + 1, ?4)
              WHERE item_id = ?1",
             params![item_id, status, clean_reason, now],
         )?;
         if changed == 0 {
             return Ok(None);
         }
+        tx.execute(
+            "DELETE FROM runtime_kv WHERE key = ?1",
+            [format!("cal_tracking_paused:{item_id}")],
+        )?;
 
         if status == "completed" {
             // 1. Disable dedicated non-builtin hooks bound exclusively to this item (not still shared by another active item),
@@ -1068,14 +1249,76 @@ impl Store {
                    )",
                 params![item_id, clean_reason, now],
             )?;
-            for cid in cron_ids {
+            let job_ids = {
+                let mut stmt = tx.prepare(
+                    "SELECT job_id FROM scheduled_jobs
+                     WHERE status != 'cancelled'
+                       AND (
+                         tracked_item_id = ?1
+                         OR job_id IN (
+                           SELECT target_name FROM tracked_item_subscriptions
+                           WHERE item_id = ?1 AND kind = 'cron' AND active = 1
+                         )
+                       )",
+                )?;
+                let rows = stmt.query_map([item_id], |r| r.get::<_, String>(0))?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            tx.execute(
+                "UPDATE scheduled_jobs
+                 SET version = version + 1,
+                     enabled = 0,
+                     status = 'cancelled',
+                     status_reason = COALESCE(?2, '关联跟踪项已结束'),
+                     next_planned_at_ms = NULL,
+                     next_worker_at_ms = NULL,
+                     next_deliver_at_ms = NULL,
+                     updated_at_ms = ?3
+                 WHERE status != 'cancelled'
+                   AND (
+                     tracked_item_id = ?1
+                     OR job_id IN (
+                       SELECT target_name FROM tracked_item_subscriptions
+                       WHERE item_id = ?1 AND kind = 'cron' AND active = 1
+                     )
+                   )",
+                params![item_id, clean_reason, now],
+            )?;
+            for cid in cron_ids.into_iter().chain(job_ids) {
                 let lo = format!("cron:{cid}:");
                 let hi = format!("cron:{cid};");
+                let jw_lo = format!("job_worker:occ:{cid}:");
+                let jw_hi = format!("job_worker:occ:{cid};");
+                let jd_lo = format!("job_delivery:occ:{cid}:");
+                let jd_hi = format!("job_delivery:occ:{cid};");
+                tx.execute(
+                    "UPDATE job_worker_reports
+                     SET delivery_status = 'aborted',
+                         decision = 'skip',
+                         decision_reason = COALESCE(?2, '关联跟踪项已结束'),
+                         defer_until_ms = NULL,
+                         defer_condition = NULL,
+                         decided_at_ms = ?3,
+                         updated_at_ms = ?3
+                     WHERE job_id = ?1 AND delivery_status IN ('pending_selection', 'deferred')",
+                    params![cid, clean_reason, now],
+                )?;
+                tx.execute(
+                    "UPDATE job_occurrences
+                     SET status = 'cancelled', updated_at_ms = ?2
+                     WHERE job_id = ?1 AND status IN ('queued', 'report_ready')",
+                    params![cid, now],
+                )?;
                 tx.execute(
                     "UPDATE wakeup_events
-                     SET status = 'done', updated_at_ms = ?3
-                     WHERE status = 'pending' AND event_id >= ?1 AND event_id < ?2",
-                    params![lo, hi, now],
+                     SET status = 'done', updated_at_ms = ?7
+                     WHERE status = 'pending'
+                       AND (
+                         (event_id >= ?1 AND event_id < ?2)
+                         OR (event_id >= ?3 AND event_id < ?4)
+                         OR (event_id >= ?5 AND event_id < ?6)
+                       )",
+                    params![lo, hi, jw_lo, jw_hi, jd_lo, jd_hi, now],
                 )?;
             }
 
@@ -1386,14 +1629,24 @@ impl Store {
         };
 
         if let Some(cid) = linked_cron_task_id {
-            let cron_cancelled: bool = tx
+            let job_inactive = tx
                 .query_row(
-                    "SELECT status != 'active' FROM scheduled_cron_tasks WHERE task_id = ?1",
+                    "SELECT (status != 'active' OR enabled = 0) FROM scheduled_jobs WHERE job_id = ?1",
                     [cid],
-                    |r| r.get(0),
+                    |r| r.get::<_, bool>(0),
                 )
-                .optional()?
-                .unwrap_or(false);
+                .optional()?;
+            let cron_cancelled: bool = match job_inactive {
+                Some(inactive) => inactive,
+                None => tx
+                    .query_row(
+                        "SELECT status != 'active' FROM scheduled_cron_tasks WHERE task_id = ?1",
+                        [cid],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .unwrap_or(false),
+            };
             if cron_cancelled {
                 let aborted = TrackingResearchRun {
                     run_id: run_id.to_owned(),
@@ -1446,6 +1699,28 @@ impl Store {
                 appended_updates: 0,
                 decision: "inactive_abort".into(),
                 reason: "写入前复核：跟踪项已结项，丢弃迟到结果".into(),
+                summary: String::new(),
+                delivery_id: None,
+                delivered: false,
+                created_at_ms: now,
+            };
+            insert_run(&tx, &aborted)?;
+            tx.commit()?;
+            return Ok(aborted);
+        }
+        let cal_paused: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runtime_kv WHERE key = ?1 AND value_json = '1')",
+            [format!("cal_tracking_paused:{item_id}")],
+            |r| r.get(0),
+        )?;
+        if cal_paused {
+            let aborted = TrackingResearchRun {
+                run_id: run_id.to_owned(),
+                item_id: item_id.to_owned(),
+                trigger_kind: trigger_kind.to_owned(),
+                appended_updates: 0,
+                decision: "inactive_abort".into(),
+                reason: "写入前复核：跟踪项已在 Cal 面板暂停，丢弃迟到结果".into(),
                 summary: String::new(),
                 delivery_id: None,
                 delivered: false,
@@ -1524,7 +1799,7 @@ impl Store {
             )?;
             tx.execute(
                 "UPDATE tracked_items
-                 SET current_state = ?2, updated_at_ms = ?3
+                 SET current_state = ?2, updated_at_ms = MAX(updated_at_ms + 1, ?3)
                  WHERE item_id = ?1",
                 params![item_id, top_state, now],
             )?;

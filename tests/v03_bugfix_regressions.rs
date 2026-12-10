@@ -604,8 +604,17 @@ async fn start_bugfix_mock_server(state: BugfixMockState) -> Result<String> {
                         .to_string(),
                     parent_id: None,
                     scheduled_event_id: None,
+                    goal_id: body
+                        .get("goal_id")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string),
+                    tracked_item_id: body
+                        .get("tracked_item_id")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string),
                     priority: 2,
                     status: "todo".into(),
+                    completed_at_ms: None,
                     version: 1,
                 };
                 todos.push(MockTodoRecord {

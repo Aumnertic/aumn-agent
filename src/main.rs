@@ -549,6 +549,7 @@ async fn run(
             let store = Store::open(&cfg.db_path)?;
             let inbox = InboxClient::validated(&cfg.hub)?;
             let cal = CalClient::new(&cfg.cal)?;
+            store.attach_cal_client(cal.clone());
             let models = ModelRegistry::new(cfg.clone());
             let (mailbox_tx, mut mailbox_rx) = MainMailbox::channel(16);
             let patrol = PatrolEngine::new(
@@ -604,6 +605,7 @@ async fn run(
         Commands::Briefing { kind, dry_run } => {
             let store = Store::open(&cfg.db_path)?;
             let cal = CalClient::new(&cfg.cal)?;
+            store.attach_cal_client(cal.clone());
             let models = ModelRegistry::new(cfg.clone());
             let (mailbox_tx, _mailbox_rx) = MainMailbox::channel(8);
             let sched = Scheduler::new(cfg, store, cal, models, mailbox_tx);
@@ -719,6 +721,7 @@ async fn run_daemon(cfg: AgentConfig, config_path: PathBuf) -> Result<()> {
     }
     let inbox = InboxClient::validated(&cfg.hub)?;
     let cal = CalClient::new(&cfg.cal)?;
+    store.attach_cal_client(cal.clone());
     let models = ModelRegistry::new(cfg.clone());
     let (mailbox_tx, mailbox_rx) = MainMailbox::channel(256);
 
