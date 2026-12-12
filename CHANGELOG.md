@@ -11,6 +11,7 @@ All notable changes to `aumn-agent` are documented in this file.
 
 ### Changed
 - Codex 优先通过 `codex-acp` 维护同一会话，找不到适配器或显式留空 `codex_acp_bin` 时沿用 `exec`。Full Access 保留自动审查和私有路径保护，工作区常规文件操作可按次自动授权。
+- 主 Agent 优先加载与任务匹配的已有 Skill，区分提问、直接执行和多轮派单。统一简报、巡检、日程、跟踪、记忆整理和主动研究的证据要求及交接格式。保留用户编辑过的提示词。
 - 跟踪事项及时间线由 Agent 单向投影至 aumn-cal。前台和 MCP 调整自动审批范围，内置提示词增加主动代办规则。
 - 调用方构造 `TrackingTool` 时需传入 `default_bind_tracking`。关闭后新建事项不再自动加入主动研究或订阅 `hub-digest`，显式指定的 cron 仍可创建。
 

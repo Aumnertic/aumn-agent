@@ -29,7 +29,7 @@ impl SpecEnricher {
     pub fn enrich(&self, role: &str, title: &str, raw_spec: &str, tags: &[String]) -> String {
         let mut sections = Vec::new();
         sections.push(format!(
-            "## 任务标题\n{title}\n\n## 核心规格说明书（由主脑编译）\n{}",
+            "## 任务\n{title}\n\n## 目标与约束\n{}",
             raw_spec.trim()
         ));
 
@@ -38,7 +38,7 @@ impl SpecEnricher {
             .unwrap_or_else(|_| jiff::Timestamp::now().to_string());
 
         sections.push(format!(
-            "## 全局执行基线\n- 当前系统时间：`{now_str}`（默认时区 `{}`）\n- 输出结论请紧凑列出关键事实、ID 与验证结果，无需客套寒暄。",
+            "## 交接要求\n当前时间为 `{now_str}`（默认时区 `{}`）。先给结论，再列关键证据、相关 ID 和需要主 Agent 决定的问题。",
             self.timezone
         ));
 
@@ -61,10 +61,10 @@ impl SpecEnricher {
 
         if matches!(role, "acp_coder" | "coder") {
             sections.push(
-                "## 仓库编码沙箱守则\n\
-                 - 先阅读相关模块与现有测试再动手修改，保持最小侵入性改动。\n\
-                 - 改完后务必在沙箱内运行对应的构建/单测/类型检查命令，确认通过后再汇总变更文件与验证结果。\n\
-                 - 绝不在代码中硬编码任何密钥、Token 或内网敏感地址。"
+                "## 仓库任务\n\
+                 - 先看仓库约定、现有改动、相关实现和测试。分析或审查任务保持只读，指出文件位置、触发条件和影响。\n\
+                 - 收到修改委托后，保留其他人的工作，只改与目标相关的内容。遵守指定机器、目录和构建限制。不要在代码或输出中写入凭据。\n\
+                 - 在允许的范围内验证结果。交接时给出改动位置、实际运行的命令及结果，明确失败和未验证项。多轮任务沿用已有成果，按追加指令调整范围。"
                     .to_string(),
             );
             if let Some(index) = self.skills.coder_skill_index() {

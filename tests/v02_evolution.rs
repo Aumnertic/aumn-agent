@@ -710,6 +710,18 @@ mod evaluation {
         for section in ["第一层", "第二层", "第三层", "第四层"] {
             assert!(assistant.contains(section));
         }
+        assert!(assistant.contains("<available_skills>"));
+        assert!(
+            assistant.find("load_skill").unwrap() < assistant.find("dispatch_subagent").unwrap()
+        );
+        let example = patrol
+            .split_once("```json\n")
+            .unwrap()
+            .1
+            .split_once("\n```")
+            .unwrap()
+            .0;
+        assert!(!aumn_agent::patrol::parse_patrol_report(example)?.has_findings);
         assert!(
             patrol.contains("<untrusted_background_data>")
                 && patrol.contains("conflicts_or_updates")

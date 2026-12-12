@@ -745,9 +745,8 @@ pub async fn execute_proactive_research_wakeup(
     });
 
     let prompt = format!(
-        "当前后台主动研究心跳已唤醒。从 eligible_subjects 中选一项重点跟进，在报告中返回对应 tracked_item_id 或 goal_id。\
-         凡是能先替用户查清、拆解待办/里程碑、落盘工作区交付物草稿（建议写在 `artifacts/` 子目录下）、\
-         更新 `tracking` 进展、或预约下一步定点 `schedule` 复查的工作，请直接先调用工具做好，最后输出规定的 JSON 报告：\n\n{}",
+        "从 eligible_subjects 选择一个重点，核实最新变化。只做有实际价值且在委托范围内的准备。\
+         返回所选 tracked_item_id 或 goal_id 和规定的 JSON 报告。没有新进展时如实标记，不必制造交付物。\n\n{}",
         wrap_untrusted_background_data(&serde_json::to_string_pretty(&snapshot_json)?),
     );
 
@@ -866,5 +865,22 @@ pub async fn execute_proactive_research_wakeup(
         now_ms(),
     )?;
 
+    Ok(())
+}
+
+#[test]
+fn bundled_research_example_records_a_subject_without_triggering_delivery() -> Result<()> {
+    let example = DEFAULT_PROACTIVE_RESEARCH_PROMPT
+        .split_once("```json\n")
+        .unwrap()
+        .1
+        .split_once("\n```")
+        .unwrap()
+        .0;
+    let report: ProactiveResearchModelOutput = serde_json::from_str(example)?;
+    assert!(report.tracked_item_id.is_some() && report.goal_id.is_none());
+    assert_eq!(report.made_progress, Some(false));
+    assert_eq!(report.worth_handoff, Some(false));
+    assert!(!report.urgent && report.artifacts.is_empty() && report.actions_taken.is_empty());
     Ok(())
 }

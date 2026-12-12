@@ -23,6 +23,7 @@ const LEGACY_BUNDLED_PROMPTS: &[(&str, &[&str])] = &[
             "59752a46cdb011c2d63d5f53f1b44b91c06be8d904e603d87bb49f83999969b3",
             "84cd39a5eff9f6ce67fe957cb1cf58e0d84c7317343023244937e2546d5b9b1d",
             "b75529fc69f8333c55bace60dbb7264b9ef747400d8458ce99b58e9c77c0a015",
+            "18fa5fa96e74181b231b37a6eb87d0174fb9db5c59a95d1e8075e3958460ac22",
         ],
     ),
     (
@@ -38,9 +39,15 @@ const LEGACY_BUNDLED_PROMPTS: &[(&str, &[&str])] = &[
     ),
     (
         "patrol.md",
-        &["784b79593d2dc90e53b02c7e6af172dfa2a106dbe8a7bd157869b182a4351215"],
+        &[
+            "784b79593d2dc90e53b02c7e6af172dfa2a106dbe8a7bd157869b182a4351215",
+            "ea86694f38b8eb97604e08e64e3c7b260da99b74c073dd7c3e3f7a7833267ecc",
+        ],
     ),
-    ("proactive_research.md", &[]),
+    (
+        "proactive_research.md",
+        &["b1f87fe811b515123b958a0f77d8fcf248f158f7c26e1c8d9fb6bb6c16694f81"],
+    ),
     (
         "worker_calendar.md",
         &[
