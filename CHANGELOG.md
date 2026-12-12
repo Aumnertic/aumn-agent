@@ -2,6 +2,22 @@
 
 All notable changes to `aumn-agent` are documented in this file.
 
+## [Unreleased]
+
+### Added
+- 后台主动研究支持独立模型、冷却退避、每日预算、准备工作区草稿和预约复查。主动研究、跟踪复查与常规 Hook 报告经过主 Agent 选发，可延后并入简报。
+- 新增 SQLite 迁移 0017 和 0018。前者保存主动研究状态和候选报告，后者记录每次研究对应的时间线更新 ID。旧报告只保留原始计数，不推测历史更新归属。
+
+### Changed
+- 跟踪事项及时间线由 Agent 单向投影至 aumn-cal。前台和 MCP 调整自动审批范围，内置提示词增加主动代办规则。
+- 调用方构造 `TrackingTool` 时需传入 `default_bind_tracking`。关闭后新建事项不再自动加入主动研究或订阅 `hub-digest`，显式指定的 cron 仍可创建。
+
+### Fixed
+- 改期、暂停或取消后，旧 worker 和选发结果不能再关闭新任务或写入待发消息。同一周期任务的两期不会并发执行。重启保留延后时间，恢复 Hook 交接时避免重复选发。
+- 简报预览及生成失败不会消耗待发报告。简报按会话取材，成功入队时才在同一事务中处理取材的报告。指定渠道缺失时等待渠道恢复。
+- 主动研究兼容内置提示词的报告格式和旧格式。按选中的事项统计次数，模型调用失败也计入全局预算。创建跟踪项和指定 cron 冲突时一并回滚。
+- PTY 空闲超时无需再次调用工具即可生效。Linux 回归测试通过子进程持有的管道检查退出，避免混用宿主机与沙箱 PID。
+
 ## [0.4.0] - 2026-12-10
 
 ### Added
@@ -18,18 +34,13 @@ All notable changes to `aumn-agent` are documented in this file.
 - **Telegram 通道专属程序化 Markdown 转 HTML 渲染**：
   - 在 `TelegramChannel` 出箱层内置零外部依赖的 CommonMark/GFM -> Telegram `HTML` 转换器（覆盖标题、粗斜体及嵌套强调、行内与带语言围栏代码块、引用块、列表/任务清单、表格 `<pre>` 化、安全链接/自动链接与 `||剧透||`，原子保护 `__dunder__`、`_path_` 与裸 URL 中的下划线）；
   - 实现 4096 字符上限内自动闭合与重开 HTML 标签栈的分片器，过滤零可见字符空标签气泡，并在 Telegram 返回实体解析错误时自动脱标签降级为纯文本发送。
-- **`aumn-cal` 长周期目标（Goals）、扩展待办与 `tracking` 单主投影协同**：
+- **`aumn-cal` 长周期目标（Goals）、扩展待办与 `tracking` 双向协同**：
   - `CalClient` 与 `cal` 工具新增 Goal 全生命周期操作（`list_goals / get_goal / add_goal / update_goal / complete_goal / pause_goal / reopen_goal / archive_goal / toggle_goal_milestone`）与待办增强操作（`update_todo / confirm_todo / dismiss_todo`，支持子任务 `parent_id`、`goal_id`、`tracked_item_id`）；
-  - 以 `aumn-agent` 为唯一编辑与编排入口，将 `tracking` 事项与进展时间线单向镜像投影至 `aumn-cal` 只读态势看板（Tracking / Goal 面板）。
-- **独立配置的后台主动研究（Proactive Research Do-First）与统一主 Agent 选发门控**：
-  - 新增 `0017_v04_proactive_research.sql`（`proactive_research_state` 冷却退避表与 `proactivity_reports` 统一候选报告表）、独立模型与预算配置（`[models.research]` + `[research]` + `proactive_research.md`，接入 `aumn-agent config` TUI/CLI 与 `doctor`）；
-  - 后台周期心跳自动巡视活跃 `Tracking`（新建事项默认自动纳入主动研究与默认 `hub-digest` 调度跟进）、`aumn-cal` `Goal`、未完成 `Todo`、临近日程与收件箱新线索，按 Meta Muse **Do-First（交付物先行）** 范式先在工作区 `artifacts/` 落盘草稿/清单、拆解待办或日程提案并预约后续 `schedule`，再提交候选报告；
-  - 主动研究、`Tracking` 复查、动态 `cron` 与常规 `Hook` 交接全部合流至主 Agent `notify / defer / skip` 选发门控（含 `defer_condition = "next_briefing"` 自动折叠进早晚简报，以及 `default_chat_id` 未填写时自动回退解析已配对/活跃 Telegram 私聊会话）。
+  - `tracking` 事项与进展时间线支持同步投影至 `aumn-cal` 的 Tracking / Goal 面板。
 
 ### Changed
-- **放宽前台与 MCP 工具审批策略**：非破坏性命令、脚本、PTY 交互与非破坏性 MCP 工具直接放行；仅识别为破坏性的操作（如 `rm`、`git reset --hard`、`git push`、删表等）触发审查模型结合当前用户会话意图自动审批（受保护系统路径 `agent.db` / `secrets.env` / `prompts` 继续硬拦截）。
 - **主动多气泡通知遵循免打扰（DND）**：新增 `Channel::send_proactive_outbox_texts`，使主 Agent 选发拆分为多条 `---` 气泡的定时主动通知同样遵循 Telegram `/dnd` 静音设置。
-- **内置提示词全面注入主动代办准则**：更新 `assistant.md`、`proactive_research.md` 与 `patrol.md`，明确“拒绝空手催促、先完成可逆准备工作再带成果同步”，保留未修改旧版内置提示词的自动哈希识别升级。
+- **内置提示词升级**：更新 `assistant.md` 工具路由决策树（接入 `schedule`、`pty`、可交互子代理及 `aumn-cal` Goal 管理），保留未修改旧版内置提示词的自动哈希识别升级。
 
 ### Fixed & Security
 - 修复 Telegram 官方贴纸同时携带 `thumbnail` 与旧版 `thumb` 字段触发 `serde` `duplicate field` 导致整批 `getUpdates` 队头死锁的问题，并将 `getUpdates` 改为单条 Update 独立反序列化隔离畸形消息。

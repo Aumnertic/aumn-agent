@@ -8,6 +8,10 @@
 | 0.5 起至 1.0 前 | 在调度行为稳定后分批拆 Cargo workspace，保留单 daemon 部署 | 调度器能用模拟时钟独立测试，原有数据库能升级，同名二进制能发布 |
 | 1.0 | Web UI 与首个 App 通过同一网关访问远端 Agent | 在手机上处理一张卡片，电脑恢复连接后看到同一结果 |
 
+## 实现进度
+
+`v0.4.0` 已实现持久化 Job、期次、报告和两阶段投递。主分支在该标签后增加了主动研究、跟踪复查与常规 Hook 报告选发。当前主动研究可以准备草稿、更新跟踪项并预约复查，与下面最初的只读方案有差异。代码和发布范围见 [CHANGELOG.md](CHANGELOG.md)，线上验收仍列在 [TODO.md](TODO.md)。
+
 ## 0.3 的起点
 
 - **Job 和队列已经存在。** 动态任务在 `scheduled_cron_tasks`，静态任务来自 TOML。调度循环匹配当前分钟，用任务 ID 和计划时刻生成唯一 occurrence。`wakeup_events` 已经支持优先级、租约、重试和线索合并。停机期间错过的 cron 分钟目前会跳过。[任务表](migrations/0015_cron_and_tracking.sql#L37) · [cron 入队](src/scheduler/cron.rs#L276) · [队列认领](src/store/wakeup.rs#L328)

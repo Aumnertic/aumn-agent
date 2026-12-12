@@ -1,6 +1,6 @@
 # aumn-agent 待办
 
-`v0.3.0` 已完成项见 [CHANGELOG.md](CHANGELOG.md) 与 [v0.3.0 清单快照](https://github.com/Aumnertic/aumn-agent/blob/v0.3.0/TODO.md)，更早设计章节索引见[历史清单（68a0fb9）](https://github.com/Aumnertic/aumn-agent/blob/68a0fb9b2a4ac028402f9bae74613afd2ab355aa/TODO.md)。
+已发布版本与未发布变更见 [CHANGELOG.md](CHANGELOG.md) 与 [v0.3.0 清单快照](https://github.com/Aumnertic/aumn-agent/blob/v0.3.0/TODO.md)，更早设计章节索引见[历史清单（68a0fb9）](https://github.com/Aumnertic/aumn-agent/blob/68a0fb9b2a4ac028402f9bae74613afd2ab355aa/TODO.md)。
 
 ## 东京服务验收
 
@@ -9,22 +9,15 @@
 
 ---
 
-## 调度体系与运行时主动研究（`v0.4` 核心重点）
+## 调度体系与运行时主动研究
 
-`v0.3.0` 已跑通动态 `cron`、`tracking` 账本与 `bind_check` 订阅核查，但当前后台主动性仍偏“显式规则驱动”（依赖建项时预先指定 `cron` 或群会话/关键词 Hook），且 `PatrolEngine`、`HookRunner`、`Scheduler`、`Tracking` 四条唤醒与通知链路各自半独立。对照 Muse 的三类主动干活来源（Agent 自设 `cron`、运行时自带的主动研究、Hook），`tracking` 应回归**纯被动状态账本（提供“有哪些事尚未闭环”的开放问题清单）**，由底层统一调度器按需唤醒核查与触达。[唤醒分发](src/wakeup.rs) · [唤醒队列](src/store/wakeup.rs) · [跟踪实现](src/tracking.rs) · [巡检引擎](src/patrol.rs)
-
-- [ ] **解耦 `tracking` 状态账本与后台统一调度器**
-  - 明确 `tracked_items` 仅负责维护事项状态、悬而未决的开放问题与可追溯进展时间线，建项不强制耦合 Hook 关键词或自动生成 `cron`；需要准点执行的任务按需单独建立 `cron` 并挂载归属（`tracked_item_id`），不需要准点盯梢的事项交由用户提及或运行时主动研究顺带推进。
-  - 收敛 `PatrolEngine`、`HookRunner`、静态/动态 `cron` 与 `track_research` 在 `wakeup_events` 上的统一事件模型、优先级抢占、同会话前台活跃避让与崩溃租约恢复语义。
-
-- [ ] **设计并实现运行时自带的主动研究（Ambient / Runtime Proactive Research）**
-  - **挑活分拣（Triage）与冷却退避**：后台在低频/空闲窗口结合活跃 `tracked_items`、长期记忆（`memory`）与近期新收件箱/邮件摘要，先做极轻量分拣挑出 `0..=1` 个当前最值得推进的开放问题；无新线索或连续核查无果时按指数退避拉长冷却时间（`research_cooldown`），出现相关新事件时自动重置冷却，避免空转烧 Token。
-  - **动态自预约唤醒（Adaptive Next-Wakeup）与预算护栏**：支持核查工兵根据外部明确时间线索（如“公告写明今晚 20:00 开放入口”）动态预约下一次一次性延时唤醒，并设置单事项单日最大主动研究次数与单次最大工具步数护栏防止死循环。
-  - **只读外部研究工具箱**：在严格只读与 `<untrusted_background_data>` 隔离前提下，向后台研究工兵开放 `inbox`、`cal`、`memory`、`web_search`（Tavily）及只读角色可见的 MCP 工具，完成查证后产出结构化候选研究简报（Candidate Brief）。
-
-- [ ] **建立统一的 `Proactivity` 主动触达选发门控（参考 `proactivity.read / select`）**
-  - 后台主动研究与常规巡检产出的候选结果不再各自硬编码直发用户，统一进入候选池并交给主 Agent（或统一选发门控）结合近期对话语境、紧急度与免打扰状态做三向分流：**① 立即主动推送**、**② 折叠并入早晚简报或免打扰解禁汇总**、**③ 静默记入 `tracking` 等用户问起时秒答**。
-  - 持久化审计每次候选内容的 `notify / defer / skip` 决定与理由，便于结合东京服务实测日志评估打扰率与漏报率。
+- [x] **持久化定时任务及分阶段投递**（`v0.4.0`）
+  - [任务、期次与报告](src/store/schedule.rs)支持 cron、daily、once。已提交的报告可在重启后继续选发和投递。
+- [x] **运行时主动研究与候选报告选发**（未发布）
+  - [主动研究](src/proactive_research.rs)支持冷却、预算、工作区草稿和动态预约。[选发](src/main_agent/schedule.rs)记录 notify / defer / skip 及理由。[简报](src/scheduler.rs)可合并本会话的延后报告。
+- [ ] **实测并讨论调度策略**
+  - 比较显式 schedule、Hook、巡检和后台心跳对同一事项的触发情况，核对重复工作、漏报与打扰频率。静态 cron、紧急通知等路径仍须单独核对。
+  - 跟踪项默认加入主动研究，在 Hook 和巡检启用时还可自动订阅 hub-digest。可通过 `research.default_bind_tracking` 关闭新建时的默认绑定，后续根据实测讨论默认行为。
 
 - [ ] **加入 `recap` 功能（与调度体系联动）**
   - 与后台调度及主动回顾机制联动，具体定位、触发时机与交付形式待次日展开细化。
