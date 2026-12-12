@@ -1,7 +1,7 @@
 # aumn-agent v0.2 演进工程规格说明书（SPEC.md）
 
 > **目标执行器**：Codex（自动化仓库级编码与验证）
-> **基线仓库**：`/Users/a1234/projects/Self/aumn-agent`（Rust `edition = "2024"`，`rustc >= 1.97`，当前 `cargo test` 4/4 全绿）
+> **基线仓库**：`aumn-agent`（Rust `edition = "2024"`，`rustc >= 1.97`，当前 `cargo test` 4/4 全绿）
 > **上游依据**：[DESIGN.md](DESIGN.md) · [PLAN.md](PLAN.md) · [TODO.md](TODO.md)
 > 默认记忆 Git 仓位于 `~/.aumn/agent/memory/`。
 
@@ -28,7 +28,7 @@
 5. **平滑向后兼容与零回归**
    - 所有新增配置段均须标注 `#[serde(default)]` 并提供合理 `Default` 实现，保证旧版 `agent.toml` 或空配置下守护进程与全部既有 `tests/e2e_pipeline.rs` 用例 100% 正常通过。
 6. **范围排除声明（Out of Scope）**
-   - `TODO.md §5.4`（与 `aumn-hub` 实机联调上线东京 `tokyo` 观察 72 小时）属于后续实机运维动作，**不在本轮编码执行范围内**；切勿在测试或构建中访问远端服务器。
+   - `TODO.md §5.4`（与 `aumn-hub` 实机联调上线生产环境观察 72 小时）属于后续实机运维动作，**不在本轮编码执行范围内**；切勿在测试或构建中访问远端服务器。
 
 ---
 
@@ -56,7 +56,7 @@ serde_yaml_ng = "0.10"
 ### 1.2 新增与改动目录结构
 
 ```text
-~/projects/Self/aumn-agent/
+aumn-agent/
 ├── SPEC.md                          # 本工程规格说明书
 ├── Cargo.toml
 ├── config/
@@ -181,7 +181,7 @@ call_timeout_secs = 60
 name = "todo_hub"
 enabled = false
 transport = "streamable_http"      # "stdio" | "streamable_http"
-url = "https://mcp.aumnertic.top/mcp"
+url = "https://mcp.example.com/mcp"
 # 请求头与环境变量值均支持 `${ENV_VAR}` 占位符自动从进程环境变量展开，严禁明文落盘密钥
 headers = { "CF-Access-Client-Id" = "${CF_ACCESS_CLIENT_ID}", "CF-Access-Client-Secret" = "${CF_ACCESS_CLIENT_SECRET}" }
 allowed_roles = ["assistant_worker"]
@@ -510,7 +510,7 @@ Codex 完成 M1 ~ M5 编码后，须同步完成以下收尾检查方可结束�
 
 1. **配置模板与状态文档同步更新**：
    - 由 `aumn-agent init` 生成主配置及 `mcp/config.toml`；
-   - 更新 `TODO.md`：将本次已完成的条目（§1 全部、§2 全部、§3 全部、§4 全部、§5 除最后一项东京实机 72h 联调外的全部）勾选为 `[x]`，保留 `5.4` 实机联调项为 `[ ]`。
+   - 更新 `TODO.md`：将本次已完成的条目（§1 全部、§2 全部、§3 全部、§4 全部、§5 除最后一项生产实机 72h 联调外的全部）勾选为 `[x]`，保留 `5.4` 实机联调项为 `[ ]`。
 2. **全量自动化验证命令必须一次全绿**：
    ```bash
    cargo check --all-targets

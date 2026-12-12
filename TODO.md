@@ -1,11 +1,11 @@
 # aumn-agent 待办
 
-已发布版本与未发布变更见 [CHANGELOG.md](CHANGELOG.md) 与 [v0.3.0 清单快照](https://github.com/Aumnertic/aumn-agent/blob/v0.3.0/TODO.md)，更早设计章节索引见[历史清单（68a0fb9）](https://github.com/Aumnertic/aumn-agent/blob/68a0fb9b2a4ac028402f9bae74613afd2ab355aa/TODO.md)。
+已发布版本与未发布变更见 [CHANGELOG.md](CHANGELOG.md) 与 `v0.3.0` 标签下的历史清单快照。
 
-## 东京服务验收
+## 线上服务验收
 
-- [ ] **完成东京服务上线后的 72 小时观察**
-  - 从 2026-12-08 新版接管（及 2026-12-09 晚 `v0.3.0` 升级）起，核对 `patrol_runs`、`tracking_research_runs` 唤醒比与 GCP 实际日均费用，记录完整观察窗口的结果。
+- [ ] **完成线上服务上线后的 72 小时观察**
+  - 升级后持续观察 72 小时，核对 `patrol_runs`、`tracking_research_runs` 唤醒比与实际日均费用，记录完整观察窗口的结果。
 
 ---
 
@@ -40,15 +40,15 @@
 
 ### 已合并
 
-- [x] [#2](https://github.com/Aumnertic/aumn-agent/pull/2) 加入 Telegram 私聊基础命令。
-- [x] [#4](https://github.com/Aumnertic/aumn-agent/pull/4) 加入定时任务工具，`v0.4.0` 起由 `schedule` 管理。
-- [x] [#5](https://github.com/Aumnertic/aumn-agent/pull/5) 支持单轮多条 Telegram 消息。
+- [x] 加入 Telegram 私聊基础命令。
+- [x] 加入定时任务工具，`v0.4.0` 起由 `schedule` 管理。
+- [x] 支持单轮多条 Telegram 消息。
 - [x] `v0.4.0` 已加入 Telegram Markdown 转 HTML 和交互式配置向导，详见 [CHANGELOG.md](CHANGELOG.md)。
 
 ### 待评估
 
 - [ ] **网页抓取与工具复用**。在现有 Tavily 搜索和 `ego-browser` 基础上，评估 Tavily Extract 提取静态正文、Cloudflare Browser Rendering 处理动态页面，以及主 Agent 原生工具和 Codex MCP 共用接口。
-- [ ] **模型路由**。结合 [#6](https://github.com/Aumnertic/aumn-agent/pull/6) 的服务探测，评估按健康度和延迟为前台及后台任务选择模型端点。
+- [ ] **模型路由**。结合服务探测能力，评估按健康度和延迟为前台及后台任务选择模型端点。
 - [ ] **子代理超时**。在已有配置基础上，按任务类型调整执行时限。
 - [ ] **Telegram 交互**。评估私聊 `/restart` 运维命令和群聊交互。
 - [ ] **自更新网络配置**。评估为 `aumn-agent update` 显式配置代理、自定义 CA 和重定向策略。

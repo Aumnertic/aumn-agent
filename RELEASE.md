@@ -2,7 +2,7 @@
 
 ## 获取稳定版本
 
-在 [Releases](https://github.com/Aumnertic/aumn-agent/releases/latest) 下载 Linux x86-64 二进制和同名 `.sha256` 校验文件。验证步骤见下文。源码安装与初始配置见[快速开始](README.md)。
+在 [Releases](https://github.com/bysunlits/aumn-agent/releases/latest) 下载 Linux x86-64 二进制和同名 `.sha256` 校验文件。验证步骤见下文。源码安装与初始配置见[快速开始](README.md)。
 
 标准安装可通过 `aumn-agent update --check` 检查新版本。更新命令要求管理员权限，目标为 `/usr/local/bin/aumn-agent`。替换后需要单独重启服务。当前分支的更新器支持匿名访问，显式设置 `AUMN_AGENT_UPDATE_TOKEN` 时才向 GitHub API 发送认证头。`v0.4.1` 发布包仍要求该变量。
 
@@ -33,4 +33,4 @@ chmod +x aumn-agent-x86_64-unknown-linux-musl
 ./aumn-agent-x86_64-unknown-linux-musl --version
 ```
 
-东京部署继续由维护者在 Mac 上运行 `./publish.sh`，通过 Rex 安装本机构建的二进制。部署与服务操作见 [东京部署约定](DESIGN.md#6-东京-tokyo-独立部署约定)。
+自建部署也可自行交叉编译静态二进制并配合 `deploy/install-release.sh` 安装。部署与服务操作见 [独立部署约定](DESIGN.md#6-独立部署约定)。

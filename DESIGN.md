@@ -1,6 +1,6 @@
 # aumn-agent 个人异步助理架构设计（DESIGN.md）
 
-> **一句话定位**：独立运行在东京主力机（`tokyo`）上的异步个人助理守护进程——采用**基于 `Rig` 的异构双脑架构（Gemini 主脑说人话派单 + 自研原生子代理运行时吃 GPT 订阅免费池干苦力）**，通过可插拔 IM 通道（一期 Telegram Bot，二期 QQ/微信）协同日常。
+> **一句话定位**：独立运行在自有 Linux 服务器或本机上的异步个人助理守护进程——采用**基于 `Rig` 的异构双脑架构（Gemini 主脑说人话派单 + 自研原生子代理运行时吃 GPT 订阅免费池干苦力）**，通过可插拔 IM 通道（一期 Telegram Bot，二期 QQ/微信）协同日常。
 >
 > **v0.3 演进说明（2026-12-07 定稿，待实施）**：本文第 1~5 节记录当前已落地的 v0.2 实现；下一阶段 v0.3 将升级为 **Muse 式事件驱动唤醒内核（持久化事件队列 + `$AUMN_HOOK_RUNTIME` 自编写 Bash Hooks + Worker 核实 Handoff）+ Skill-First（二八工具分层 / 渐进式只追加工具 / 4h 空闲会话刷新）**，并将上游底座拆分为纯消息收件箱 [aumn-hub](../aumn-hub/DESIGN.md) 与独立统一大日历/Todo 服务 [aumn-cal](../aumn-cal/DESIGN.md)（取消跨进程 SSE 耦合）。完整 v0.3 改造规格见 [TODO.md §7](TODO.md)。
 
@@ -9,13 +9,13 @@
 ## 1. 核心设计哲学与项目独立边界
 
 ### 1.1 为什么与 `aumn-hub` 拆成两个独立仓库？
-- **演化频率解耦**：`aumn-hub` 是稳如磐石的纯数据后端；而 `aumn-agent`（`~/projects/Self/aumn-agent`）会频繁迭代提示词、子代理角色、模型路由与 IM 交互实验。拆成独立仓库与独立服务（`aumn-agent.service` + 独占 `agent.db`）后，每天重启 `aumn-agent` 二十次也绝不影响手机日历 App 与钉钉 Webhook 收件。
+- **演化频率解耦**：`aumn-hub` 是稳如磐石的纯数据后端；而 `aumn-agent` 会频繁迭代提示词、子代理角色、模型路由与 IM 交互实验。拆成独立仓库与独立服务（`aumn-agent.service` + 独占 `agent.db`）后，每天重启 `aumn-agent` 二十次也绝不影响手机日历 App 与钉钉 Webhook 收件。
 - **纯标准契约通信**：`aumn-agent` 仅通过本机 Unix Domain Socket `/run/aumn-hub/hubd.sock`（本地开发时可配 HTTP `127.0.0.1:18081`）订阅 `aumn-hub` 的 SSE 事件流并调用日历/收件箱 API，不跨进程共享任何数据库文件。
 
 ### 1.2 异构双脑：解决“人味、干活质量与 API 账单”的不可能三角
 1. **前台主脑绝不干慢活脏活（`MainAgent` = `Rig` + Google AI Studio Gemini Pro）**：
    - 只负责用自然松弛的人话和你聊天（`<1.5s` 秒回释放聊天窗口），以及充当**“甲方嘴替（Spec Compiler）”**替你把一句随口需求扩写成严苛的子代理工程说明书；
-   - 直走 Google AI Studio（`GEMINI_API_KEY`），免去繁重的 GCP IAM / gRPC 鉴权；因上下文永远只有精简对话与子代理交回的百字结论（无海量文件与工具噪音），月均消耗仅几美元，完全由绑定 GCP 结算账户后的 **~$20/月 GCP 开发者赠金**（前 90 天累计有 ~$300 缓冲池）覆盖。
+   - 直走 Google AI Studio（`GEMINI_API_KEY`），免去繁重的云 IAM / gRPC 鉴权；因上下文永远只有精简对话与子代理交回的百字结论（无海量文件与工具噪音），月均 token 消耗较低，适合个人常驻使用。
 2. **后台苦力与高频巡检全走 $0 边际成本通道（统一自研 `Rig` 原生子代理运行时）**：
    - 依托 OpenAI 官方开放的订阅 OAuth 原生调用，在 Rust 进程内为 `Rig` 实现 **GPT 订阅 OAuth `CompletionModel` 适配器**（消耗 `ChatGPT Pro 20x` 免费池）；
    - 日常 95% 的巡检、群历史深挖、排期子代理全部跑在我们自己的纯内存 `Rig` 协程池里（**零外部 CLI 启动开销、零第三方默认提示词污染、微秒级调用进程内 `#[rig_tool]`、支持 `CancellationToken` 秒级取消**）；
@@ -27,7 +27,7 @@
 ## 2. 项目目录结构与内部运行时拓扑
 
 ```text
-~/projects/Self/aumn-agent/
+aumn-agent/
 ├── Cargo.toml                   # edition = "2024"，依赖 rig / tokio / reqwest / rusqlite / jiff
 ├── DESIGN.md                    # 本设计文档
 ├── PLAN.md                      # Agent 独立落地计划
@@ -121,7 +121,7 @@
 ## 4. 主从分权工具体系与防污染交互
 
 ### 4.1 主脑极简 4 工具（全部 `<10ms` 瞬时返回，绝不卡死聊天框）
-- `dispatch_subagent(role, title, spec)`：拉起后台子代理，立即返回 `task_id`；若涉及前端/代码任务，`SpecEnricher` 自动注入 `~/projects/Self/AUMNERTIC_STYLE.md` 等审美与工程护栏。
+- `dispatch_subagent(role, title, spec)`：拉起后台子代理，立即返回 `task_id`；若涉及前端/代码任务，`SpecEnricher` 自动注入自定义的风格与工程护栏规范。
 - `manage_subagents(action, task_id?)`：查看运行中子代理状态或响应你的指令随时 `cancel`。
 - `calendar_quick_act(op, ...)`：仅用于要素齐全的一步快查快记（如“看下明天课表”、“明晚八点加个跑步”），直调本机 `aumn-hub` 5ms 秒结。
 - `manage_watch_rule(op, ...)`：增删动态破窗盯群规则或修改群打扰策略 `policy`。
@@ -318,12 +318,11 @@ CREATE TABLE outbound_deliveries (
 - 普通用户从[快速开始](README.md)初始化。首次生成标准档案时使用 `AgentConfig::standalone()`，前台为 `workspace-write`，后台和巡检的 `provider = "main"` 沿用默认主模型。晨晚简报和主动研究默认关闭。
 - `hub.enabled`、`cal.enabled` 和 `models.acp_coder.enabled` 可单独设置。关闭日历会停止提醒和日历同步，SQLite 定时任务仍可运行。已有档案和显式 TOML 缺少这些键时沿用旧版开启行为。下述部署使用带有外部服务的配置。
 
-## 6. 东京 `tokyo` 独立部署约定
+## 6. 独立部署约定
 
 GitHub Actions 构建与 GitHub Release 发布流程见 [Linux x86_64 发布](RELEASE.md)。
 
-- 在 Mac 上运行 `./publish.sh` 即可构建当前工作树并发布 CLI。本机需要 Cargo、`x86_64-unknown-linux-musl` Rust 目标、Zig、jq 和 Rex。首次可用 `rustup target add x86_64-unknown-linux-musl` 安装 Rust 目标。脚本可从 PATH 或 Rex.app 找到 Rex，也可用 `REX_BIN` 指定路径。
-- 发布通过 Rex 的 `gcp` 主机和 `tokyo` 会话传输。服务器校验 SHA-256，在 `~/releases/aumn-agent/<SHA-256 前 16 位>/aumn-agent` 归档，通过 `sudo -n` 原子安装到 `/usr/local/bin/aumn-agent`，然后验证已安装的命令。服务启停由 systemd 单独管理。
+- 如需自行交叉编译静态 Linux 二进制，可准备 Cargo、`x86_64-unknown-linux-musl` Rust 目标和 Zig（首次可用 `rustup target add x86_64-unknown-linux-musl` 安装 Rust 目标），并结合 `deploy/install-release.sh` 在目标服务器上校验 SHA-256、归档至 `~/releases/aumn-agent/<SHA-256 前 16 位>/aumn-agent` 并原子安装到 `/usr/local/bin/aumn-agent`。服务启停由 systemd 单独管理。
 - `aumn-agent init` 在当前账号的 `~/.aumn/agent/` 生成私有目录。首次使用默认配置启动 `serve` 也会初始化。重复执行 init 会补齐缺失的内置 Skill 和提示词，并保留已编辑的文件。
 - `agent.toml` 保存主配置，里面的相对路径以该目录为基准。`secrets.env` 由 CLI 和 systemd 服务使用同一套加载逻辑读取，已导出的环境变量优先。可在此配置 `GEMINI_API_KEY`、`TELEGRAM_BOT_TOKEN`、`AUMN_CAL_AGENT_TOKEN`、`AUMN_HUB_TOKEN` 或 MCP 需要的密钥。带字面量美元符的值请用单引号。`aumn-agent auth login` 将此账号的独立订阅凭据写入 `codex_auth.json`，旁边的锁协调跨进程刷新。
 - `data/agent.db` 保存会话、配对、待发通知、任务与调度记录。`data/hooks/` 保存探针状态。`memory/` 是记忆 Git 仓，`workspace/` 是默认工作目录，持久化任务工作树位于 `data/coder-worktrees/`。
