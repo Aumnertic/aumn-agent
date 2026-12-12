@@ -1,11 +1,22 @@
 use std::sync::Arc;
 
+pub mod advisor;
+pub use advisor::{AskAdvisorArgs, AskAdvisorTool};
 pub(crate) mod approval;
+pub use approval::is_destructive_or_high_risk;
+pub mod browser;
+pub use browser::{BrowserTool, BrowserToolArgs};
 mod cal;
 pub use cal::CalTool;
 mod calendar;
 pub(crate) use calendar::LegacyTodoPosition;
 pub use calendar::{CalendarQuickActArgs, CalendarQuickActTool};
+pub mod cron;
+pub use cron::{CronTool, CronToolArgs};
+pub mod pty;
+pub use pty::{PtyManager, PtyTool, PtyToolArgs};
+pub mod schedule;
+pub use schedule::{ScheduleTool, ScheduleToolArgs};
 
 pub mod hooks;
 pub use hooks::ManageHooksTool;
@@ -14,7 +25,10 @@ pub use inbox::InboxTool;
 pub mod inspect;
 mod memory;
 pub use memory::{MemoryReadArgs, MemoryReadTool, MemorySearchArgs, MemorySearchTool, MemoryTool};
-pub(crate) mod telegram_messages;
+pub mod tavily;
+pub use tavily::{TavilySearchArgs, TavilySearchTool};
+pub mod tracking;
+pub use tracking::{TrackingTool, TrackingToolArgs};
 pub mod workspace;
 pub use workspace::{EditTool, ReadTool, ShellTool, WorkspacePolicy, WriteTool};
 
@@ -109,7 +123,7 @@ pub fn format_ms_in_tz(epoch_ms: i64, tz_name: &str) -> String {
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 pub struct DispatchSubagentArgs {
     /// Subagent role: "assistant_worker" (multi-step inbox search and calendar scheduling)
-    /// or "acp_coder" (sandbox repository coding/UI changes via Codex worktree).
+    /// or "acp_coder" (sandbox repository coding/UI changes via ACP / Codex worktree).
     pub role: String,
     /// Short human-readable title of the background job.
     pub title: String,
@@ -121,6 +135,15 @@ pub struct DispatchSubagentArgs {
     /// Optional target git repository path when role == "acp_coder".
     #[serde(default)]
     pub repo_path: Option<String>,
+    /// When `true`, keep the subagent session alive across multiple turns (`waiting_input` /
+    /// `waiting_permission`) so MainAgent can send follow-up prompts, answer ACP permission requests,
+    /// read streaming output, and explicitly close the session via `manage_subagents`.
+    #[serde(default)]
+    pub interactive: bool,
+    /// Optional wait budget in milliseconds (`0..=30000`, default `2500`) when `interactive == true`
+    /// to return the initial session state / permission request / first-turn reply inline.
+    #[serde(default)]
+    pub wait_ms: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -136,8 +159,9 @@ impl Tool for DispatchSubagentTool {
     type Error = AgentToolError;
 
     fn description(&self) -> String {
-        "Asynchronously dispatch a background subagent (`assistant_worker` for inbox search and calendar scheduling, \
-         or `acp_coder` for git repository coding) and return `task_id` in <2ms without blocking chat."
+        "Dispatch a background or interactive subagent (`assistant_worker` for inbox search and calendar scheduling, \
+         or `acp_coder` for git repository coding). Set `interactive: true` to keep an ACP / multi-turn session alive \
+         for follow-up prompts and permission handling via `manage_subagents`."
             .to_string()
     }
 
@@ -157,6 +181,38 @@ impl Tool for DispatchSubagentTool {
             ),
             None => format!("sub_{}", uuid::Uuid::now_v7().simple()),
         };
+        if args.interactive {
+            let wait_ms = args.wait_ms.unwrap_or(2_500).min(30_000);
+            let (task_id, snap) = self
+                .runtime
+                .dispatch_interactive_once(
+                    &task_id,
+                    &args.role,
+                    &args.title,
+                    &args.spec,
+                    &args.tags,
+                    args.repo_path.as_deref(),
+                    self.origin_chat_id.clone(),
+                    wait_ms,
+                )
+                .await
+                .map_err(AgentToolError::from)?;
+            let status = match snap.state {
+                crate::subagents::agy_acp::InteractiveSubagentState::Completed => "completed",
+                crate::subagents::agy_acp::InteractiveSubagentState::Failed => "failed",
+                crate::subagents::agy_acp::InteractiveSubagentState::Cancelled => "cancelled",
+                _ => "running",
+            };
+            return Ok(serde_json::json!({
+                "task_id": task_id,
+                "role": args.role,
+                "title": args.title,
+                "interactive": true,
+                "status": status,
+                "session": snap,
+                "note": "Interactive subagent session is active. Use `manage_subagents` with `send_input`, `respond_permission`, `read_output`, or `close`."
+            }));
+        }
         let task_id = self
             .runtime
             .dispatch_once(
@@ -174,19 +230,76 @@ impl Tool for DispatchSubagentTool {
             "task_id": task_id,
             "role": args.role,
             "title": args.title,
+            "interactive": false,
             "status": "running",
             "note": "Subagent is running asynchronously in background; its result will arrive in MainMailbox when done."
         }))
     }
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct ManageSubagentsArgs {
-    /// Action: "list_running", "list_recent", "inspect", or "cancel".
+    /// Action:
+    /// - `"list_running"` / `"list_recent"` / `"inspect"` / `"cancel"`
+    /// - `"read_output"` (or `"poll"`): read latest streaming output / state of an interactive subagent
+    /// - `"send_input"` (or `"prompt"` / `"reply"`): send a follow-up prompt when `state == "waiting_input"`
+    /// - `"respond_permission"`: approve/reject or select an `option_id` when `state == "waiting_permission"`
+    /// - `"close"` (or `"finish"`): gracefully close an active interactive subagent session
     pub action: String,
-    /// Required when action is "cancel" or "inspect".
+    /// Required for `"inspect"`, `"cancel"`, `"read_output"`, `"send_input"`, `"respond_permission"`, and `"close"`.
     #[serde(default)]
     pub task_id: Option<String>,
+    /// Follow-up instruction text when `action == "send_input"`.
+    #[serde(default)]
+    pub input: Option<String>,
+    /// Explicit ACP permission `optionId` when `action == "respond_permission"`.
+    #[serde(default)]
+    pub option_id: Option<String>,
+    /// Convenience boolean (`true` selects an allow option, `false` selects a reject option) for `respond_permission`.
+    #[serde(default)]
+    pub approve: Option<bool>,
+    /// Optional wait time in milliseconds (`0..=30000`) for interactive actions to settle on the next turn/pause.
+    #[serde(default)]
+    pub wait_ms: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct RawManageSubagentsArgs {
+    action: String,
+    #[serde(default)]
+    task_id: Option<String>,
+    #[serde(default)]
+    input: Option<String>,
+    #[serde(default)]
+    prompt: Option<String>,
+    #[serde(default)]
+    option_id: Option<String>,
+    #[serde(default)]
+    approve: Option<bool>,
+    #[serde(default)]
+    wait_ms: Option<u64>,
+}
+
+impl<'de> Deserialize<'de> for ManageSubagentsArgs {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = RawManageSubagentsArgs::deserialize(deserializer)?;
+        let input = match raw.input {
+            Some(s) if !s.trim().is_empty() => Some(s),
+            Some(empty) => raw.prompt.filter(|s| !s.trim().is_empty()).or(Some(empty)),
+            None => raw.prompt,
+        };
+        Ok(Self {
+            action: raw.action,
+            task_id: raw.task_id,
+            input,
+            option_id: raw.option_id,
+            approve: raw.approve,
+            wait_ms: raw.wait_ms,
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -201,7 +314,7 @@ impl Tool for ManageSubagentsTool {
     type Error = AgentToolError;
 
     fn description(&self) -> String {
-        "Inspect running/recent background subagent tasks, inspect a single run record, or cancel a running subagent immediately by `task_id`."
+        "List, inspect, cancel, or interact with running subagents (`send_input`, `respond_permission`, `read_output`, `close`)."
             .to_string()
     }
 
@@ -214,14 +327,106 @@ impl Tool for ManageSubagentsTool {
         context: &mut ToolContext,
         args: Self::Args,
     ) -> std::result::Result<Self::Output, Self::Error> {
-        match args.action.as_str() {
+        match args.action.trim() {
             "inspect" => {
                 let tid = args
                     .task_id
                     .as_deref()
                     .ok_or_else(|| AgentToolError("task_id is required for inspect".into()))?;
                 let inspected = self.runtime.inspect_task(tid)?;
-                Ok(serde_json::to_value(inspected).map_err(anyhow::Error::from)?)
+                let mut val = serde_json::to_value(inspected).map_err(anyhow::Error::from)?;
+                if let Some(snap) = self.runtime.interactive_snapshot(tid)
+                    && let Some(obj) = val.as_object_mut()
+                {
+                    obj.insert(
+                        "interactive_session".into(),
+                        serde_json::to_value(snap).map_err(anyhow::Error::from)?,
+                    );
+                }
+                Ok(val)
+            }
+            "read_output" | "poll" => {
+                let tid = args
+                    .task_id
+                    .as_deref()
+                    .ok_or_else(|| AgentToolError("task_id is required for read_output".into()))?;
+                let wait_ms = args.wait_ms.unwrap_or(1_000).min(30_000);
+                let snap = self
+                    .runtime
+                    .read_interactive_output(tid, wait_ms)
+                    .await
+                    .map_err(AgentToolError::from)?;
+                Ok(serde_json::json!({
+                    "task_id": tid,
+                    "session": snap,
+                }))
+            }
+            "send_input" | "prompt" | "reply" | "interact" => {
+                let tid = args
+                    .task_id
+                    .as_deref()
+                    .ok_or_else(|| AgentToolError("task_id is required for send_input".into()))?;
+                let input = args
+                    .input
+                    .as_deref()
+                    .ok_or_else(|| AgentToolError("`input` is required for send_input".into()))?;
+                let wait_ms = args.wait_ms.unwrap_or(5_000).min(30_000);
+                let key = InboundToolCall::from_context(context)?;
+                let snap = self
+                    .runtime
+                    .send_interactive_input(tid, input, wait_ms, key.as_deref())
+                    .await
+                    .map_err(AgentToolError::from)?;
+                Ok(serde_json::json!({
+                    "task_id": tid,
+                    "session": snap,
+                }))
+            }
+            "respond_permission" | "permission" => {
+                let tid = args.task_id.as_deref().ok_or_else(|| {
+                    AgentToolError("task_id is required for respond_permission".into())
+                })?;
+                if args.option_id.is_none() && args.approve.is_none() {
+                    return Err(AgentToolError(
+                        "either `option_id` or `approve` (`true`/`false`) is required for respond_permission"
+                            .into(),
+                    ));
+                }
+                let wait_ms = args.wait_ms.unwrap_or(5_000).min(30_000);
+                let key = InboundToolCall::from_context(context)?;
+                let snap = self
+                    .runtime
+                    .respond_interactive_permission(
+                        tid,
+                        args.option_id,
+                        args.approve,
+                        wait_ms,
+                        key.as_deref(),
+                    )
+                    .await
+                    .map_err(AgentToolError::from)?;
+                Ok(serde_json::json!({
+                    "task_id": tid,
+                    "session": snap,
+                }))
+            }
+            "close" | "finish" => {
+                let tid = args
+                    .task_id
+                    .as_deref()
+                    .ok_or_else(|| AgentToolError("task_id is required for close".into()))?;
+                let wait_ms = args.wait_ms.unwrap_or(3_000).min(10_000);
+                let key = InboundToolCall::from_context(context)?;
+                let snap = self
+                    .runtime
+                    .close_interactive(tid, wait_ms, key.as_deref())
+                    .await
+                    .map_err(AgentToolError::from)?;
+                Ok(serde_json::json!({
+                    "task_id": tid,
+                    "closed": true,
+                    "session": snap,
+                }))
             }
             "cancel" => {
                 let tid = args

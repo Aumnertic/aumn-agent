@@ -190,6 +190,32 @@ impl Store {
         Ok(changed)
     }
 
+    pub(crate) fn complete_interactive_subagent_silently(
+        &self,
+        task_id: &str,
+        summary: &str,
+    ) -> Result<bool> {
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let proposals: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM worker_proposals WHERE task_id=?1 AND event_json IS NOT NULL",
+            [task_id],
+            |row| row.get(0),
+        )?;
+        let result_json = serde_json::json!({
+            "summary": summary,
+            "created_proposals_count": proposals,
+            "interactive": true,
+        })
+        .to_string();
+        let updated = tx.execute(
+            "UPDATE subagent_tasks SET status='completed', result_json=?2, error_msg=NULL, finished_at_ms=?3 WHERE task_id=?1 AND status='running'",
+            params![task_id, result_json, now_ms()],
+        )?;
+        tx.commit()?;
+        Ok(updated == 1)
+    }
+
     pub(crate) fn cancel_subagent_once(
         &self,
         task_id: &str,

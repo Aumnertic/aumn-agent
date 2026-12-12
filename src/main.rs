@@ -126,10 +126,10 @@ enum Commands {
         #[arg(long)]
         check: bool,
     },
-    /// Migrate profile settings
+    /// Interactive configuration center (TUI panel, setup wizard, show/get/set/unset/migrate)
     Config {
         #[command(subcommand)]
-        action: ConfigCommand,
+        action: Option<ConfigCommand>,
     },
     /// Run the persistent daemon (SSE stream + UrgencyGate + 25m HeartbeatPatrol + Scheduler + Telegram)
     Serve,
@@ -203,6 +203,52 @@ enum Commands {
 
 #[derive(Debug, Subcommand)]
 enum ConfigCommand {
+    /// Guided step-by-step interactive setup wizard
+    Wizard,
+    /// Display effective settings across agent.toml, secrets.env, and mcp/config.toml
+    #[command(visible_alias = "list")]
+    Show {
+        /// Filter output by dotted key prefix (e.g. models.main, channels.telegram, mcp, secrets)
+        #[arg(long)]
+        section: Option<String>,
+        /// Emit structured JSON output
+        #[arg(long)]
+        json: bool,
+        /// Reveal secret values instead of masking them (default: false)
+        #[arg(long)]
+        reveal_secrets: bool,
+    },
+    /// Read a single dotted config key or secret variable
+    Get {
+        /// Dotted config path (e.g. models.main.model, mcp.exposure_mode) or secret key (e.g. GEMINI_API_KEY)
+        key: String,
+        /// Reveal secret value instead of masking (default: false)
+        #[arg(long)]
+        reveal: bool,
+        /// Emit structured JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Update a config key or secret with type validation and atomic persistence
+    Set {
+        /// Dotted config path or secret environment variable name
+        key: String,
+        /// Value to set (omit when using --stdin or --prompt)
+        #[arg(allow_hyphen_values = true, conflicts_with_all = ["stdin", "prompt"])]
+        value: Option<String>,
+        /// Read value from standard input (trimming trailing newline)
+        #[arg(long, conflicts_with_all = ["value", "prompt"])]
+        stdin: bool,
+        /// Read value from an interactive hidden terminal prompt
+        #[arg(long, conflicts_with_all = ["value", "stdin"])]
+        prompt: bool,
+    },
+    /// Remove an explicit override, dynamic alias/server/cron entry, or secret variable
+    #[command(visible_alias = "reset")]
+    Unset {
+        /// Dotted config path or secret environment variable name
+        key: String,
+    },
     /// Upgrade the workspace policy in place, preserving other settings
     Migrate,
 }
@@ -221,15 +267,8 @@ fn main() -> Result<()> {
         return update::run(check);
     }
     let config_path = AgentConfig::config_path(cli.config.as_deref());
-    if matches!(
-        cli.command,
-        Some(Commands::Config {
-            action: ConfigCommand::Migrate
-        })
-    ) {
-        aumn_agent::config::home::migrate(&config_path)?;
-        println!("已检查并迁移 {}", config_path.display());
-        return Ok(());
+    if let Some(Commands::Config { action }) = cli.command {
+        return handle_config_command(&config_path, action);
     }
     let standard =
         cli.config.is_none() || aumn_agent::config::home::is_profile_config(&config_path);
@@ -253,6 +292,164 @@ fn main() -> Result<()> {
         }
     }
     run(cli, config_path, profile_environment)
+}
+
+fn handle_config_command(config_path: &std::path::Path, action: Option<ConfigCommand>) -> Result<()> {
+    use std::io::Read;
+    use aumn_agent::config::manager::ConfigWorkspace;
+    use aumn_agent::config::secrets_env::MASKED_SECRET;
+    use aumn_agent::config::term::{RawTtyBackend, is_interactive_tty, read_hidden_prompt};
+    use aumn_agent::config::tui::{TuiOutcome, run_tui};
+    use aumn_agent::config::wizard::{WizardOutcome, run_wizard};
+
+    match action {
+        Some(ConfigCommand::Migrate) => {
+            aumn_agent::config::home::migrate(config_path)?;
+            println!("已检查并迁移 {}", config_path.display());
+            Ok(())
+        }
+        None => {
+            if !is_interactive_tty() {
+                anyhow::bail!(
+                    "检测到当前为非交互式终端或管道，无法打开分类交互配置面板。\n\
+                     请使用以下非交互命令，或在交互式终端中运行：\n\
+                     - 查看配置: aumn-agent config show [--section <prefix>] [--json]\n\
+                     - 读取单项: aumn-agent config get <key>\n\
+                     - 修改配置: aumn-agent config set <key> <value>（或配合 --stdin）\n\
+                     - 终端向导: 在终端中运行 `aumn-agent config wizard` 或 `aumn-agent config`"
+                );
+            }
+            let mut ws = ConfigWorkspace::open(config_path)?;
+            let mut term = RawTtyBackend::enter()?;
+            let outcome = run_tui(&mut ws, &mut term)?;
+            drop(term);
+            if outcome == TuiOutcome::Saved {
+                println!("✓ 配置已更新并原子保存 ({})", ws.agent_toml_path().display());
+            }
+            Ok(())
+        }
+        Some(ConfigCommand::Wizard) => {
+            if !is_interactive_tty() {
+                anyhow::bail!(
+                    "检测到当前为非交互式终端或管道，无法启动交互式配置向导。\n\
+                     请在交互式终端中运行 `aumn-agent config wizard`，或在脚本中使用 `aumn-agent config show` / `aumn-agent config set <key> <value>`。"
+                );
+            }
+            let mut ws = ConfigWorkspace::open(config_path)?;
+            let mut term = RawTtyBackend::enter()?;
+            let outcome = run_wizard(&mut ws, &mut term)?;
+            drop(term);
+            match outcome {
+                WizardOutcome::Saved => {
+                    println!("✓ 快速配置向导已完成并保存 ({})", ws.agent_toml_path().display());
+                }
+                WizardOutcome::Cancelled => {
+                    println!("已取消快速配置向导（未修改磁盘文件）");
+                }
+            }
+            Ok(())
+        }
+        Some(ConfigCommand::Show {
+            section,
+            json,
+            reveal_secrets,
+        }) => {
+            let ws = ConfigWorkspace::open(config_path)?;
+            if json {
+                println!(
+                    "{}",
+                    ws.format_show_json(section.as_deref(), reveal_secrets)?
+                );
+            } else {
+                print!(
+                    "{}",
+                    ws.format_show_text(section.as_deref(), reveal_secrets)?
+                );
+            }
+            Ok(())
+        }
+        Some(ConfigCommand::Get { key, reveal, json }) => {
+            let ws = ConfigWorkspace::open(config_path)?;
+            if json {
+                println!("{}", ws.format_get_json(&key, reveal)?);
+            } else {
+                println!("{}", ws.format_get_text(&key, reveal)?);
+            }
+            Ok(())
+        }
+        Some(ConfigCommand::Set {
+            key,
+            value,
+            stdin,
+            prompt,
+        }) => {
+            let raw_val = if stdin {
+                let mut buf = String::new();
+                std::io::stdin()
+                    .read_to_string(&mut buf)
+                    .context("从标准输入读取配置值失败")?;
+                buf.strip_suffix("\r\n")
+                    .or_else(|| buf.strip_suffix('\n'))
+                    .unwrap_or(&buf)
+                    .to_string()
+            } else if prompt {
+                read_hidden_prompt(&format!("请输入 `{key}` 的值: "))?
+            } else if let Some(v) = value {
+                v
+            } else {
+                anyhow::bail!(
+                    "缺少配置值：请使用 `aumn-agent config set {key} <VALUE>`，或配合 `--stdin` / `--prompt`"
+                );
+            };
+
+            let mut ws = ConfigWorkspace::open(config_path)?;
+            let out = ws.set_key(&key, &raw_val)?;
+            ws.save()?;
+
+            if out.secret {
+                if let Some(from) = out.routed_from {
+                    println!(
+                        "已安全更新凭据 `{from}` -> `{}` = {MASKED_SECRET} [{}]",
+                        out.canonical_key, out.target_file
+                    );
+                } else {
+                    println!(
+                        "已安全更新密钥 `{}` = {MASKED_SECRET} [{}]",
+                        out.canonical_key, out.target_file
+                    );
+                }
+            } else {
+                let shown = ws
+                    .format_get_text(&out.canonical_key, false)
+                    .unwrap_or_else(|_| "(已更新)".into());
+                println!(
+                    "已更新 `{}` = {} [{}]",
+                    out.canonical_key, shown, out.target_file
+                );
+            }
+            if out.shadowed_by_process_env {
+                eprintln!(
+                    "提示: 当前进程环境变量中存在同名设置，正在覆盖 {} 中的文件值。",
+                    out.target_file
+                );
+            }
+            Ok(())
+        }
+        Some(ConfigCommand::Unset { key }) => {
+            let mut ws = ConfigWorkspace::open(config_path)?;
+            let out = ws.unset_key(&key)?;
+            ws.save()?;
+            if out.removed {
+                println!("已重置/移除 `{}` [{}]", out.canonical_key, out.target_file);
+            } else {
+                println!(
+                    "`{}` 当前未在 {} 中显式设置（已处于默认状态）",
+                    out.canonical_key, out.target_file
+                );
+            }
+            Ok(())
+        }
+    }
 }
 
 fn load_profile_environment() -> Result<()> {
@@ -390,6 +587,7 @@ async fn run(
             let store = Store::open(&cfg.db_path)?;
             let inbox = InboxClient::validated(&cfg.hub)?;
             let cal = CalClient::new(&cfg.cal)?;
+            store.attach_cal_client(cal.clone());
             let models = ModelRegistry::new(cfg.clone());
             let (mailbox_tx, mut mailbox_rx) = MainMailbox::channel(16);
             let patrol = PatrolEngine::new(
@@ -445,6 +643,7 @@ async fn run(
         Commands::Briefing { kind, dry_run } => {
             let store = Store::open(&cfg.db_path)?;
             let cal = CalClient::new(&cfg.cal)?;
+            store.attach_cal_client(cal.clone());
             let models = ModelRegistry::new(cfg.clone());
             let (mailbox_tx, _mailbox_rx) = MainMailbox::channel(8);
             let sched = Scheduler::new(cfg, store, cal, models, mailbox_tx);
@@ -560,6 +759,7 @@ async fn run_daemon(cfg: AgentConfig, config_path: PathBuf) -> Result<()> {
     }
     let inbox = InboxClient::validated(&cfg.hub)?;
     let cal = CalClient::new(&cfg.cal)?;
+    store.attach_cal_client(cal.clone());
     let models = ModelRegistry::new(cfg.clone());
     let (mailbox_tx, mailbox_rx) = MainMailbox::channel(256);
 

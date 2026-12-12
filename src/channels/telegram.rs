@@ -1,3 +1,4 @@
+pub mod html;
 pub(crate) mod media;
 mod pairing;
 use media::FileRef;
@@ -24,21 +25,6 @@ use crate::store::{InboundUpdateRecord, KV_TG_OFFSET, Store, now_ms};
 pub use pairing::confirm_pairing;
 
 pub(crate) const TEXT_CHAR_LIMIT: usize = 4096;
-
-fn text_parts(mut text: &str) -> impl Iterator<Item = &str> {
-    std::iter::from_fn(move || {
-        if text.is_empty() {
-            return None;
-        }
-        let end = text
-            .char_indices()
-            .nth(TEXT_CHAR_LIMIT)
-            .map_or(text.len(), |(at, _)| at);
-        let (part, remaining) = text.split_at(end);
-        text = remaining;
-        Some(part)
-    })
-}
 
 /// Sanitizes `reqwest::Error` at the Telegram HTTP boundary so neither `Display` nor `Debug`
 /// (`?err`) can EVER leak the `/bot<TELEGRAM_BOT_TOKEN>/...` request URL into logs!
@@ -119,6 +105,8 @@ struct TgMessage {
     video: Option<FileRef>,
     video_note: Option<FileRef>,
     document: Option<FileRef>,
+    #[serde(default)]
+    sticker: Option<media::TgSticker>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -153,10 +141,14 @@ struct TgChat {
 impl TelegramChannel {
     pub fn new(cfg: TelegramConfig, store: Store) -> Self {
         let timeout = Duration::from_secs(cfg.poll_timeout_secs.saturating_add(15));
-        let http = reqwest::Client::builder()
-            .timeout(timeout)
-            .build()
-            .unwrap_or_default();
+        let mut builder = reqwest::Client::builder().timeout(timeout);
+        if reqwest::Url::parse(&cfg.api_base_url)
+            .ok()
+            .is_some_and(|u| matches!(u.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")))
+        {
+            builder = builder.no_proxy();
+        }
+        let http = builder.build().unwrap_or_default();
         Self {
             cfg,
             config_path: None,
@@ -390,14 +382,52 @@ impl TelegramChannel {
             Some(id) => self.store.outbox_text_parts_sent(id)?,
             None => 0,
         };
+        let rendered_parts: Vec<String> = texts
+            .flat_map(|bubble| {
+                let converted = html::markdown_to_telegram_html(bubble);
+                html::split_telegram_html_parts(&converted, TEXT_CHAR_LIMIT)
+            })
+            .filter(|part| !html::strip_telegram_html_tags(part).trim().is_empty())
+            .collect();
         let mut last_id = String::new();
-        for (index, part) in texts.flat_map(text_parts).enumerate().skip(sent) {
-            let env = self
+        for (index, part) in rendered_parts.iter().enumerate().skip(sent) {
+            let mut env = self
                 .post_message(
-                    serde_json::json!({"chat_id": chat_id, "text": part, "disable_web_page_preview": true}),
+                    serde_json::json!({
+                        "chat_id": chat_id,
+                        "text": part,
+                        "parse_mode": "HTML",
+                        "disable_web_page_preview": true,
+                    }),
                     silent,
                 )
                 .await?;
+            if !env.ok
+                && env
+                    .description
+                    .as_deref()
+                    .is_some_and(|d| d.to_ascii_lowercase().contains("can't parse entities"))
+            {
+                warn!(
+                    chat_id,
+                    desc = ?env.description,
+                    "Telegram rejected HTML entities; falling back to plain text for message part"
+                );
+                let plain_fallback: String = html::strip_telegram_html_tags(part)
+                    .chars()
+                    .take(TEXT_CHAR_LIMIT)
+                    .collect();
+                env = self
+                    .post_message(
+                        serde_json::json!({
+                            "chat_id": chat_id,
+                            "text": plain_fallback,
+                            "disable_web_page_preview": true,
+                        }),
+                        silent,
+                    )
+                    .await?;
+            }
             if !env.ok {
                 bail!(
                     "Telegram sendMessage failed: {}",
@@ -595,13 +625,28 @@ impl TelegramChannel {
             return Ok(());
         }
         if rec.kind == "callback" {
+            if let Some(receipt) = self
+                .store
+                .inbound_callback_receipt("telegram", rec.update_id)?
+            {
+                if let Some(cb_id) = rec.callback_id.as_deref() {
+                    let _ = self.answer_callback_query(cb_id, &receipt).await;
+                }
+                return Ok(());
+            }
             match card_router
-                .handle_callback(self, &rec.user_id, &rec.payload_text, mailbox_tx)
+                .handle_callback_for_update(
+                    self,
+                    &rec.user_id,
+                    &rec.payload_text,
+                    mailbox_tx,
+                    Some(rec.update_id),
+                )
                 .await
             {
                 Ok(toast) => {
                     self.store
-                        .mark_inbound_update_status("telegram", rec.update_id, "done")?;
+                        .complete_inbound_callback("telegram", rec.update_id, &toast)?;
                     if let Some(cb_id) = rec.callback_id.as_deref() {
                         let _ = self.answer_callback_query(cb_id, &toast).await;
                     }
@@ -622,6 +667,17 @@ impl TelegramChannel {
                 }
             }
         } else {
+            if self.store.inbound_update_status("telegram", rec.update_id)?.as_deref() == Some("done") {
+                let outbox_id = format!("outbox_reply_telegram_{}", rec.update_id);
+                if self.store.is_outbox_pending(&outbox_id)? {
+                    let _ = mailbox_tx
+                        .send(MainEvent::OutboxReady {
+                            delivery_id: outbox_id,
+                        })
+                        .await;
+                }
+                return Ok(());
+            }
             let name = split_command(&rec.payload_text).0;
             if !is_local_command(name) && private_command(name).is_none() {
                 self.store
@@ -644,6 +700,59 @@ impl TelegramChannel {
             }
         }
         Ok(())
+    }
+
+    /// Re-delivers or executes an inbound update idempotently, reusing any persisted receipt
+    /// (`outbound_deliveries` or `callback_receipt`) when `update_id` was already completed.
+    pub async fn redeliver_or_recover_inbound(
+        &self,
+        rec: &InboundUpdateRecord,
+        mailbox_tx: &MailboxSender,
+        card_router: &CardRouter,
+    ) -> Result<Option<String>> {
+        self.store.enqueue_inbound_update(rec)?;
+        if rec.kind == "callback"
+            && let Some(receipt) = self
+                .store
+                .inbound_callback_receipt("telegram", rec.update_id)?
+        {
+            if let Some(cb_id) = rec.callback_id.as_deref() {
+                let _ = self.answer_callback_query(cb_id, &receipt).await;
+            }
+            return Ok(Some(receipt));
+        }
+        if rec.kind != "callback"
+            && self
+                .store
+                .inbound_update_status("telegram", rec.update_id)?
+                .as_deref()
+                == Some("done")
+        {
+            let outbox_id = format!("outbox_reply_telegram_{}", rec.update_id);
+            if self.store.is_outbox_pending(&outbox_id)? {
+                mailbox_tx
+                    .send(MainEvent::OutboxReady {
+                        delivery_id: outbox_id.clone(),
+                    })
+                    .await?;
+            }
+            return Ok(self
+                .store
+                .get_outbound_delivery(&outbox_id)?
+                .map(|d| d.payload_json));
+        }
+        self.recover_pending_inbound(mailbox_tx, card_router).await?;
+        if rec.kind == "callback" {
+            Ok(self
+                .store
+                .inbound_callback_receipt("telegram", rec.update_id)?)
+        } else {
+            let outbox_id = format!("outbox_reply_telegram_{}", rec.update_id);
+            Ok(self
+                .store
+                .get_outbound_delivery(&outbox_id)?
+                .map(|d| d.payload_json))
+        }
     }
 
     pub async fn recover_pending_inbound(
@@ -707,14 +816,17 @@ impl Channel for TelegramChannel {
 
     fn default_chat_id(&self) -> Option<String> {
         let cid = self.cfg.default_chat_id.trim();
-        if cid.is_empty() {
-            self.allowed_user_ids()
-                .ok()?
-                .first()
-                .map(|uid| uid.to_string())
-        } else {
-            Some(cid.to_string())
+        if !cid.is_empty() {
+            return Some(cid.to_string());
         }
+        if let Some(historical) = self.store.resolve_fallback_chat_id("telegram").ok().flatten() {
+            return Some(historical);
+        }
+        self.allowed_user_ids()
+            .ok()?
+            .into_iter()
+            .find(|&uid| uid > 0)
+            .map(|uid| uid.to_string())
     }
 
     async fn keep_typing(&self, chat_id: &str) -> Infallible {
@@ -751,12 +863,9 @@ impl Channel for TelegramChannel {
         Ok(())
     }
 
-    fn supports_outbox_texts(&self) -> bool {
-        true
-    }
-
     async fn send_outbox_texts(
         &self,
+        _store: &Store,
         chat_id: &str,
         texts: &[String],
         delivery_id: &str,
@@ -788,6 +897,23 @@ impl Channel for TelegramChannel {
     ) -> Result<()> {
         self.send_text_parts(chat_id, text, Some(delivery_id), self.dnd_active(chat_id)?)
             .await?;
+        Ok(())
+    }
+
+    async fn send_proactive_outbox_texts(
+        &self,
+        _store: &Store,
+        chat_id: &str,
+        texts: &[String],
+        delivery_id: &str,
+    ) -> Result<()> {
+        self.send_text_sequence(
+            chat_id,
+            texts.iter().map(String::as_str),
+            Some(delivery_id),
+            self.dnd_active(chat_id)?,
+        )
+        .await?;
         Ok(())
     }
 
@@ -893,7 +1019,7 @@ impl Channel for TelegramChannel {
                 "timeout": self.cfg.poll_timeout_secs,
                 "allowed_updates": ["message", "callback_query"],
             });
-            let poll_fut = self.post_tg_api::<Vec<TgUpdate>>("getUpdates", &poll_payload);
+            let poll_fut = self.post_tg_api::<Vec<serde_json::Value>>("getUpdates", &poll_payload);
 
             let env = tokio::select! {
                 biased;
@@ -922,7 +1048,9 @@ impl Channel for TelegramChannel {
             }
 
             // Preserve ordering even if a proxy delivers an unsorted batch.
-            updates.sort_unstable_by_key(|update| update.update_id);
+            updates.sort_unstable_by_key(|raw| {
+                raw.get("update_id").and_then(serde_json::Value::as_i64)
+            });
             let allowed_ids = match self.allowed_user_ids() {
                 Ok(ids) => ids,
                 Err(err) => {
@@ -935,12 +1063,37 @@ impl Channel for TelegramChannel {
             let mut files = std::collections::BTreeMap::new();
             let mut next_offset = offset;
 
-            for upd in updates {
-                if upd.update_id < offset {
+            for raw_upd in updates {
+                let Some(upd_id) = raw_upd.get("update_id").and_then(serde_json::Value::as_i64)
+                else {
+                    warn!("skipping Telegram update missing integer update_id");
+                    continue;
+                };
+                if upd_id < offset {
                     continue;
                 }
-                let candidate_next = upd.update_id.saturating_add(1);
-                let upd_id = upd.update_id;
+                let candidate_next = upd_id.saturating_add(1);
+                let mut err_msg_opt = None;
+                let upd = match serde_json::from_value::<TgUpdate>(raw_upd) {
+                    Ok(upd) => Some(upd),
+                    Err(err) => {
+                        let mut msg = err.to_string();
+                        if let Some(tok) = self.cfg.bot_token.as_deref().filter(|t| !t.is_empty()) {
+                            msg = msg.replace(tok, "<REDACTED_BOT_TOKEN>");
+                        }
+                        err_msg_opt = Some(msg);
+                        None
+                    }
+                };
+                let Some(upd) = upd else {
+                    warn!(
+                        update_id = upd_id,
+                        error = %err_msg_opt.unwrap_or_default(),
+                        "skipping malformed Telegram update to prevent head-of-line queue deadlock"
+                    );
+                    next_offset = next_offset.max(candidate_next);
+                    continue;
+                };
                 let now = now_ms();
                 let file = upd.message.as_ref().and_then(TgMessage::attachment);
                 match self

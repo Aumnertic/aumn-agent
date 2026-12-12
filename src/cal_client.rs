@@ -59,11 +59,136 @@ pub struct CalTodo {
     pub parent_id: Option<String>,
     #[serde(default)]
     pub scheduled_event_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tracked_item_id: Option<String>,
     #[serde(default = "default_priority")]
     pub priority: i64,
     pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at_ms: Option<i64>,
     #[serde(default = "default_version")]
     pub version: i64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, schemars::JsonSchema)]
+pub struct CalMilestone {
+    #[serde(default)]
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub done: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_date: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct CalGoalStats {
+    #[serde(default)]
+    pub milestones_done: usize,
+    #[serde(default)]
+    pub milestones_total: usize,
+    #[serde(default)]
+    pub todos_done: usize,
+    #[serde(default)]
+    pub todos_total: usize,
+    #[serde(default)]
+    pub tracking_completed: usize,
+    #[serde(default)]
+    pub tracking_total: usize,
+    #[serde(default)]
+    pub computed_progress_pct: u8,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct CalGoal {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default = "default_general")]
+    pub category: String,
+    #[serde(default)]
+    pub horizon: String,
+    #[serde(default)]
+    pub target_date: Option<String>,
+    #[serde(default)]
+    pub milestones: Vec<CalMilestone>,
+    #[serde(default)]
+    pub progress_pct: Option<u8>,
+    #[serde(default = "default_priority")]
+    pub priority: i64,
+    pub status: String,
+    #[serde(default)]
+    pub status_reason: Option<String>,
+    #[serde(default)]
+    pub completed_at_ms: Option<i64>,
+    #[serde(default = "default_version")]
+    pub version: i64,
+    #[serde(default)]
+    pub created_at_ms: i64,
+    #[serde(default)]
+    pub updated_at_ms: i64,
+    #[serde(default)]
+    pub stats: CalGoalStats,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct CalTrackedItem {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub background: String,
+    #[serde(default)]
+    pub current_state: String,
+    pub status: String,
+    #[serde(default)]
+    pub status_reason: Option<String>,
+    #[serde(default)]
+    pub goal_id: Option<String>,
+    #[serde(default)]
+    pub event_id: Option<String>,
+    #[serde(default)]
+    pub todo_id: Option<String>,
+    #[serde(default)]
+    pub refs: Vec<String>,
+    #[serde(default = "default_priority")]
+    pub priority: i64,
+    #[serde(default)]
+    pub update_count: i64,
+    #[serde(default)]
+    pub last_effective_at_ms: Option<i64>,
+    #[serde(default = "default_version")]
+    pub version: i64,
+    #[serde(default)]
+    pub created_at_ms: i64,
+    #[serde(default)]
+    pub updated_at_ms: i64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct CalTrackedUpdate {
+    pub id: String,
+    pub item_id: String,
+    pub seq: i64,
+    pub title: String,
+    pub current_state: String,
+    #[serde(default)]
+    pub description: String,
+    pub effective_at_ms: i64,
+    #[serde(default)]
+    pub created_at_ms: i64,
+    #[serde(default)]
+    pub updated_at_ms: i64,
+    #[serde(default)]
+    pub source_kind: Option<String>,
+    #[serde(default)]
+    pub source_event_id: Option<String>,
+    #[serde(default)]
+    pub source_ref: Option<String>,
+    #[serde(default)]
+    pub notified: bool,
 }
 
 fn default_inbox_slug() -> String {
@@ -761,6 +886,212 @@ impl CalClient {
         .await
     }
 
+    pub async fn patch_todo(
+        &self,
+        todo_id: &str,
+        mut patch_fields: Value,
+        version: Option<i64>,
+    ) -> Result<CalTodo> {
+        let version = match version {
+            Some(v) => v,
+            None => self.get_todo(todo_id).await?.version,
+        };
+        if let Some(obj) = patch_fields.as_object_mut() {
+            obj.insert("version".into(), json!(version));
+        }
+        let path = format!("/v1/todos/{}", url_encode(todo_id));
+        self.call(Method::PATCH, &path, Some(&patch_fields), None)
+            .await
+    }
+
+    pub async fn list_goals(
+        &self,
+        status: Option<&str>,
+        horizon: Option<&str>,
+        category: Option<&str>,
+    ) -> Result<Value> {
+        let mut params = Vec::new();
+        if let Some(s) = status {
+            params.push(format!("status={}", url_encode(s)));
+        }
+        if let Some(h) = horizon {
+            params.push(format!("horizon={}", url_encode(h)));
+        }
+        if let Some(c) = category {
+            params.push(format!("category={}", url_encode(c)));
+        }
+        let path = if params.is_empty() {
+            "/v1/goals".to_string()
+        } else {
+            format!("/v1/goals?{}", params.join("&"))
+        };
+        self.call_json(Method::GET, &path, None).await
+    }
+
+    pub async fn get_goal(&self, goal_id: &str) -> Result<Value> {
+        self.call_json(Method::GET, &format!("/v1/goals/{}", url_encode(goal_id)), None)
+            .await
+    }
+
+    pub async fn add_goal(&self, body: &Value) -> Result<CalGoal> {
+        self.call(Method::POST, "/v1/goals", Some(body), None).await
+    }
+
+    pub async fn patch_goal(
+        &self,
+        goal_id: &str,
+        mut patch_fields: Value,
+        version: Option<i64>,
+    ) -> Result<CalGoal> {
+        let version = match version {
+            Some(v) => v,
+            None => self
+                .get_goal(goal_id)
+                .await?
+                .get("version")
+                .and_then(Value::as_i64)
+                .context("missing goal version")?,
+        };
+        if let Some(obj) = patch_fields.as_object_mut() {
+            obj.insert("version".into(), json!(version));
+        }
+        let path = format!("/v1/goals/{}", url_encode(goal_id));
+        self.call(Method::PATCH, &path, Some(&patch_fields), None)
+            .await
+    }
+
+    pub async fn transition_goal(
+        &self,
+        goal_id: &str,
+        action: &str,
+        version: Option<i64>,
+        reason: Option<&str>,
+        milestone_id: Option<&str>,
+    ) -> Result<CalGoal> {
+        let version = match version {
+            Some(v) => v,
+            None => self
+                .get_goal(goal_id)
+                .await?
+                .get("version")
+                .and_then(Value::as_i64)
+                .context("missing goal version")?,
+        };
+        let mut body = json!({"version": version});
+        if let Some(r) = reason.map(str::trim).filter(|s| !s.is_empty()) {
+            body["reason"] = json!(r);
+        }
+        if let Some(mid) = milestone_id.map(str::trim).filter(|s| !s.is_empty()) {
+            body["milestone_id"] = json!(mid);
+        }
+        let path = format!("/v1/goals/{}/{action}", url_encode(goal_id));
+        self.call(Method::POST, &path, Some(&body), None).await
+    }
+
+    pub async fn sync_tracked_item(
+        &self,
+        item: &crate::store::TrackedItemRecord,
+        updates: &[crate::store::TrackedItemUpdateRecord],
+        goal_id: Option<&str>,
+    ) -> Result<Value> {
+        self.sync_tracked_item_with_status(item, updates, goal_id, None)
+            .await
+    }
+
+    async fn sync_tracked_item_with_status(
+        &self,
+        item: &crate::store::TrackedItemRecord,
+        updates: &[crate::store::TrackedItemUpdateRecord],
+        goal_id: Option<&str>,
+        status_override: Option<&str>,
+    ) -> Result<Value> {
+        let resolved_goal = goal_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| extract_goal_id_from_refs(&item.refs));
+        let clean_refs: Vec<&str> = item
+            .refs
+            .iter()
+            .map(String::as_str)
+            .filter(|r| !r.trim().starts_with("goal:"))
+            .collect();
+        let item_json = json!({
+            "item_id": item.item_id,
+            "title": item.title,
+            "background": item.background,
+            "current_state": item.current_state,
+            "status": status_override.unwrap_or(item.status.as_str()),
+            "status_reason": item.status_reason,
+            "goal_id": resolved_goal,
+            "cal_event_id": item.cal_event_id,
+            "cal_todo_id": item.cal_todo_id,
+            "refs": clean_refs,
+            "created_at_ms": item.created_at_ms,
+            "updated_at_ms": item.updated_at_ms,
+        });
+        let upd_json: Vec<Value> = updates
+            .iter()
+            .map(|u| {
+                json!({
+                    "update_id": u.update_id,
+                    "seq": u.seq,
+                    "title": u.title,
+                    "current_state": u.current_state,
+                    "description": u.description,
+                    "effective_at_ms": u.effective_at_ms,
+                    "created_at_ms": u.created_at_ms,
+                    "source_kind": u.source_kind,
+                    "source_event_id": u.source_event_id,
+                    "source_ref": u.source_ref,
+                    "notified": u.notified,
+                })
+            })
+            .collect();
+        let payload = json!({
+            "item": item_json,
+            "updates": upd_json,
+        });
+        self.call_json(Method::POST, "/v1/tracking/sync", Some(&payload))
+            .await
+    }
+
+    /// Best-effort outbound mirror of an `aumn-agent` tracked item & timeline into `aumn-cal`.
+    /// Never fails or blocks local ledger operations when `aumn-cal` is offline or mocked.
+    pub async fn mirror_tracked_item_best_effort(
+        &self,
+        store: &crate::store::Store,
+        item_id: &str,
+        goal_id: Option<&str>,
+    ) {
+        let Ok(Some((item, updates))) = store.get_tracked_item_with_timeline(item_id, 50) else {
+            return;
+        };
+        let paused = store.is_tracked_item_cal_paused(item_id).unwrap_or(false);
+        let status_override = (item.status == "active" && paused).then_some("paused");
+        if let Err(err) = tokio::time::timeout(
+            Duration::from_secs(3),
+            self.sync_tracked_item_with_status(&item, &updates, goal_id, status_override),
+        )
+        .await
+        {
+            tracing::debug!(%item_id, %err, "aumn-cal tracking mirror timed out");
+        }
+    }
+
+    /// One-way authoritative reconciliation from `aumn-agent` to `aumn-cal` read-only board.
+    /// `aumn-agent` is the sole editing & orchestration entrypoint for Goal and Tracking;
+    /// `aumn-cal` Web UI acts strictly as a read-only visual projection.
+    pub async fn reconcile_tracked_items_to_cal_best_effort(&self, store: &crate::store::Store) {
+        let Ok(items) = store.list_tracked_items(None, None, 200) else {
+            return;
+        };
+        for item in items {
+            let gid = extract_goal_id_from_refs(&item.refs).map(str::to_owned);
+            self.mirror_tracked_item_best_effort(store, &item.item_id, gid.as_deref())
+                .await;
+        }
+    }
+
     async fn cal_event(
         &self,
         method: Method,
@@ -825,4 +1156,11 @@ fn parse_single_calendar_event(val: Value) -> Result<CalendarEvent> {
             .context("invalid nested CalendarEvent payload from aumn-cal");
     }
     serde_json::from_value(val).context("invalid CalendarEvent payload from aumn-cal")
+}
+
+pub(crate) fn extract_goal_id_from_refs(refs: &[String]) -> Option<&str> {
+    refs.iter()
+        .find_map(|r| r.trim().strip_prefix("goal:"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
 }

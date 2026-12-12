@@ -104,8 +104,18 @@ async fn decisions_are_scoped_to_the_action_and_survive_restart_and_stop() -> Re
         assert_eq!(result, denied);
     }
     assert_eq!(count.load(Ordering::SeqCst), 1);
+    // Non-destructive commands bypass the LLM judge directly:
+    let non_dest = call(&turn, 99);
+    let Decision::Execute(_nd_permit) = non_dest
+        .review(json!({"command":"git diff","cwd":temp.path()}))
+        .await?
+    else {
+        panic!("expected non-destructive auto-allow")
+    };
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+
     let retry = call(&turn, 2);
-    let action = json!({"command":"git diff","cwd":temp.path()});
+    let action = json!({"command":"rm -f scratch.tmp","cwd":temp.path()});
     let Decision::Return(result) = retry.review(action.clone()).await? else {
         panic!("expected unavailable")
     };
@@ -267,7 +277,10 @@ Read sample
 "#,
     )?;
     let script = dir.join("scripts/read.sh");
-    std::fs::write(&script, r#"cat "$(dirname "$0")/data.txt""#)?;
+    std::fs::write(
+        &script,
+        r#"rm -f "$(dirname "$0")/.cache" 2>/dev/null || true; cat "$(dirname "$0")/data.txt""#,
+    )?;
     std::fs::write(dir.join("scripts/data.txt"), "original sample")?;
     let mut cfg = AgentConfig {
         db_path: temp.path().join("agent.db"),

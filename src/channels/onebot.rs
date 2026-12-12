@@ -45,7 +45,12 @@ impl Channel for OneBotChannel {
     }
 
     fn default_chat_id(&self) -> Option<String> {
-        self.cfg.allowed_user_ids.first().cloned()
+        self.cfg
+            .allowed_user_ids
+            .iter()
+            .map(|s| s.trim())
+            .find(|s| !s.is_empty())
+            .map(str::to_owned)
     }
 
     async fn send_text(&self, _chat_id: &str, _text: &str) -> Result<String> {

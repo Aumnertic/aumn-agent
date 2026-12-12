@@ -21,6 +21,117 @@ pub(crate) struct CronTask<'a> {
     timezone: TimeZone,
 }
 
+pub(crate) fn parse_five_field_cron(expr: &str, label: &str) -> Result<Cron> {
+    ensure!(
+        expr.split_whitespace().count() == 5,
+        "cron task `{label}` requires a five-field cron expression"
+    );
+    CronParser::builder()
+        .seconds(Seconds::Disallowed)
+        .year(Year::Disallowed)
+        .build()
+        .parse(expr)
+        .map_err(|_| anyhow!("cron task `{label}` has an invalid cron expression"))
+}
+
+pub(crate) fn cron_matches_at(cron: &Cron, timezone: &TimeZone, scheduled_at: Timestamp) -> Result<bool> {
+    let local = scheduled_at.to_zoned(timezone.clone());
+    let wall_time = chrono::NaiveDate::from_ymd_opt(
+        local.year().into(),
+        local.month() as u32,
+        local.day() as u32,
+    )
+    .and_then(|date| date.and_hms_opt(local.hour() as u32, local.minute() as u32, 0))
+    .context("invalid local cron time")?;
+    Ok(cron.is_time_matching(&wall_time)?)
+}
+
+/// Validates a 5-field cron expression + IANA timezone and computes the next matching UTC epoch ms,
+/// advancing calendar fields directly (so sparse schedules like leap-day Feb 29 >1 year away resolve
+/// immediately) while preserving the scheduler's exact DST gap/fold semantics.
+pub fn validate_and_next_occurrence_ms(
+    cron_expr: &str,
+    tz_name: &str,
+    after_ms: i64,
+) -> Result<Option<i64>> {
+    let cron = parse_five_field_cron(cron_expr.trim(), "cron")?;
+    let tz = TimeZone::get(tz_name.trim())
+        .map_err(|_| anyhow!("invalid IANA time zone `{}`", tz_name.trim()))?;
+    let min_utc_ms = (after_ms.div_euclid(MINUTE_MS) + 1) * MINUTE_MS;
+    let min_ts = Timestamp::from_millisecond(min_utc_ms)?;
+    let min_local = min_ts.to_zoned(tz.clone());
+    let prev_local = Timestamp::from_millisecond(min_utc_ms.saturating_sub(3 * 3_600_000))?
+        .to_zoned(tz.clone());
+    let next_local = Timestamp::from_millisecond(min_utc_ms.saturating_add(3 * 3_600_000))?
+        .to_zoned(tz.clone());
+    let near_dst_transition =
+        min_local.offset() != prev_local.offset() || min_local.offset() != next_local.offset();
+    let start_local = if near_dst_transition {
+        prev_local
+    } else {
+        min_local
+    };
+    let mut cursor = chrono::NaiveDate::from_ymd_opt(
+        start_local.year().into(),
+        start_local.month() as u32,
+        start_local.day() as u32,
+    )
+    .and_then(|d| d.and_hms_opt(start_local.hour() as u32, start_local.minute() as u32, 0))
+    .context("invalid local start time")?;
+    let mut inclusive = true;
+
+    for _ in 0..512 {
+        let Ok(matched) = cron.find_next_occurrence(&cursor, inclusive) else {
+            return Ok(None);
+        };
+        use chrono::{Datelike, Timelike};
+        let civil_dt = jiff::civil::date(
+            matched.year() as i16,
+            matched.month() as i8,
+            matched.day() as i8,
+        )
+        .at(matched.hour() as i8, matched.minute() as i8, 0, 0);
+        let amb = tz.to_ambiguous_zoned(civil_dt);
+        let earlier_zoned = amb.clone().earlier()?;
+        let later_zoned = amb.later()?;
+        if later_zoned.datetime() != civil_dt {
+            let after_gap = later_zoned.datetime();
+            if let Some(jumped) = chrono::NaiveDate::from_ymd_opt(
+                after_gap.year().into(),
+                after_gap.month() as u32,
+                after_gap.day() as u32,
+            )
+            .and_then(|d| {
+                d.and_hms_opt(
+                    after_gap.hour() as u32,
+                    after_gap.minute() as u32,
+                    0,
+                )
+            })
+                && jumped > matched
+            {
+                cursor = jumped;
+                inclusive = true;
+                continue;
+            }
+        }
+        let mut candidates = [earlier_zoned.timestamp(), later_zoned.timestamp()];
+        candidates.sort();
+        for ts in candidates {
+            let ms = ts.as_millisecond();
+            if ms >= min_utc_ms {
+                let zoned = ts.to_zoned(tz.clone());
+                if zoned.datetime() == civil_dt && cron_matches_at(&cron, &tz, ts)? {
+                    return Ok(Some(ms));
+                }
+            }
+        }
+        cursor = matched;
+        inclusive = false;
+    }
+    Ok(None)
+}
+
 impl<'a> CronTask<'a> {
     fn compile(config: &'a CronTaskConfig) -> Result<Self> {
         let id = &config.id;
@@ -36,16 +147,7 @@ impl<'a> CronTask<'a> {
             !config.prompt.trim().is_empty(),
             "cron task `{id}` has an empty prompt"
         );
-        ensure!(
-            config.cron.split_whitespace().count() == 5,
-            "cron task `{id}` requires a five-field cron expression"
-        );
-        let cron = CronParser::builder()
-            .seconds(Seconds::Disallowed)
-            .year(Year::Disallowed)
-            .build()
-            .parse(&config.cron)
-            .map_err(|_| anyhow!("cron task `{id}` has an invalid cron expression"))?;
+        let cron = parse_five_field_cron(&config.cron, id)?;
         let timezone = TimeZone::get(&config.timezone)
             .map_err(|_| anyhow!("cron task `{id}` requires an IANA time zone"))?;
         Ok(Self {
@@ -56,15 +158,7 @@ impl<'a> CronTask<'a> {
     }
 
     fn matches(&self, scheduled_at: Timestamp) -> Result<bool> {
-        let local = scheduled_at.to_zoned(self.timezone.clone());
-        let wall_time = chrono::NaiveDate::from_ymd_opt(
-            local.year().into(),
-            local.month() as u32,
-            local.day() as u32,
-        )
-        .and_then(|date| date.and_hms_opt(local.hour() as u32, local.minute() as u32, 0))
-        .context("invalid local cron time")?;
-        Ok(self.cron.is_time_matching(&wall_time)?)
+        cron_matches_at(&self.cron, &self.timezone, scheduled_at)
     }
 }
 
@@ -118,14 +212,55 @@ impl CronOccurrence {
             .matches(scheduled_at)?
             .then_some(task))
     }
+
+    pub(crate) fn dynamic_task(
+        &self,
+        config: &SchedulerConfig,
+        store: &Store,
+    ) -> Result<Option<crate::store::ScheduledCronTaskRecord>> {
+        if !config.enabled {
+            return Ok(None);
+        }
+        let Some(task) = store.get_scheduled_cron_task(&self.task_id)? else {
+            return Ok(None);
+        };
+        if task.status != "active" || self.scheduled_at_ms <= task.created_at_ms {
+            return Ok(None);
+        }
+        if let Some(item_id) = task.tracked_item_id.as_deref()
+            && !store.is_tracked_item_active(item_id)?
+        {
+            return Ok(None);
+        }
+        ensure!(
+            self.scheduled_at_ms.rem_euclid(MINUTE_MS) == 0,
+            "invalid cron minute"
+        );
+        let scheduled_at = Timestamp::from_millisecond(self.scheduled_at_ms)?;
+        let cron = parse_five_field_cron(&task.cron_expr, &task.task_id)?;
+        let tz = TimeZone::get(&task.timezone)
+            .map_err(|_| anyhow!("cron task `{}` has invalid IANA time zone", task.task_id))?;
+        Ok(cron_matches_at(&cron, &tz, scheduled_at)?.then_some(task))
+    }
+}
+
+pub(crate) fn enqueue_due_all(
+    configs: &[CronTaskConfig],
+    default_timezone: &str,
+    store: &Store,
+    now: i64,
+) -> Result<usize> {
+    let tasks = compile_tasks(configs)?;
+    enqueue_due_with_tz(&tasks, default_timezone, store, now)
 }
 
 pub(super) async fn run(
-    configs: &[CronTaskConfig],
+    cfg: &crate::config::AgentConfig,
     store: &Store,
     shutdown: CancellationToken,
 ) -> Result<()> {
-    let tasks = compile_tasks(configs)?;
+    let tasks = compile_tasks(&cfg.scheduler.cron_tasks)?;
+    crate::tools::schedule::refresh_existing_schedule_projections(store, cfg);
     let mut ticker = tokio::time::interval(Duration::from_secs(10));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -134,19 +269,32 @@ pub(super) async fn run(
             _ = shutdown.cancelled() => return Ok(()),
             _ = ticker.tick() => {}
         }
-        if let Err(err) = enqueue_due(&tasks, store, now_ms()) {
-            warn!(%err, "could not enqueue due cron tasks");
+        match enqueue_due_with_tz(&tasks, &cfg.timezone, store, now_ms()) {
+            Ok(_) => crate::tools::schedule::refresh_existing_schedule_projections(store, cfg),
+            Err(err) => warn!(%err, "could not enqueue due cron tasks"),
         }
     }
 }
 
+#[cfg(test)]
 fn enqueue_due(tasks: &[CronTask<'_>], store: &Store, now: i64) -> Result<usize> {
-    // Match only the current UTC minute. A skipped local minute never matches,
-    // and repeated local minutes have distinct timestamps.
+    enqueue_due_with_tz(tasks, "UTC", store, now)
+}
+
+fn enqueue_due_with_tz(
+    tasks: &[CronTask<'_>],
+    default_timezone: &str,
+    store: &Store,
+    now: i64,
+) -> Result<usize> {
+    // Match only the current UTC minute for static config tasks. A skipped local minute
+    // never matches, and repeated local minutes have distinct timestamps.
     let scheduled_at_ms = now.div_euclid(MINUTE_MS) * MINUTE_MS;
     let scheduled_at = Timestamp::from_millisecond(scheduled_at_ms)?;
     let mut enqueued = 0;
+    let mut static_ids = HashSet::with_capacity(tasks.len());
     for task in tasks {
+        static_ids.insert(task.config.id.as_str());
         if task.matches(scheduled_at)? {
             let occurrence = CronOccurrence {
                 task_id: task.config.id.clone(),
@@ -167,6 +315,7 @@ fn enqueue_due(tasks: &[CronTask<'_>], store: &Store, now: i64) -> Result<usize>
             })?);
         }
     }
+    enqueued += store.enqueue_due_scheduled_jobs(default_timezone, &static_ids, now)?;
     Ok(enqueued)
 }
 

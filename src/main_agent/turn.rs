@@ -1,13 +1,13 @@
 use std::sync::Arc;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use rig_agent::Agent;
 use rig_agent::run::{
     AgentRun, AgentRunStep, ModelTurnOutcome, PendingToolCall, prepare::prepare_request,
 };
 use rig_core::{
     completion::Message,
-    tool::{Tool, ToolContext, ToolOutput, ToolResult},
+    tool::{ToolContext, ToolOutput, ToolResult},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -16,12 +16,7 @@ use crate::config::MainMode;
 use crate::store::{CompletedChatTurn, Store};
 use crate::tools::approval::{ReviewCall, ReviewStatus, ReviewTurn};
 use crate::tools::{
-    CalendarQuickActTool, DispatchSubagentArgs, InboundToolCall,
-    inbox::InboxArgs,
-    telegram_messages::{
-        MAX_TELEGRAM_MESSAGES_PER_TURN, QueuedTelegramMessages, SendTelegramMessagesTool,
-        TelegramReplyBudget,
-    },
+    CalendarQuickActTool, DispatchSubagentArgs, InboundToolCall, inbox::InboxArgs,
     workspace::ShellArgs,
 };
 
@@ -45,8 +40,6 @@ struct SavedTurn {
     main_mode: Option<MainMode>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     media_notices: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    telegram_messages: Vec<String>,
     #[serde(default)]
     observations: Vec<Value>,
 }
@@ -93,7 +86,6 @@ impl SavedTurn {
             effects: Vec::new(),
             main_mode: None,
             media_notices: Vec::new(),
-            telegram_messages: Vec::new(),
             observations: Vec::new(),
         }
     }
@@ -142,7 +134,6 @@ pub(super) struct UserTurn<'a> {
     pub review: Arc<ReviewTurn>,
     pub checkpoint: Option<String>,
     pub attachments: Vec<crate::channels::attachments::Attachment>,
-    pub telegram_messages_enabled: bool,
 }
 
 impl UserTurn<'_> {
@@ -273,6 +264,7 @@ impl UserTurn<'_> {
                             PendingToolCall::Execute(call) => {
                                 let name = match call.name().as_str() {
                                     "calendar_quick_act" => "cal",
+                                    "cron" => "schedule",
                                     name => name,
                                 };
                                 let args = call.tool_call().function.arguments_json();
@@ -304,15 +296,29 @@ impl UserTurn<'_> {
                     }
                 }
                 AgentRunStep::Done(reply) => {
-                    let mut text = reply.output().trim().to_owned();
-                    for notice in turn.media_notices {
-                        text.push('\n');
-                        text.push_str(&notice);
+                    let mut messages = crate::channels::split_reply_messages(&reply.output());
+                    if !turn.media_notices.is_empty() {
+                        let notices = turn
+                            .media_notices
+                            .iter()
+                            .map(|s| s.trim())
+                            .filter(|s| !s.is_empty())
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        if !notices.is_empty() {
+                            if let Some(last) = messages.last_mut() {
+                                last.push('\n');
+                                last.push_str(&notices);
+                            } else {
+                                messages.push(notices);
+                            }
+                        }
                     }
+                    let joined_reply = messages.join("\n\n");
                     return Ok(CompletedChatTurn {
                         input: turn.user_input,
-                        reply: text.trim().to_owned(),
-                        telegram_messages: turn.telegram_messages,
+                        reply: joined_reply,
+                        messages,
                         attachments: self
                             .attachments
                             .iter()
@@ -391,7 +397,7 @@ impl UserTurn<'_> {
         &self,
         agent: &Agent,
         calendar: &CalendarQuickActTool,
-        turn: &mut SavedTurn,
+        turn: &SavedTurn,
         name: &str,
         args: &str,
         replay_operation: Option<&str>,
@@ -419,22 +425,8 @@ impl UserTurn<'_> {
             }
             context.insert(InboundToolCall(key))?;
         }
-        let queue_telegram =
-            self.telegram_messages_enabled && name == SendTelegramMessagesTool::NAME;
-        if queue_telegram {
-            let remaining =
-                MAX_TELEGRAM_MESSAGES_PER_TURN.saturating_sub(turn.telegram_messages.len());
-            context.insert(TelegramReplyBudget(remaining))?;
-        }
         let tools = agent.tool_server_handle().toolset();
         let result = tools.execute(name, args, &mut context).await;
-        if queue_telegram && result.is_success() {
-            let QueuedTelegramMessages(messages) = context
-                .result()?
-                .context("Telegram tool succeeded without queued messages")?;
-            // The caller checkpoints these messages together with the answered tool call.
-            turn.telegram_messages.extend(messages);
-        }
         if name == "cal"
             && result.is_error()
             && let Some((channel, id)) = self.inbound
@@ -496,9 +488,17 @@ fn replay_key(name: &str, args: &str, policy: &crate::tools::WorkspacePolicy) ->
                 args.timeout_secs = Some(timeout.as_secs());
                 serde_json::to_string(&args).ok()
             }),
+        "pty" => normalize::<crate::tools::PtyToolArgs>(args),
         "manage_hooks" => normalize::<crate::tools::hooks::ManageHooksArgs>(args),
+        "schedule" => normalize::<crate::tools::ScheduleToolArgs>(args),
+        "cron" => normalize::<crate::tools::CronToolArgs>(args),
+        "tracking" => normalize::<crate::tools::TrackingToolArgs>(args),
+        "browser" => normalize::<crate::tools::BrowserToolArgs>(args),
+        "ask_advisor" => normalize::<crate::tools::AskAdvisorArgs>(args),
+        "web_search" => normalize::<crate::tools::TavilySearchArgs>(args),
         "inbox" => normalize::<InboxArgs>(args),
         "dispatch_subagent" => normalize::<DispatchSubagentArgs>(args),
+        "manage_subagents" => normalize::<crate::tools::ManageSubagentsArgs>(args),
         _ => serde_json::from_str::<Value>(args).ok().map(|mut v| {
             v.sort_all_objects();
             v.to_string()
@@ -516,11 +516,38 @@ fn may_have_side_effects(name: &str, args: &str) -> bool {
         })
     };
     match name {
-        "read" | "memory" | "load_skill" => false,
+        "read"
+        | "memory"
+        | "load_skill"
+        | "load_tool_namespace"
+        | "tool_search"
+        | "tool_describe"
+        | "ask_advisor"
+        | "web_search" => false,
+        "pty" => !field_is("action", &["read", "poll", "list"]),
         "inbox" => field_is("op", &["set_policy"]),
-        "cal" => !field_is("op", &["agenda", "list", "list_todos"]),
-        "manage_subagents" => field_is("action", &["cancel"]),
+        "cal" => !field_is(
+            "op",
+            &["agenda", "list", "list_todos", "list_goals", "get_goal"],
+        ),
+        "manage_subagents" => field_is(
+            "action",
+            &[
+                "cancel",
+                "send_input",
+                "prompt",
+                "reply",
+                "interact",
+                "respond_permission",
+                "permission",
+                "close",
+                "finish",
+            ],
+        ),
         "manage_hooks" => !field_is("op", &["list", "get"]),
+        "schedule" | "cron" => !field_is("op", &["list", "get", "reports"]),
+        "tracking" => !field_is("op", &["list", "search", "get", "timeline"]),
+        "browser" => !field_is("action", &["snapshot", "read", "screenshot"]),
         _ => true,
     }
 }

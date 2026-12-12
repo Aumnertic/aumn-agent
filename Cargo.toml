@@ -1,6 +1,6 @@
 [package]
 name = "aumn-agent"
-version = "0.2.0"
+version = "0.4.0"
 edition = "2024"
 description = "Personal asynchronous assistant daemon for aumn-hub"
 license = "MIT"

@@ -252,3 +252,158 @@ async fn durable_album_downloads_native_media_and_keeps_documents_as_paths_durin
     assert!(!store.is_inbound_update_pending("telegram", 11)?);
     Ok(())
 }
+
+#[tokio::test]
+async fn sticker_with_both_thumbnail_and_thumb_and_malformed_batch_item_do_not_deadlock_poller()
+-> Result<()> {
+    use aumn_agent::tools::WorkspacePolicy;
+    let tmp = TempDir::new()?;
+    let state = RegressionMockState::default();
+    let url = start_regression_server(state.clone()).await?;
+    let cfg = make_cfg(&tmp, &url)?;
+    let store = Store::open(&cfg.db_path)?;
+    let channel = Arc::new(TelegramChannel::new(
+        TelegramConfig {
+            enabled: true,
+            api_base_url: url,
+            bot_token: Some("test_token".into()),
+            allowed_user_ids: vec![777],
+            poll_timeout_secs: 0,
+            default_chat_id: "10001".into(),
+        },
+        store.clone(),
+    ));
+    state.tg_updates.lock().unwrap().extend([
+        // 1) Poison-pill malformed update at head of batch must not deadlock getUpdates
+        json!({
+            "update_id": 601,
+            "message": "unexpected_non_object_payload"
+        }),
+        // 2) Real Telegram Bot API static sticker containing BOTH `thumbnail` and `thumb`
+        json!({
+            "update_id": 602,
+            "message": {
+                "message_id": 602,
+                "from": { "id": 777, "is_bot": false },
+                "chat": { "id": 10001, "type": "private" },
+                "sticker": {
+                    "file_id": "sticker-static-602",
+                    "width": 512,
+                    "height": 512,
+                    "is_animated": false,
+                    "is_video": false,
+                    "emoji": "🐱",
+                    "set_name": "AnimePack",
+                    "thumbnail": { "file_id": "sticker-thumb-new-602", "width": 128, "height": 128 },
+                    "thumb": { "file_id": "sticker-thumb-old-602", "width": 128, "height": 128 }
+                }
+            }
+        }),
+        // 3) Real Telegram Bot API animated sticker containing BOTH `thumbnail` and `thumb`
+        json!({
+            "update_id": 603,
+            "message": {
+                "message_id": 603,
+                "from": { "id": 777, "is_bot": false },
+                "chat": { "id": 10001, "type": "private" },
+                "sticker": {
+                    "file_id": "sticker-anim-603",
+                    "width": 512,
+                    "height": 512,
+                    "is_animated": true,
+                    "is_video": false,
+                    "emoji": "✨",
+                    "set_name": "AnimePack",
+                    "thumbnail": { "file_id": "sticker-thumb-preferred-603", "width": 128, "height": 128 },
+                    "thumb": { "file_id": "sticker-thumb-legacy-603", "width": 128, "height": 128 }
+                }
+            }
+        }),
+        // 4) Subsequent user text message in the exact same getUpdates batch
+        json!({
+            "update_id": 604,
+            "message": {
+                "message_id": 604,
+                "from": { "id": 777, "is_bot": false },
+                "chat": { "id": 10001, "type": "private" },
+                "text": "好像卡了"
+            }
+        }),
+    ]);
+
+    let cards = Arc::new(CardRouter::new(
+        store.clone(),
+        CalClient::new(&cfg.cal)?,
+        &cfg.timezone,
+    ));
+    let (tx, mut rx) = MainMailbox::channel(8);
+    let shutdown = CancellationToken::new();
+    let poller = tokio::spawn(
+        channel
+            .clone()
+            .run_inbound_loop(tx, cards, shutdown.clone()),
+    );
+
+    // First dispatched inbound update must be 602 (static sticker), and offset must advance to 605!
+    let ev1 = tokio::time::timeout(Duration::from_secs(6), rx.recv())
+        .await?
+        .expect("expected sticker 602 event");
+    assert!(matches!(
+        ev1,
+        MainEvent::UserChat {
+            inbound_update_id: Some(602),
+            ref text,
+            ..
+        } if text.is_empty()
+    ));
+    assert_eq!(
+        store.get_kv("telegram.update_offset")?.as_deref(),
+        Some("605")
+    );
+
+    let policy = WorkspacePolicy::foreground(&cfg, cfg.workspace.main_mode);
+    let att_602 = channel.attachments(602, &policy).await?;
+    assert_eq!(att_602.len(), 1);
+    assert!(att_602[0].error.is_none(), "{:?}", att_602[0].error);
+    store.mark_inbound_update_status("telegram", 602, "done")?;
+
+    // Advance so 603 and 604 dispatch in order
+    let ev2 = tokio::time::timeout(Duration::from_secs(6), rx.recv())
+        .await?
+        .expect("expected sticker 603 event");
+    assert!(matches!(
+        ev2,
+        MainEvent::UserChat {
+            inbound_update_id: Some(603),
+            ..
+        }
+    ));
+    let att_603 = channel.attachments(603, &policy).await?;
+    assert_eq!(att_603.len(), 1);
+    assert!(att_603[0].error.is_none(), "{:?}", att_603[0].error);
+    assert!(
+        state
+            .tg_files
+            .lock()
+            .unwrap()
+            .contains(&"sticker-thumb-preferred-603".to_string()),
+        "must prefer `thumbnail` over legacy `thumb` when both exist"
+    );
+    store.mark_inbound_update_status("telegram", 603, "done")?;
+
+    let ev3 = tokio::time::timeout(Duration::from_secs(6), rx.recv())
+        .await?
+        .expect("expected text 604 event");
+    assert!(matches!(
+        ev3,
+        MainEvent::UserChat {
+            inbound_update_id: Some(604),
+            ref text,
+            ..
+        } if text == "好像卡了"
+    ));
+
+    shutdown.cancel();
+    poller.await??;
+    Ok(())
+}

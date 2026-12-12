@@ -133,20 +133,20 @@ pub trait Channel: Send + Sync {
         self.send_text(chat_id, text).await?;
         Ok(())
     }
-    fn supports_outbox_texts(&self) -> bool {
-        false
-    }
     /// Deliver separate texts in order under one durable delivery ID.
     async fn send_outbox_texts(
         &self,
-        _chat_id: &str,
-        _texts: &[String],
-        _delivery_id: &str,
+        store: &Store,
+        chat_id: &str,
+        texts: &[String],
+        delivery_id: &str,
     ) -> Result<()> {
-        bail!(
-            "outbound channel `{}` does not support multiple texts",
-            self.name()
-        );
+        let sent = store.outbox_text_parts_sent(delivery_id)?;
+        for (index, text) in texts.iter().enumerate().skip(sent) {
+            self.send_text(chat_id, text).await?;
+            store.mark_outbox_text_part(delivery_id, index)?;
+        }
+        Ok(())
     }
     async fn send_card(&self, chat_id: &str, card: &OutboundCard) -> Result<String>;
     async fn send_proactive_text(&self, chat_id: &str, text: &str) -> Result<String> {
@@ -159,6 +159,20 @@ pub trait Channel: Send + Sync {
         delivery_id: &str,
     ) -> Result<()> {
         self.send_outbox_text(chat_id, text, delivery_id).await
+    }
+    async fn send_proactive_outbox_texts(
+        &self,
+        store: &Store,
+        chat_id: &str,
+        texts: &[String],
+        delivery_id: &str,
+    ) -> Result<()> {
+        let sent = store.outbox_text_parts_sent(delivery_id)?;
+        for (index, text) in texts.iter().enumerate().skip(sent) {
+            self.send_proactive_text(chat_id, text).await?;
+            store.mark_outbox_text_part(delivery_id, index)?;
+        }
+        Ok(())
     }
     async fn send_proactive_card(&self, chat_id: &str, card: &OutboundCard) -> Result<String> {
         self.send_card(chat_id, card).await
@@ -211,6 +225,12 @@ impl ChannelRegistry {
     pub fn any_enabled(&self) -> bool {
         self.channels.values().any(|ch| ch.is_enabled())
     }
+
+    pub fn enabled_channel_names(&self) -> impl Iterator<Item = &str> {
+        self.channels
+            .iter()
+            .filter_map(|(name, ch)| ch.is_enabled().then_some(name.as_str()))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -254,12 +274,12 @@ fn short_card_tag(card_id: &str) -> String {
     }
 }
 
-struct ParsedQuickReplyCmd<'a> {
-    tag: Option<&'a str>,
-    num: usize,
+pub(crate) struct ParsedQuickReplyCmd<'a> {
+    pub(crate) tag: Option<&'a str>,
+    pub(crate) num: usize,
 }
 
-fn parse_quick_reply_command(raw: &str) -> Option<ParsedQuickReplyCmd<'_>> {
+pub(crate) fn parse_quick_reply_command(raw: &str) -> Option<ParsedQuickReplyCmd<'_>> {
     let trimmed = raw.trim();
     if let Some((left, right)) = trimmed.split_once('.').or_else(|| trimmed.split_once(' ')) {
         let tag = left.trim().strip_prefix('#').unwrap_or(left.trim());
@@ -1276,7 +1296,7 @@ impl CardRouter {
             .map(|p| p.op)
             .unwrap_or_default();
         let (toast, reschedule_delivery_id, sent_edit) = self
-            .handle_callback_inner(channel, user_id, &callback, mailbox_tx)
+            .handle_callback_inner(channel, user_id, &callback, mailbox_tx, inbound_update_id)
             .await?;
         let card_message_sent = !channel.capabilities().editable_cards && sent_edit;
         Ok(Some(QuickReplyOutcome {
@@ -1295,8 +1315,26 @@ impl CardRouter {
         callback_data: &str,
         mailbox_tx: &MailboxSender,
     ) -> Result<String> {
+        self.handle_callback_for_update(channel, user_id, callback_data, mailbox_tx, None)
+            .await
+    }
+
+    pub async fn handle_callback_for_update(
+        &self,
+        channel: &dyn Channel,
+        user_id: &str,
+        callback_data: &str,
+        mailbox_tx: &MailboxSender,
+        inbound_update_id: Option<i64>,
+    ) -> Result<String> {
         let (toast, _, _) = self
-            .handle_callback_inner(channel, user_id, callback_data, Some(mailbox_tx))
+            .handle_callback_inner(
+                channel,
+                user_id,
+                callback_data,
+                Some(mailbox_tx),
+                inbound_update_id,
+            )
             .await?;
         Ok(toast)
     }
@@ -1307,6 +1345,7 @@ impl CardRouter {
         user_id: &str,
         callback_data: &str,
         mailbox_tx: Option<&MailboxSender>,
+        inbound_update_id: Option<i64>,
     ) -> Result<(String, Option<String>, bool)> {
         let Some(parsed) = parse_card_callback(callback_data) else {
             bail!("unrecognized callback_data: {callback_data}");
@@ -1499,7 +1538,8 @@ impl CardRouter {
                     channel: Some(channel.name().to_owned()),
                     chat_id: Some(card.chat_id.clone()),
                     text: "想改到什么时候？".into(),
-                    telegram_messages: Vec::new(),
+                    messages: Vec::new(),
+                    tracked_item_id: None,
                     briefing: None,
                     reschedule_prompt: true,
                     stopped_calendar_update: None,
@@ -1509,13 +1549,14 @@ impl CardRouter {
                     uuid::Uuid::now_v7().simple()
                 ))?;
                 let delivery_id = prompt.delivery_id.clone();
-                self.store.queue_reschedule_prompt(
+                self.store.queue_reschedule_prompt_for_update(
                     channel.name(),
                     &card.chat_id,
                     user_id,
                     &card.target_id,
                     card.target_version,
                     &prompt,
+                    inbound_update_id,
                 )?;
                 if let Some(tx) = mailbox_tx {
                     let _ = tx.try_send(MainEvent::OutboxReady {
@@ -1816,4 +1857,144 @@ fn build_conflict_patch(
         status: None,
         ..Default::default()
     }))
+}
+
+pub const MAX_REPLY_MESSAGES_PER_TURN: usize = 5;
+
+/// Splits a model reply into separate cross-channel message bubbles on standalone `---` lines
+/// outside CommonMark fenced code blocks (`` ``` `` / `~~~`). Empty segments are skipped, and
+/// any segments beyond `MAX_REPLY_MESSAGES_PER_TURN` are merged into the final bubble so
+/// accidental divider spam cannot flood the user chat.
+pub fn split_reply_messages(raw: &str) -> Vec<String> {
+    if raw.trim().is_empty() {
+        return Vec::new();
+    }
+    let mut segments: Vec<String> = Vec::new();
+    let mut current_lines: Vec<&str> = Vec::new();
+    let mut open_fence: Option<(char, usize)> = None;
+
+    let flush_current = |lines: &mut Vec<&str>, out: &mut Vec<String>| {
+        if lines.is_empty() {
+            return;
+        }
+        let joined = lines.join("\n");
+        lines.clear();
+        let trimmed = joined.trim();
+        if !trimmed.is_empty() {
+            out.push(trimmed.to_owned());
+        }
+    };
+
+    for line in raw.lines() {
+        let leading_spaces = line.bytes().take_while(|&b| b == b' ').count();
+        let is_indented_code = leading_spaces >= 4 || line.starts_with('\t');
+        let stripped = if is_indented_code {
+            ""
+        } else {
+            &line[leading_spaces..]
+        };
+        if let Some((fence_char, fence_len)) = open_fence {
+            if !is_indented_code {
+                let count = stripped.chars().take_while(|&c| c == fence_char).count();
+                if count >= fence_len
+                    && stripped[count * fence_char.len_utf8()..]
+                        .trim_matches([' ', '\t', '\r'])
+                        .is_empty()
+                {
+                    open_fence = None;
+                }
+            }
+            current_lines.push(line);
+            continue;
+        }
+
+        if !is_indented_code {
+            let backticks = stripped.chars().take_while(|&c| c == '`').count();
+            if backticks >= 3 && !stripped[backticks..].contains('`') {
+                open_fence = Some(('`', backticks));
+                current_lines.push(line);
+                continue;
+            }
+            let tildes = stripped.chars().take_while(|&c| c == '~').count();
+            if tildes >= 3 {
+                open_fence = Some(('~', tildes));
+                current_lines.push(line);
+                continue;
+            }
+        }
+
+        if !is_indented_code && stripped.trim_end_matches([' ', '\t', '\r']) == "---" {
+            flush_current(&mut current_lines, &mut segments);
+        } else {
+            current_lines.push(line);
+        }
+    }
+    flush_current(&mut current_lines, &mut segments);
+
+    if segments.len() > MAX_REPLY_MESSAGES_PER_TURN {
+        let overflow = segments
+            .split_off(MAX_REPLY_MESSAGES_PER_TURN - 1)
+            .join("\n\n");
+        segments.push(overflow);
+    }
+    segments
+}
+
+#[cfg(test)]
+mod reply_split_tests {
+    use super::*;
+
+    #[test]
+    fn splits_standalone_delimiters_ignoring_code_fences_and_empty_parts() {
+        assert!(split_reply_messages("   \n---\n  ---  \n").is_empty());
+        assert_eq!(split_reply_messages("单条回复"), vec!["单条回复"]);
+        assert_eq!(
+            split_reply_messages("---\n第一条\n\n---\n\n---\n  第二条  \n---"),
+            vec!["第一条", "第二条"]
+        );
+
+        let fenced = "\
+给你配置片段：
+```yaml
+---
+title: demo
+---
+```
+---
+~~~markdown
+---
+内部波浪围栏分割线
+~~~
+---
+| 列A | 列B |
+| --- | --- |
+| 1   | 2   |";
+        let parts = split_reply_messages(fenced);
+        assert_eq!(parts.len(), 3);
+        assert!(parts[0].contains("```yaml\n---\ntitle: demo\n---\n```"));
+        assert!(parts[1].contains("~~~markdown\n---\n内部波浪围栏分割线\n~~~"));
+        assert!(parts[2].contains("| --- | --- |"));
+
+        // Inline triple-backtick span on one line must not leave an open fence.
+        let inline = "命令示例 ```cargo test```\n---\n下一条";
+        assert_eq!(
+            split_reply_messages(inline),
+            vec!["命令示例 ```cargo test```", "下一条"]
+        );
+
+        // CommonMark 4-space or tab-indented code blocks containing `---` must not split bubbles.
+        let indented = "缩进代码：\n\n    ---\n    key: val\n\t---\n---\n第二气泡";
+        assert_eq!(
+            split_reply_messages(indented),
+            vec!["缩进代码：\n\n    ---\n    key: val\n\t---", "第二气泡"]
+        );
+    }
+
+    #[test]
+    fn caps_maximum_bubbles_by_merging_overflow_into_last_bubble() {
+        let raw = "一\n---\n二\n---\n三\n---\n四\n---\n五\n---\n六\n---\n七";
+        let parts = split_reply_messages(raw);
+        assert_eq!(parts.len(), MAX_REPLY_MESSAGES_PER_TURN);
+        assert_eq!(parts, vec!["一", "二", "三", "四", "五\n\n六\n\n七"]);
+    }
 }

@@ -160,29 +160,35 @@ impl AcpCoderRunner {
             .map(|repo| repo.common_dir);
         Ok((selected, common_dir))
     }
+}
 
-    pub async fn execute(
+struct PreparedCoderWorkspace {
+    workdir: PathBuf,
+    worktree: Option<PathBuf>,
+    git_root: Option<PathBuf>,
+    memory: PathBuf,
+    db: PathBuf,
+}
+
+impl AcpCoderRunner {
+    async fn prepare_validated_workdir(
         &self,
         task_id: &str,
-        enriched_spec: &str,
         repo_path: Option<&str>,
-        isolated_codex_home: Option<&Path>,
-        cancel: CancellationToken,
-    ) -> Result<String> {
-        ensure!(!cancel.is_cancelled(), "acp_coder task cancelled by user");
+    ) -> Result<PreparedCoderWorkspace> {
         self.cfg.validate_backend()?;
         let memory = canonical_location(&self.memory_root)?;
         let (selected, git) = self.checked_workspace(repo_path, &memory).await?;
-        let git_root = git.as_ref().map(|repo| repo.root.as_path());
+        let git_root = git.map(|repo| repo.root);
         let db = canonical_location(&self.db_path)?;
-        self.check_protected_workspace(git_root.unwrap_or(&selected), &memory, &db)?;
-        let worktree = match git_root {
+        self.check_protected_workspace(git_root.as_deref().unwrap_or(&selected), &memory, &db)?;
+        let worktree = match git_root.as_deref() {
             Some(root) if self.cfg.use_worktree => {
                 Some(self.create_worktree(task_id, root, &db, &memory).await?)
             }
             _ => None,
         };
-        let workdir = match (git_root, &worktree) {
+        let workdir = match (git_root.as_deref(), &worktree) {
             (Some(root), Some(worktree)) => {
                 let checkout = worktree.canonicalize()?;
                 let dir = checkout
@@ -198,39 +204,49 @@ impl AcpCoderRunner {
             }
             _ => selected,
         };
-        let timeout_dur = Duration::from_secs(self.cfg.timeout_secs.max(30));
-        if self.cfg.backend == AcpCoderBackend::Agy {
-            ensure!(!cancel.is_cancelled(), "acp_coder task cancelled by user");
-            let mut cmd = Command::new(&self.cfg.agy_bin);
-            cmd.env_clear();
-            for key in [
-                "PATH",
-                "HOME",
-                "TMPDIR",
-                "LANG",
-                "LC_ALL",
-                "HTTP_PROXY",
-                "HTTPS_PROXY",
-                "ALL_PROXY",
-                "NO_PROXY",
-                "http_proxy",
-                "https_proxy",
-                "all_proxy",
-                "no_proxy",
-            ] {
-                if let Some(value) = std::env::var_os(key) {
-                    cmd.env(key, value);
-                }
+        Ok(PreparedCoderWorkspace {
+            workdir,
+            worktree,
+            git_root,
+            memory,
+            db,
+        })
+    }
+
+    fn build_agy_command(&self) -> Command {
+        let mut cmd = Command::new(&self.cfg.agy_bin);
+        cmd.env_clear();
+        for key in [
+            "PATH",
+            "HOME",
+            "TMPDIR",
+            "LANG",
+            "LC_ALL",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "NO_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+            "no_proxy",
+        ] {
+            if let Some(value) = std::env::var_os(key) {
+                cmd.env(key, value);
             }
-            info!(task_id, workspace = %workdir.display(), "launching acp_coder via agy acp");
-            let result =
-                super::agy_acp::run(&mut cmd, &workdir, enriched_spec, timeout_dur, &cancel).await;
-            let summary = match &worktree {
-                Some(path) => result.with_context(|| format!("工作树保存在 {}", path.display()))?,
-                None => result?,
-            };
-            return Ok(coder_summary(&summary, worktree.as_deref()));
         }
+        cmd
+    }
+
+    async fn run_codex_turn_in_workdir(
+        &self,
+        task_id: &str,
+        prepared: &PreparedCoderWorkspace,
+        prompt: &str,
+        isolated_codex_home: Option<&Path>,
+        timeout_dur: Duration,
+        cancel: &CancellationToken,
+    ) -> Result<String> {
         let output_dir = tempfile::tempdir()?;
         self.check_auxiliary_directory(output_dir.path())?;
         let out_file = output_dir.path().join("last-message.txt");
@@ -254,10 +270,10 @@ impl AcpCoderRunner {
         } else {
             let cli_permissions = permission_profile(
                 &self.cfg.sandbox_mode,
-                &memory,
+                &prepared.memory,
                 &self.service_auth,
-                &db,
-                git_root.zip(worktree.as_deref()),
+                &prepared.db,
+                prepared.git_root.as_deref().zip(prepared.worktree.as_deref()),
             )?;
             cmd.args([
                 "-a",
@@ -281,14 +297,14 @@ impl AcpCoderRunner {
                 .arg(format!("service_tier={}", toml::Value::String(tier.into())));
         }
         cmd.arg("-C")
-            .arg(&workdir)
+            .arg(&prepared.workdir)
             .arg("--color")
             .arg("never")
             .arg("-o")
             .arg(&out_file);
 
         cmd.arg("--ephemeral");
-        if git_root.is_none() {
+        if prepared.git_root.is_none() {
             cmd.arg("--skip-git-repo-check");
         }
 
@@ -304,7 +320,7 @@ impl AcpCoderRunner {
         validate_auth_path_isolation(&codex_home.join("auth.json"))?;
         cmd.env("CODEX_HOME", std::path::absolute(codex_home)?);
 
-        cmd.arg(enriched_spec)
+        cmd.arg(prompt)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -312,8 +328,8 @@ impl AcpCoderRunner {
 
         info!(
             task_id,
-            workspace = %workdir.display(),
-            worktree = worktree.is_some(),
+            workspace = %prepared.workdir.display(),
+            worktree = prepared.worktree.is_some(),
             sandbox_mode = %self.cfg.sandbox_mode,
             "launching acp_coder via codex exec"
         );
@@ -350,10 +366,180 @@ impl AcpCoderRunner {
             );
         }
 
-        let summary = last_msg
+        Ok(last_msg
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| String::from_utf8_lossy(&output.stdout).into_owned());
-        Ok(coder_summary(&summary, worktree.as_deref()))
+            .unwrap_or_else(|| String::from_utf8_lossy(&output.stdout).into_owned()))
+    }
+
+    pub async fn execute(
+        &self,
+        task_id: &str,
+        enriched_spec: &str,
+        repo_path: Option<&str>,
+        isolated_codex_home: Option<&Path>,
+        cancel: CancellationToken,
+    ) -> Result<String> {
+        ensure!(!cancel.is_cancelled(), "acp_coder task cancelled by user");
+        let prepared = self.prepare_validated_workdir(task_id, repo_path).await?;
+        let timeout_dur = Duration::from_secs(self.cfg.timeout_secs.max(30));
+        if self.cfg.backend == AcpCoderBackend::Agy {
+            ensure!(!cancel.is_cancelled(), "acp_coder task cancelled by user");
+            let mut cmd = self.build_agy_command();
+            info!(task_id, workspace = %prepared.workdir.display(), "launching acp_coder via agy acp");
+            let result =
+                super::agy_acp::run(&mut cmd, &prepared.workdir, enriched_spec, timeout_dur, &cancel)
+                    .await;
+            let summary = match &prepared.worktree {
+                Some(path) => result.with_context(|| format!("工作树保存在 {}", path.display()))?,
+                None => result?,
+            };
+            return Ok(coder_summary(&summary, prepared.worktree.as_deref()));
+        }
+
+        let summary = self
+            .run_codex_turn_in_workdir(
+                task_id,
+                &prepared,
+                enriched_spec,
+                isolated_codex_home,
+                timeout_dur,
+                &cancel,
+            )
+            .await?;
+        Ok(coder_summary(&summary, prepared.worktree.as_deref()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn execute_interactive(
+        &self,
+        task_id: &str,
+        enriched_spec: &str,
+        repo_path: Option<&str>,
+        isolated_codex_home: Option<&Path>,
+        snapshot: std::sync::Arc<std::sync::Mutex<super::agy_acp::InteractiveSessionSnapshot>>,
+        notify: std::sync::Arc<tokio::sync::Notify>,
+        mut cmd_rx: tokio::sync::mpsc::Receiver<super::agy_acp::InteractiveCommand>,
+        on_pause: super::agy_acp::AsyncPauseHook,
+        cancel: CancellationToken,
+    ) -> Result<String> {
+        use super::agy_acp::{InteractiveCommand, InteractiveSubagentState, InteractiveTurnEntry};
+
+        ensure!(!cancel.is_cancelled(), "acp_coder task cancelled by user");
+        let prepared = self.prepare_validated_workdir(task_id, repo_path).await?;
+        {
+            let mut snap = snapshot.lock().unwrap_or_else(|e| e.into_inner());
+            snap.workspace = Some(prepared.workdir.clone());
+            snap.worktree = prepared.worktree.clone();
+        }
+        notify.notify_waiters();
+
+        let timeout_dur = Duration::from_secs(self.cfg.timeout_secs.max(30));
+        if self.cfg.backend == AcpCoderBackend::Agy {
+            let cmd = self.build_agy_command();
+            info!(task_id, workspace = %prepared.workdir.display(), "launching interactive acp_coder via agy acp");
+            let result = super::agy_acp::run_interactive(
+                cmd,
+                prepared.workdir,
+                enriched_spec.to_owned(),
+                timeout_dur,
+                snapshot,
+                notify,
+                cmd_rx,
+                on_pause,
+                cancel,
+            )
+            .await;
+            let summary = match &prepared.worktree {
+                Some(path) => result.with_context(|| format!("工作树保存在 {}", path.display()))?,
+                None => result?,
+            };
+            return Ok(coder_summary(&summary, prepared.worktree.as_deref()));
+        }
+
+        // Interactive multi-turn loop in the same managed worktree for `Codex` backend:
+        let mut next_prompt = Some(enriched_spec.to_owned());
+        let mut turn_number = 0usize;
+        loop {
+            if let Some(current_prompt) = next_prompt.take() {
+                turn_number += 1;
+                {
+                    let mut snap = snapshot.lock().unwrap_or_else(|e| e.into_inner());
+                    snap.state = InteractiveSubagentState::RunningTurn;
+                    snap.current_turn_stream.clear();
+                }
+                notify.notify_waiters();
+
+                let effective_prompt = if turn_number == 1 {
+                    current_prompt.clone()
+                } else {
+                    let history_context = {
+                        let snap = snapshot.lock().unwrap_or_else(|e| e.into_inner());
+                        snap.transcript
+                            .iter()
+                            .map(|t| {
+                                format!(
+                                    "### Turn {} Prompt\n{}\n\n### Turn {} Output\n{}",
+                                    t.turn, t.prompt, t.turn, t.reply
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n\n---\n\n")
+                    };
+                    format!(
+                        "你在同一个工作区继续上文编码任务。\n\n## 前序回合记录\n{history_context}\n\n## 本轮追加指令\n{current_prompt}"
+                    )
+                };
+
+                let reply = self
+                    .run_codex_turn_in_workdir(
+                        task_id,
+                        &prepared,
+                        &effective_prompt,
+                        isolated_codex_home,
+                        timeout_dur,
+                        &cancel,
+                    )
+                    .await?;
+
+                let paused_snap = {
+                    let mut snap = snapshot.lock().unwrap_or_else(|e| e.into_inner());
+                    snap.turns_completed = turn_number;
+                    snap.latest_reply = Some(reply.clone());
+                    snap.transcript.push(InteractiveTurnEntry {
+                        turn: turn_number,
+                        prompt: current_prompt,
+                        reply,
+                    });
+                    snap.state = InteractiveSubagentState::WaitingInput;
+                    snap.clone()
+                };
+                notify.notify_waiters();
+                on_pause(paused_snap);
+            }
+
+            let idle_wait = timeout_dur.max(Duration::from_secs(900));
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => bail!("acp_coder task cancelled by user"),
+                cmd_opt = tokio::time::timeout(idle_wait, cmd_rx.recv()) => {
+                    match cmd_opt {
+                        Ok(Some(InteractiveCommand::SendInput { prompt })) => {
+                            next_prompt = Some(prompt);
+                        }
+                        Ok(Some(InteractiveCommand::RespondPermission { .. })) => {}
+                        Ok(Some(InteractiveCommand::Close)) | Ok(None) | Err(_) => break,
+                    }
+                }
+            }
+        }
+
+        let summary = {
+            let mut snap = snapshot.lock().unwrap_or_else(|e| e.into_inner());
+            snap.state = InteractiveSubagentState::Completed;
+            snap.latest_reply.clone().unwrap_or_default()
+        };
+        notify.notify_waiters();
+        Ok(coder_summary(&summary, prepared.worktree.as_deref()))
     }
 
     async fn create_worktree(
