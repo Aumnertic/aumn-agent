@@ -444,6 +444,48 @@ async fn slash_compact_stages_all_summary_batches_before_replacing_history() -> 
 }
 
 #[tokio::test]
+async fn slash_model_uses_alias_provider_and_custom_base_path_then_restores_default() -> Result<()>
+{
+    let mut fixture = SlashFixture::new().await?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}/gateway/v1", listener.local_addr()?);
+    let app = Router::new().route(
+        "/gateway/v1/chat/completions",
+        post(|Json(body): Json<Value>| async move {
+            Json(json!({
+                "id": "chatcmpl-local", "object": "chat.completion",
+                "choices": [{"index": 0, "finish_reason": "stop",
+                    "message": {"role": "assistant", "content": body["model"]}}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8}
+            }))
+        }),
+    );
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    fixture.cfg.models.aliases.insert(
+        "local".into(),
+        aumn_agent::config::ModelRouteConfig {
+            provider: "openai".into(),
+            api_base_url: url,
+            api_key: Some("fixture-local".into()),
+            model: "gateway-model".into(),
+            ..Default::default()
+        },
+    );
+    let runtime = fixture.run()?;
+    fixture.send(1, 10001, "/model local");
+    assert!(fixture.reply(1).await?.contains("首选 local"));
+    fixture.send(2, 10001, "use local");
+    assert_eq!(fixture.reply(2).await?, "gateway-model");
+    assert!(fixture.mock.models_called.lock().unwrap().is_empty());
+    fixture.send(3, 10001, "/model default");
+    fixture.reply(3).await?;
+    fixture.send(4, 10001, "use default");
+    assert_eq!(fixture.reply(4).await?, "模型回复");
+    assert_eq!(fixture.mock.models_called.lock().unwrap().len(), 1);
+    runtime.stop().await
+}
+
+#[tokio::test]
 async fn slash_model_routes_one_chat_without_affecting_default_failover_state() -> Result<()> {
     let mut fixture = SlashFixture::new().await?;
     let mut primary_alias = fixture.cfg.models.main.clone();

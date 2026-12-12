@@ -310,6 +310,7 @@ GitHub Actions 构建与 GitHub Release 发布流程见 [Linux x86_64 发布](RE
 - `只读 API 访问通过` 表示该请求成功且响应格式符合预期。报告区分不可达、超时、HTTP 401（凭据）、HTTP 403（访问权限）、HTTP 5xx（服务故障）及异常响应，并给出对应的检查步骤。输出不包含凭据或服务返回内容。
 - `doctor` 以只读方式读取现有数据库中的 `hub-urgent`、`hub-digest`、`cal-reminders`，显示熔断、启用状态、连续失败次数和最近结果。按当前配置应运行的 Hook 若已熔断，即使 API 恢复也会报告失败并返回非零。修复后，先以服务账号复查只读 API，再请主 Agent 调用 `manage_hooks`，对相应 Hook 执行 `enable` 以复位熔断。CLI 检查按需运行，自动熔断和告警复用现有 Hook。
 - `[models.main_fallback]` 可配置备用模型。例如设置 `provider = "codex_oauth"` 和 `model = "gpt-6.2-sol"`，使用 Agent 专用 Codex 登录。备用 Gemini 接入使用自己的 `api_base_url` 和 `AUMN_MAIN_FALLBACK_API_KEY`。当主模型暂时不可用，同一回合续用工具结果，冷却 30 秒后用真实请求检查恢复。Telegram 会话实际切到备用或切回主路时，发件队列会发送一条包含模型名的通知。
+- 主模型和各个别名可分别给 Gemini、DeepSeek 或 OpenAI 兼容服务指定 `api_base_url`。默认主模型要留意对应的 `GEMINI_BASE_URL`、`DEEPSEEK_BASE_URL` 或 `OPENAI_BASE_URL` 环境变量覆盖。使用 `codex_oauth` 时走 `models.worker.codex_endpoint`。
 - 达到 `models.main.max_history_messages` 时，会话将较早消息合并为一条摘要并保留近期原文。摘要和覆盖位置保存在 `agent.db`，原始消息仍供检索和归档。
 - `[models.acp_coder]` 默认使用 Codex。默认 `model = "gpt-6.2-sol"`、`reasoning_effort = "max"`。省略 `service_tier` 时，6.2 Sol 用 `ultrafast`，6.2 Astra 用 `fast`。可显式配置 `service_tier` 和 `reasoning_effort`，档位由 Codex 按登录账号的可用权限处理。[Codex 配置参考](https://learn.chatgpt.com/docs/config-file/config-reference)
 - `models.acp_coder.allow_outside_workspace` 默认关闭。启用后，派单可指定默认工作目录或 `allowed_roots` 之外的仓库，仍会检查保护路径、Git 工作区和后端权限模式。
