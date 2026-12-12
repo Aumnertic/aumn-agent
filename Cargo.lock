@@ -159,7 +159,9 @@ dependencies = [
  "rig-tungstenite",
  "rmcp",
  "rusqlite",
+ "rustix",
  "schemars",
+ "semver",
  "serde",
  "serde_json",
  "serde_yaml_ng",
@@ -174,6 +176,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "webpki-root-certs",
 ]
 
 [[package]]
