@@ -259,15 +259,19 @@ impl PtySession {
     }
 
     fn kill_session(&self) {
+        // The reader takes the writer before reaping the child. Never signal
+        // a cached process group after it has exited (including on Drop).
+        let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(master) = writer.take() else {
+            return;
+        };
         self.killed.store(true, Ordering::SeqCst);
         // Query and kill any job-controlled foreground process group on the PTY before dropping
         // the master writer FD, then signal the session leader's process group and wake the reader
         // task so `async_master` drops immediately (closing the last master FD -> kernel SIGHUP).
-        if let Some(writer) = self.writer.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            #[cfg(unix)]
-            kill_pty_foreground_pgrp(writer.as_raw_fd(), self.child_pid);
-            drop(writer);
-        }
+        #[cfg(unix)]
+        kill_pty_foreground_pgrp(master.as_raw_fd(), self.child_pid);
+        drop(master);
         #[cfg(unix)]
         if let Some(pid) = self.child_pid.filter(|&p| p > 0) {
             unsafe {
@@ -294,6 +298,21 @@ pub struct PtyManager {
 impl Default for PtyManager {
     fn default() -> Self {
         Self::new(8, Duration::from_secs(1800))
+    }
+}
+
+impl Drop for PtyManager {
+    fn drop(&mut self) {
+        // Reader tasks also own a session reference, so dropping the map alone
+        // cannot shut down a long-running shell.
+        for session in self
+            .sessions
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+        {
+            session.kill_session();
+        }
     }
 }
 
@@ -810,6 +829,7 @@ impl PtyTool {
         let async_master = unsafe { AsyncFd::register(master_file) }
             .context("failed registering PTY master with Tokio")?;
         let session_bg = Arc::clone(&session);
+        let idle_timeout = self.manager.idle_timeout;
         tokio::spawn(async move {
             let mut pg_guard = ProcessGroupKillGuard::new(child_pid);
             let mut tmp = [0u8; 4096];
@@ -817,13 +837,22 @@ impl PtyTool {
                 let mut rg = tokio::select! {
                     biased;
                     () = session_bg.kill_token.cancelled() => break,
+                    () = tokio::time::sleep(idle_timeout.saturating_sub(session_bg.idle_duration())) => {
+                        if session_bg.idle_duration() >= idle_timeout {
+                            session_bg.kill_session();
+                            break;
+                        }
+                        continue;
+                    }
                     res = async_master.readable() => match res {
                         Ok(g) => g,
                         Err(_) => break,
                     },
                 };
                 let mut saw_eof = false;
-                loop {
+                // Return to the cancellation and idle checks even when output
+                // continuously fills the terminal.
+                for _ in 0..16 {
                     let n = unsafe {
                         libc::read(
                             async_master.as_raw_fd(),
@@ -877,7 +906,7 @@ impl PtyTool {
                 .await
                 .ok()
                 .and_then(Result::ok);
-            if status.is_some() && !session_bg.killed.load(Ordering::SeqCst) {
+            if status.is_some() {
                 pg_guard.disarm();
             } else {
                 pg_guard.kill_now();

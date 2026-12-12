@@ -1856,7 +1856,16 @@ async fn v04_pty_kill_reaps_job_controlled_foreground_child_and_preserves_split_
         )
         .await?;
     let sid = spawned["session_id"].as_str().unwrap().to_owned();
-    let pid_file = ws_root.join("fg_job_child.pid");
+    // Bubblewrap gives the child a separate PID namespace. Use an inherited
+    // pipe to observe the real child's lifetime without interpreting its PID.
+    use std::io::{ErrorKind, Read};
+    use std::os::unix::fs::OpenOptionsExt;
+    let fifo = ws_root.join("fg_job.pipe");
+    assert!(Command::new("mkfifo").arg(&fifo).status()?.success());
+    let mut reader = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(fifo)?;
     pty.call(
         &mut ctx,
         PtyToolArgs {
@@ -1864,7 +1873,7 @@ async fn v04_pty_kill_reaps_job_controlled_foreground_child_and_preserves_split_
             session_id: Some(sid.clone()),
             command: None,
             cwd: None,
-            input: Some("sh -c 'echo $$ > fg_job_child.pid; exec sleep 60'\n".into()),
+            input: Some("sh -c 'printf R; exec sleep 60' > fg_job.pipe\n".into()),
             key: None,
             rows: None,
             cols: None,
@@ -1873,12 +1882,24 @@ async fn v04_pty_kill_reaps_job_controlled_foreground_child_and_preserves_split_
         },
     )
     .await?;
-    let fg_pid: i32 = fs::read_to_string(&pid_file)?.trim().parse()?;
-    assert!(fg_pid > 1);
+    let mut byte = [0u8];
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match reader.read(&mut byte) {
+                Ok(1) => break,
+                Ok(_) => {}
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                Err(e) => panic!("reading child readiness: {e}"),
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("foreground child did not start");
+    assert_eq!(byte[0], b'R');
     assert_eq!(
-        unsafe { libc::kill(fg_pid, 0) },
-        0,
-        "foreground job-controlled child should be running before kill"
+        reader.read(&mut byte).unwrap_err().kind(),
+        ErrorKind::WouldBlock
     );
 
     pty.call(
@@ -1898,23 +1919,18 @@ async fn v04_pty_kill_reaps_job_controlled_foreground_child_and_preserves_split_
     )
     .await?;
 
-    let mut child_dead = false;
-    for _ in 0..25 {
-        if unsafe { libc::kill(fg_pid, 0) } != 0 {
-            child_dead = true;
-            break;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match reader.read(&mut byte) {
+                Ok(0) => break,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                other => panic!("unexpected child pipe read: {other:?}"),
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    if !child_dead {
-        unsafe {
-            libc::kill(fg_pid, libc::SIGKILL);
-        }
-    }
-    assert!(
-        child_dead,
-        "pty(action=\"kill\") leaked orphaned job-controlled foreground child PID {fg_pid}!"
-    );
+    })
+    .await
+    .expect("foreground child still holds the pipe after pty kill");
 
     // 2) Split 3-byte UTF-8 CJK scalar (`"中"` = `\xe4\xb8\xad`) when `valid_up_to() == 0`!
     let utf8_sess = pty
@@ -3663,5 +3679,28 @@ async fn v04_acp_relative_symlink_and_prompts_dir_guard_plus_telegram_empty_bubb
     assert_eq!(payloads[0]["text"], "第一条有效消息");
     assert_eq!(payloads[1]["text"], "第二条有效消息");
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn v04_pty_idle_timeout_does_not_need_another_tool_call() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let cfg = base_v04_config(&tmp, "http://127.0.0.1:9");
+    let pty = PtyTool {
+        manager: Arc::new(PtyManager::new(1, Duration::from_secs(5))),
+        policy: Arc::new(WorkspacePolicy::background(&cfg)),
+        store: None,
+        session_scope: "telegram:idle".into(),
+    };
+    let result = pty
+        .call(
+            &mut ToolContext::new(),
+            serde_json::from_value(json!({
+                "action":"spawn", "command":"exec sleep 60", "wait_ms":9000
+            }))?,
+        )
+        .await?;
+    assert_eq!(result["running"], false, "{result}");
+    assert_eq!(result["exit_code"], -1);
     Ok(())
 }
