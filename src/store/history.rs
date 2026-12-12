@@ -14,6 +14,7 @@ pub(crate) struct HistoryMessage {
     rowid: i64,
     pub role: String,
     pub text: String,
+    pub created_at_ms: i64,
 }
 
 pub(crate) struct CompactionBatch {
@@ -59,7 +60,7 @@ impl Store {
             .map_or(i64::MIN, |summary| summary.through_rowid);
         let budget = limit.saturating_sub(usize::from(summary.is_some())).max(1);
         let mut newest = conn.prepare(
-            "SELECT rowid, role, content_json FROM chat_messages
+            "SELECT rowid, role, content_json, created_at_ms FROM chat_messages
              WHERE session_key=?1 AND rowid>?2 AND role IN ('user', 'assistant', 'background_summary')
              ORDER BY rowid DESC LIMIT ?3",
         )?;
@@ -75,6 +76,7 @@ impl Store {
                         rowid: row.get(0)?,
                         role: row.get(1)?,
                         text: model_chat_message_text(row.get(2)?),
+                        created_at_ms: row.get(3)?,
                     })
                 },
             )?

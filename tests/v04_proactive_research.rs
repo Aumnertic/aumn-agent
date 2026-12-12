@@ -91,6 +91,14 @@ async fn daytime_proactive_research_do_first_and_paired_chat_delivery_without_de
 
                     // 1) Independent `[models.research]` (`gemini-research-pro:generateContent`)
                     if model_action.starts_with("gemini-research-pro") {
+                        assert!(sys.starts_with(include_str!("../config/prompts/proactive_research.md")));
+                        assert!(sys.contains("先比较本届两项赛事"));
+                        assert!(sys.contains("跑步偏好仅供研究参考"));
+                        assert!(sys.contains("雨天有合适时段再提醒"));
+                        assert!(!sys.contains("仅前台可见的记忆"));
+                        let tools = body["tools"][0]["functionDeclarations"].as_array().unwrap();
+                        assert!(tools.iter().any(|t| t["name"] == "cal"));
+                        assert!(!sys.contains("cal_proactive"));
                         let step = r_calls.fetch_add(1, Ordering::SeqCst);
                         if step == 0 {
                             // Do-First: write deliverable checklist into workspace `artifacts/`!
@@ -135,13 +143,29 @@ async fn daytime_proactive_research_do_first_and_paired_chat_delivery_without_de
 
                     // 2) MainAgent Proactivity Delivery Gate (`notify` / `defer` / `skip`)
                     if sys.contains("MainAgent Proactivity Delivery Gate") {
-                        assert!(contents.contains("mcm_signup_checklist.md"));
-                        let decision = json!({
-                            "decision": "notify",
-                            "reason": "发现美赛报名新截止时间且已提前准备好清单草稿",
-                            "message": "刚看到竞赛群发了**美赛校内选拔通知**（周五 20:00 截止），我已经先帮你在 `artifacts/mcm_signup_checklist.md` 拟好了报名材料清单，你要不要确认一下队友名单？"
-                        })
-                        .to_string();
+                        assert!(contents.contains("报告生成时间") && contents.contains("当前时刻"));
+                        assert!(sys.contains("先比较本届两项赛事"));
+                        assert!(sys.contains("雨天有合适时段再提醒"));
+                        assert!(sys.contains("next_briefing") && !sys.contains("{{SOUL}}"));
+                        assert!(!sys.contains("跑步偏好仅供研究参考"));
+                        assert!(!sys.contains("仅前台可见的记忆"));
+                        assert!(!sys.contains("dispatch_subagent"));
+                        assert!(body.get("tools").is_none_or(Value::is_null));
+                        let decision = if contents.contains("今天跑步的窗口已经过去") {
+                            json!({"decision":"skip","reason":"时段已过"})
+                        } else if contents.contains("同一个项目参赛的限制") {
+                            json!({
+                                "decision":"defer", "reason":"下个月才开放报名",
+                                "defer_minutes":480, "defer_condition":"next_briefing"
+                            })
+                        } else {
+                            assert!(contents.contains("mcm_signup_checklist.md"));
+                            json!({
+                                "decision": "notify",
+                                "reason": "发现美赛报名新截止时间且已提前准备好清单草稿",
+                                "message": "刚看到竞赛群发了**美赛校内选拔通知**（周五 20:00 截止），我已经先帮你在 `artifacts/mcm_signup_checklist.md` 拟好了报名材料清单，你要不要确认一下队友名单？"
+                            })
+                        }.to_string();
                         return Json(json!({
                             "candidates": [{
                                 "content": { "role": "model", "parts": [{ "text": decision }] },
@@ -171,6 +195,15 @@ async fn daytime_proactive_research_do_first_and_paired_chat_delivery_without_de
         ..Default::default()
     };
     cfg.memory.repo_path = tmp.path().join("memory");
+    std::fs::create_dir(&cfg.memory.repo_path)?;
+    for (name, text) in [
+        ("ALIGNMENT.md", "先比较本届两项赛事"),
+        ("PROACTIVITY.md", "雨天有合适时段再提醒"),
+        ("USER_CONTEXT.md", "跑步偏好仅供研究参考"),
+        ("MEMORY.md", "仅前台可见的记忆"),
+    ] {
+        std::fs::write(cfg.memory.repo_path.join(name), text)?;
+    }
     cfg.hooks.state_dir = tmp.path().join("hooks");
     cfg.skills.dir = tmp.path().join("skills");
     cfg.workspace.allowed_roots = vec![workspace_dir.clone()];
@@ -337,9 +370,56 @@ async fn daytime_proactive_research_do_first_and_paired_chat_delivery_without_de
         0
     );
     let artifact_path = workspace_dir.join("artifacts/mcm_signup_checklist.md");
-    assert!(artifact_path.exists(), "Do-First artifact must exist on disk");
+    assert!(
+        artifact_path.exists(),
+        "Do-First artifact must exist on disk"
+    );
+
+    // Replay the two non-notify decisions through the same tool-free selector.
+    for (id, result, status) in [
+        ("weather", "今天跑步的窗口已经过去", "skipped"),
+        (
+            "rules",
+            "两份规则对同一个项目参赛的限制不同，下个月才开放报名",
+            "deferred",
+        ),
+    ] {
+        let now = now_ms();
+        store.submit_proactivity_report(
+            &aumn_agent::store::NewProactivityReport {
+                report_id: id.into(),
+                source_kind: "proactive_research".into(),
+                trigger_kind: "heartbeat".into(),
+                tracked_item_id: None,
+                goal_id: None,
+                title: id.into(),
+                report_markdown: result.into(),
+                artifacts_json: "[]".into(),
+                proposals_json: "[]".into(),
+                appended_updates: 0,
+                urgent: false,
+                target_channel: Some("telegram".into()),
+                target_chat_id: Some("888001".into()),
+            },
+            true,
+            now,
+        )?;
+        while dispatcher
+            .process_one_due_for_test(now + 5_000, false)
+            .await?
+        {}
+        let report = store.get_proactivity_report(id)?.unwrap();
+        assert_eq!(report.delivery_status, status);
+        if id == "rules" {
+            assert_eq!(report.defer_condition.as_deref(), Some("next_briefing"));
+        }
+    }
     let sent = tg_sent.lock().unwrap();
-    assert_eq!(sent.len(), 1, "expected proactive Telegram message, got: {sent:?}");
+    assert_eq!(
+        sent.len(),
+        1,
+        "expected proactive Telegram message, got: {sent:?}"
+    );
     assert_eq!(sent[0]["chat_id"], "888001");
     assert_eq!(sent[0]["parse_mode"], "HTML");
     assert!(

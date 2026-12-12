@@ -179,6 +179,7 @@ pub(crate) struct BriefingReport {
     id: String,
     pub title: String,
     pub markdown: String,
+    pub created_at_ms: i64,
     updated_at_ms: i64,
 }
 
@@ -1076,7 +1077,7 @@ impl Store {
                 WHERE r.delivery_status = 'deferred' AND r.defer_condition = 'next_briefing'
                   AND j.enabled = 1 AND j.status = 'active' AND j.version = r.job_version
              )
-             SELECT scheduled, id, title, report_markdown, updated_at_ms FROM candidates AS c
+             SELECT scheduled, id, title, report_markdown, updated_at_ms, created_at_ms FROM candidates AS c
              WHERE (target_channel IS NULL OR target_channel = 'telegram')
                AND (target_chat_id IS NULL OR target_chat_id = ?1)
                AND (tracked_item_id IS NULL OR (
@@ -1092,6 +1093,7 @@ impl Store {
                 title: r.get(2)?,
                 markdown: r.get(3)?,
                 updated_at_ms: r.get(4)?,
+                created_at_ms: r.get(5)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)

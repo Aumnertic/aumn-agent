@@ -265,7 +265,8 @@ impl Tool for TrackingTool {
     fn description(&self) -> String {
         "Create, update (`create_entry`), query (`list`/`get`), bind background checks (`bind_check`), \
          or close (`set_status`) cross-session tracked items (`tracked_items` & `tracked_item_updates`). \
-         Check existing items with `list`/`search` before creating a duplicate."
+         For an undecided plan, track the concrete open question and state what is unconfirmed in `current_state`. \
+         Creation may start automatic follow-up. Check existing items with `list`/`search` first."
             .to_string()
     }
 

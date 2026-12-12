@@ -42,8 +42,6 @@ use self::acp_coder::AcpCoderRunner;
 use self::providers::ModelRegistry;
 use self::spec::SpecEnricher;
 
-const DEFAULT_WORKER_PROMPT: &str = include_str!("../../config/prompts/worker_calendar.md");
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredSubagentCompletion {
     pub task_id: String,
@@ -937,9 +935,7 @@ impl SubagentRuntime {
         cancel: &CancellationToken,
     ) -> Result<rig_agent::Agent> {
         let model = self.models.worker_model()?;
-        let mut preamble = self
-            .cfg
-            .read_prompt("worker_calendar.md", DEFAULT_WORKER_PROMPT);
+        let mut preamble = self.cfg.role_prompt("worker_calendar.md");
         self.skills
             .append_catalog(&mut preamble, "assistant_worker");
         let max_turns = self.cfg.models.worker.max_tool_turns.max(2);

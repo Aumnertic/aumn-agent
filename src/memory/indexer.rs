@@ -168,7 +168,7 @@ impl SearchScope {
             Self::Daily => path.starts_with("memory/"),
             Self::People => path.starts_with("people/"),
             Self::Projects => path.starts_with("projects/"),
-            Self::Core => matches!(path, "MEMORY.md" | "USER_CONTEXT.md"),
+            Self::Core => super::CORE_FILES.iter().any(|(name, _)| *name == path),
         }
     }
 }

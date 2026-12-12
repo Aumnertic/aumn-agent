@@ -22,7 +22,6 @@ use super::indexer::parse_daily_date;
 use super::markdown::{HeadingScanner, append_block, section_body, section_range};
 use super::{MemoryRepo, MemorySystem};
 
-const PROMPT: &str = include_str!("../../config/prompts/memory_archivist.md");
 const UNVERIFIED: &str = "[待核实/群聊线索]";
 const PENDING_HEADING: &str = "待核实线索（群聊提取）";
 
@@ -53,6 +52,10 @@ pub enum CoreDocTarget {
     Memory,
     #[serde(rename = "USER_CONTEXT.md")]
     UserContext,
+    #[serde(rename = "ALIGNMENT.md")]
+    Alignment,
+    #[serde(rename = "PROACTIVITY.md")]
+    Proactivity,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -268,6 +271,8 @@ impl<'a> WriteGate<'a> {
                 let path = match target {
                     CoreDocTarget::Memory => "MEMORY.md",
                     CoreDocTarget::UserContext => "USER_CONTEXT.md",
+                    CoreDocTarget::Alignment => "ALIGNMENT.md",
+                    CoreDocTarget::Proactivity => "PROACTIVITY.md",
                 };
                 let seen_docs = self.seen_docs;
                 let doc = self.edit_file(files, path)?;
@@ -858,7 +863,7 @@ impl MemoryArchivist {
     }
 
     async fn plan(&self, batch: &ArchiveBatch) -> Result<ArchivistPlan> {
-        let preamble = self.cfg.read_prompt("memory_archivist.md", PROMPT);
+        let preamble = self.cfg.role_prompt("memory_archivist.md");
         let agent = AgentBuilder::new(self.models.worker_model()?)
             .name("memory_archivist")
             .preamble(preamble)
@@ -1024,7 +1029,7 @@ fn collect_archivist_snapshots(
     let mut entity_docs = BTreeMap::new();
     let mut seen_docs = BTreeMap::new();
 
-    for core_name in ["USER_CONTEXT.md", "MEMORY.md"] {
+    for (core_name, _) in super::CORE_FILES {
         if let Ok(path) = repo.markdown_path(Path::new(core_name), true)
             && let Ok(raw) = fs::read_to_string(&path)
         {

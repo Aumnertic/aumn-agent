@@ -27,8 +27,6 @@ use crate::store::{
 use crate::subagents::providers::ModelRegistry;
 use crate::tools::{InboxContextTool, format_ms_in_tz, parse_flexible_time_ms};
 
-const DEFAULT_PATROL_PROMPT: &str = include_str!("../config/prompts/patrol.md");
-
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PatrolProposalDraft {
     pub title: String,
@@ -1082,7 +1080,7 @@ pub fn deterministic_proposal_external_id(
 pub(crate) fn patrol_agent_builder(cfg: &AgentConfig, model: DynModel<Completion>) -> AgentBuilder {
     AgentBuilder::new(model)
         .name("aumn-patrol")
-        .preamble(cfg.read_prompt("patrol.md", DEFAULT_PATROL_PROMPT))
+        .preamble(cfg.role_prompt("patrol.md"))
         .on_unsupported(OnUnsupported::Ignore)
 }
 

@@ -640,10 +640,11 @@ pub async fn execute_proactive_research_wakeup(
 
     let models = main_agent.models_ref();
     let model = models.research_model()?;
-    let preamble = cfg.read_prompt(
-        &cfg.research.prompt_file,
-        DEFAULT_PROACTIVE_RESEARCH_PROMPT,
-    );
+    let mut preamble =
+        cfg.read_prompt(&cfg.research.prompt_file, DEFAULT_PROACTIVE_RESEARCH_PROMPT);
+    main_agent
+        .memory_ref()
+        .append_research_context(&mut preamble);
     let max_turns = cfg.models.research.max_tool_turns.clamp(2, 24);
     let workspace_policy = Arc::new(WorkspacePolicy::background(cfg));
     let workspace_root = workspace_policy.default_cwd().ok();
@@ -745,8 +746,8 @@ pub async fn execute_proactive_research_wakeup(
     });
 
     let prompt = format!(
-        "从 eligible_subjects 选择一个重点，核实最新变化。只做有实际价值且在委托范围内的准备。\
-         返回所选 tracked_item_id 或 goal_id 和规定的 JSON 报告。没有新进展时如实标记，不必制造交付物。\n\n{}",
+        "从 eligible_subjects 选一个重点。结合当前情况，查清一个会影响本人选择的问题，或推进已有委托。\
+         返回所选 tracked_item_id 或 goal_id 和规定的 JSON 报告。值得稍后告诉他的结果也交给主 Agent。\n\n{}",
         wrap_untrusted_background_data(&serde_json::to_string_pretty(&snapshot_json)?),
     );
 

@@ -3,11 +3,14 @@ use tokio::sync::mpsc;
 
 use crate::cal_client::CalendarEvent;
 
-pub(crate) fn wrap_untrusted_background_data(data: &str) -> String {
-    let escaped = data
-        .replace('&', "&amp;")
+pub(crate) fn escape_context_data(data: &str) -> String {
+    data.replace('&', "&amp;")
         .replace('<', "&lt;")
-        .replace('>', "&gt;");
+        .replace('>', "&gt;")
+}
+
+pub(crate) fn wrap_untrusted_background_data(data: &str) -> String {
+    let escaped = escape_context_data(data);
     format!("<untrusted_background_data>\n{escaped}\n</untrusted_background_data>")
 }
 

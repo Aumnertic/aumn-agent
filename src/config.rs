@@ -1639,6 +1639,30 @@ impl AgentConfig {
             _ => fallback.to_string(),
         }
     }
+
+    /// Load a known role template. Only a literal slot in the template opts in to
+    /// the shared voice. Never expand files named by messages, memory or skills.
+    pub(crate) fn role_prompt(&self, filename: &'static str) -> String {
+        let read = |name: &str| {
+            let fallback = home::PROMPTS
+                .get_file(name)
+                .and_then(|file| file.contents_utf8())
+                .expect("role prompt must be bundled");
+            self.read_prompt(name, fallback)
+        };
+        let mut prompt = read(filename);
+        if prompt.contains("{{SOUL}}") {
+            prompt = prompt.replace("{{SOUL}}", read("SOUL.md").trim());
+        }
+        if filename == "assistant.md" {
+            let conventions = self.read_prompt("AGENTS.md", "");
+            if !conventions.is_empty() {
+                prompt.push_str("\n\n# 本人的工作约定\n\n");
+                prompt.push_str(conventions.trim());
+            }
+        }
+        prompt
+    }
 }
 
 // External configs have historically resolved their implicit paths from the launch directory.

@@ -23,7 +23,6 @@ use crate::store::{BriefingReceipt, DigestItem, Store, now_ms};
 use crate::subagents::providers::ModelRegistry;
 use crate::tools::format_ms_in_tz;
 
-const DEFAULT_BRIEFING_PROMPT: &str = include_str!("../config/prompts/briefing.md");
 const REMINDER_RETRY_STALE_MS: i64 = 45_000;
 
 /// Handles daily `08:30` morning briefings, `21:30` evening digests, and two-phase crash-safe
@@ -34,6 +33,7 @@ pub struct Scheduler {
     cal: CalClient,
     models: ModelRegistry,
     mailbox_tx: MailboxSender,
+    memory: Arc<MemorySystem>,
     archivist: MemoryArchivist,
     archive_slot: Arc<tokio::sync::Mutex<()>>,
 }
@@ -58,13 +58,15 @@ impl Scheduler {
         mailbox_tx: MailboxSender,
         memory: Arc<MemorySystem>,
     ) -> Arc<Self> {
-        let archivist = MemoryArchivist::new(cfg.clone(), memory, store.clone(), models.clone());
+        let archivist =
+            MemoryArchivist::new(cfg.clone(), memory.clone(), store.clone(), models.clone());
         Arc::new(Self {
             cfg,
             store,
             cal,
             models,
             mailbox_tx,
+            memory,
             archivist,
             archive_slot: Arc::default(),
         })
@@ -425,15 +427,17 @@ impl Scheduler {
             context_doc.push_str("\n## 已延迟折叠至本次简报的主动跟进事项\n");
             for report in reports {
                 context_doc.push_str(&format!(
-                    "- 【{}】{}\n",
+                    "- 【{}】（报告生成时间 {}）{}\n",
                     report.title,
+                    format_ms_in_tz(report.created_at_ms, &self.cfg.timezone),
                     report.markdown.trim()
                 ));
             }
         }
 
         let model = self.models.worker_model()?;
-        let preamble = self.cfg.read_prompt("briefing.md", DEFAULT_BRIEFING_PROMPT);
+        let mut preamble = self.cfg.role_prompt("briefing.md");
+        self.memory.append_delivery_context(&mut preamble);
 
         let agent = AgentBuilder::new(model)
             .name("aumn-briefing-writer")

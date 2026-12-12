@@ -115,16 +115,11 @@ impl WorkspacePolicy {
             private_paths.push(PathBuf::from(dir).join("auth.json"));
         }
         // Protect aliases of hot-loaded prompts as well as their configured directory.
-        for prompt in [
-            "assistant.md",
-            "briefing.md",
-            "memory_archivist.md",
-            "patrol.md",
-            "proactive_research.md",
-            "worker_calendar.md",
-        ] {
-            private_paths.push(expand_tilde(&cfg.prompts_dir).join(prompt));
+        let prompts_dir = expand_tilde(&cfg.prompts_dir);
+        for prompt in crate::config::home::PROMPTS.files() {
+            private_paths.push(prompts_dir.join(prompt.path()));
         }
+        private_paths.push(prompts_dir.join("AGENTS.md"));
         let custom_research_prompt = cfg.research.prompt_file.trim();
         if !custom_research_prompt.is_empty() {
             private_paths.push(expand_tilde(&cfg.prompts_dir).join(custom_research_prompt));

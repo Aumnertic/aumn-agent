@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 
 use super::{AgentConfig, McpConfig, expand_tilde, read_settings};
 
-const PROMPTS: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/config/prompts");
+pub(crate) const PROMPTS: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/config/prompts");
 const SKILLS: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/skills");
 const BUNDLED_PROMPTS_MANIFEST: &str = ".bundled-manifest.json";
 const LEGACY_BUNDLED_PROMPTS: &[(&str, &[&str])] = &[
@@ -24,6 +24,7 @@ const LEGACY_BUNDLED_PROMPTS: &[(&str, &[&str])] = &[
             "84cd39a5eff9f6ce67fe957cb1cf58e0d84c7317343023244937e2546d5b9b1d",
             "b75529fc69f8333c55bace60dbb7264b9ef747400d8458ce99b58e9c77c0a015",
             "18fa5fa96e74181b231b37a6eb87d0174fb9db5c59a95d1e8075e3958460ac22",
+            "7eefbb15ce72d6be6ee3360e3e6b43c563aed0ad0cdf24992e9ca32fcf1e9cdf",
         ],
     ),
     (
@@ -31,28 +32,37 @@ const LEGACY_BUNDLED_PROMPTS: &[(&str, &[&str])] = &[
         &[
             "3fcc71b07bb1cc88ef0c757506d6c8620b5ec16dd1c67bc598d94f7f665e3809",
             "f8d8a45761590c00d60352425e9a7b00d4203f0078d38ef96a3a1da378535019",
+            "44c60d7c2b8bd4019d1b8ede0d960829411f287b717ffd28eac71305ea4b72cf",
         ],
     ),
     (
         "memory_archivist.md",
-        &["d3f76a882560a2faf2f9032c6281eb89c9237e01a313dfaa4a0b450a617cbb7f"],
+        &[
+            "d3f76a882560a2faf2f9032c6281eb89c9237e01a313dfaa4a0b450a617cbb7f",
+            "30468191cc3d28a84fb9ca5e1fd12b083fb24dd47c54f96fb06cfcb289ed96e2",
+        ],
     ),
     (
         "patrol.md",
         &[
             "784b79593d2dc90e53b02c7e6af172dfa2a106dbe8a7bd157869b182a4351215",
             "ea86694f38b8eb97604e08e64e3c7b260da99b74c073dd7c3e3f7a7833267ecc",
+            "09b73674af4c2a00b9b7f498d55fea6853586e0d38185917c210d34cf7236074",
         ],
     ),
     (
         "proactive_research.md",
-        &["b1f87fe811b515123b958a0f77d8fcf248f158f7c26e1c8d9fb6bb6c16694f81"],
+        &[
+            "b1f87fe811b515123b958a0f77d8fcf248f158f7c26e1c8d9fb6bb6c16694f81",
+            "95e3b0d69ba960287a770575cb11f64760d333b2ea6259625a0fcba3f1e9a25f",
+        ],
     ),
     (
         "worker_calendar.md",
         &[
             "7d87c93261860d6580630aad07ac0cc436f2d40af3875935cc9f6d2baaa7e8c5",
             "d304511d18ba8257b1891c97f2c9a350ca18d3959b92e2e646caa97df2d6239d",
+            "85376135ea0bd1f243a7c031fde191c85a9a2d972c453770183948ad92676df6",
         ],
     ),
 ];
@@ -371,4 +381,48 @@ pub fn read_secrets() -> Result<Vec<(String, String)>> {
         .map_err(|_| anyhow::anyhow!("invalid environment file {}", path.display()))?;
     SECRET_ENV_KEYS.get_or_init(|| vars.iter().map(|(key, _)| key.clone()).collect());
     Ok(vars)
+}
+
+#[cfg(test)]
+mod prompt_tests {
+    use super::*;
+
+    #[test]
+    fn new_roles_are_seeded_and_persona_is_an_explicit_nonrecursive_slot() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cfg = AgentConfig {
+            prompts_dir: dir.path().to_owned(),
+            ..Default::default()
+        };
+        sync_bundled_prompts(dir.path())?;
+        for file in PROMPTS.files() {
+            assert_eq!(fs::read(dir.path().join(file.path()))?, file.contents());
+        }
+
+        fs::write(dir.path().join("SOUL.md"), "私人语气 {{SOUL}}")?;
+        fs::write(dir.path().join("assistant.md"), "原有完整人设")?;
+        fs::write(dir.path().join("AGENTS.md"), "工作约定")?;
+        sync_bundled_prompts(dir.path())?;
+        let main = cfg.role_prompt("assistant.md");
+        assert!(main.contains("原有完整人设") && main.contains("工作约定"));
+        assert!(!main.contains("私人语气"));
+        for name in [
+            "briefing.md",
+            "background_report.md",
+            "proactive_delivery.md",
+            "schedule_delivery.md",
+            "cron.md",
+        ] {
+            let prompt = cfg.role_prompt(name);
+            assert_eq!(prompt.matches("私人语气 {{SOUL}}").count(), 1);
+            assert!(!prompt.contains("工作约定"));
+        }
+
+        fs::write(dir.path().join("SOUL.md"), "\n")?;
+        fs::write(dir.path().join("assistant.md"), "")?;
+        let fallback = cfg.role_prompt("assistant.md");
+        assert!(fallback.contains(include_str!("../../config/prompts/SOUL.md").trim()));
+        assert!(!fallback.contains("{{SOUL}}"));
+        Ok(())
+    }
 }

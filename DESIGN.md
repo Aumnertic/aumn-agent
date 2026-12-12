@@ -32,11 +32,12 @@
 ├── DESIGN.md                    # 本设计文档
 ├── PLAN.md                      # Agent 独立落地计划
 ├── config/
-│   └── prompts/                 # 100% 白盒可热改提示词（零框架私货，改完下一轮即生效）
-│       ├── assistant.md         # 前台主脑（Gemini）自然人设与 Spec 扩写派单守则
-│       ├── patrol.md            # 后台巡检员（GPT）心跳攒批与破窗研判规范
-│       ├── worker_calendar.md   # 排期与群记录深挖子代理提示词
-│       └── briefing.md          # 早晚日程与消息简报板式
+│   └── prompts/                 # 角色提示词与共享人格，装配规则见 §4.6
+│       ├── SOUL.md              # 对用户说话的共同语气和相处方式
+│       ├── assistant.md         # 主对话、技能、行动范围和协作
+│       ├── proactive_research.md # 后台寻找并核实开放问题
+│       ├── proactive_delivery.md # 主动联系时机和消息正文
+│       └── …                    # 其他角色各自的任务与输出格式
 ├── migrations/
 │   └── 0001_init.sql            # agent.db 初始化 Schema
 └── src/
@@ -174,6 +175,24 @@ reasoning_effort = "high"
 会话历史（以双换行归并保存清爽正文）、入站完成状态和待发回复在同一事务落盘。每条气泡（及超长分段）确认送达后，发件队列通过 `mark_outbox_text_part` 记录进度，故障或重启恢复时从首条未确认的消息断点续发。对于无投递幂等键的通道接口（如 Telegram `sendMessage`），若服务端已接收但响应在本地落盘前丢失，恢复时可能重发该条未确认片段。
 
 ---
+
+### 4.6 人格、任务和个人背景
+
+每次构建请求时从 `prompts_dir` 读取角色模板。标准目录是 `~/.aumn/agent/prompts/`，缺失或空白的模板回退到二进制内置版本。模板中的 `{{SOUL}}` 会就地展开一次，只有写了该标记的模板才引入 [SOUL.md](config/prompts/SOUL.md)。主对话还会读取同目录下可选的 `AGENTS.md`，只在这里放本人维护的工作约定。标准配置启动时升级未改动的内置文件，手改模板保留。已有自定义 `assistant.md` 可手动加上标记使用共享人格。
+
+| 角色 | 模板 | 默认直接注入的个人背景 |
+|---|---|---|
+| 主对话 | `assistant.md` | 主动联系偏好、近期重心、个人背景、长期索引。另有技能目录、会话摘要和相关跟踪项 |
+| 主动研究 | `proactive_research.md` 或 `research.prompt_file` | 偏好、重心、个人背景。另有当轮可研究事项、待办、日程和收件箱线索 |
+| 跟踪与定时核查 | `tracking_worker.md`、`schedule_worker.md`、`cron.md` | 偏好和重心 |
+| 消息选发、汇报与简报 | `proactive_delivery.md`、`schedule_delivery.md`、`background_report.md`、`briefing.md` | 偏好和重心。选发还会对照目标会话近期摘录、报告生成时间和当前时间 |
+| 巡检、排期、记忆整理 | `patrol.md`、`worker_calendar.md`、`memory_archivist.md` | 各自的任务输入。排期按需查记忆，整理器比对原文和证据 |
+
+在 `memory.repo_path` 下，`PROACTIVITY.md` 保存用户明确表达的联系条件、频率与例外，`ALIGNMENT.md` 保存阶段目标、优先取舍与有效期限。两个文件都可缺省，整理器首次写入时需要用户消息 ID，通过原有写入校验。模型判断证据与正文是否相符，代码检查 ID 和替换前的快照。一次性拒绝、群聊线索和模型建议不能直接当作长期偏好。
+
+启动和记忆归档后刷新共享快照。`memory.enabled = false` 时不注入。四份记忆的注入总量受 `memory.preamble_max_bytes` 限制。两份新增文件各最多占四分之一，只取完整行，重要约定放在前面并每行写清适用范围。余量按顺序给 `USER_CONTEXT.md` 和 `MEMORY.md`。模板热加载和记忆快照刷新分别生效。
+
+以“寒假可能参加两个比赛”为例，已知赛事且规则尚待发布时，AA 可以用已有 `tracking` 记录“同一核心项目能否复用”，在 `current_state` 注明参赛未定。跟踪的对象是这个问题。创建前查重，遵守 `research.default_bind_tracking`，不因此自动创建参赛目标或报名。研究模型的 `worth_handoff` 表示有值得分享的结果，主 Agent 再决定现在说、稍后说或跳过。天气类建议要有可靠的地点、意愿和有效预报，超过时间窗就跳过。明确约定的提醒走独立的定时选发规则。模板不改变研究唤醒条件、工具可用性或调度预算。
 
 ## 5. `agent.db` 核心表结构
 

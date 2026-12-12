@@ -5,12 +5,14 @@ All notable changes to `aumn-agent` are documented in this file.
 ## [Unreleased]
 
 ### Added
+- 新增共享人格 `prompts/SOUL.md`、可选的前台工作约定 `prompts/AGENTS.md`，以及按角色注入的 `memory/ALIGNMENT.md` 和 `memory/PROACTIVITY.md`。两份新记忆沿用本人消息证据校验。
 - 新增 `aumn-agent deps check` 和 `deps install`。按已启用的功能检测依赖，支持 `--dry-run` 预览、校验后安装缺失的编码工具和安装后复查。显式添加 `--system` 可补齐系统包。
 - 编码子代理可同时启用 Codex 和 Agy，每个任务通过 `backend` 独立选择。支持交互会话、并行派单、配置面板多选和依赖预检。迁移 0019 记录任务使用的后端，旧记录保留为空。
 - 后台主动研究支持独立模型、冷却退避、每日预算、准备工作区草稿和预约复查。主动研究、跟踪复查与常规 Hook 报告经过主 Agent 选发，可延后并入简报。
 - 新增 SQLite 迁移 0017 和 0018。前者保存主动研究状态和候选报告，后者记录每次研究对应的时间线更新 ID。旧报告只保留原始计数，不推测历史更新归属。
 
 ### Changed
+- 主对话可主动发现并跟进尚未明确的具体问题，区分兴趣、意向与正式委托。后台研究、定时执行、选发和汇报分别使用独立模板。消息选发与简报结合报告生成时间判断内容是否仍然有效。
 - Codex 优先通过 `codex-acp` 维护同一会话，找不到适配器或显式留空 `codex_acp_bin` 时沿用 `exec`。Full Access 保留自动审查和私有路径保护，工作区常规文件操作可按次自动授权。
 - 主 Agent 优先加载与任务匹配的已有 Skill，区分提问、直接执行和多轮派单。统一简报、巡检、日程、跟踪、记忆整理和主动研究的证据要求及交接格式。保留用户编辑过的提示词。
 - 跟踪事项及时间线由 Agent 单向投影至 aumn-cal。前台和 MCP 调整自动审批范围，内置提示词增加主动代办规则。
