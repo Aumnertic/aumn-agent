@@ -489,6 +489,32 @@ fn mirror_cron_expr_for_job(job: &ScheduledJobRecord) -> Option<String> {
     }
 }
 
+fn scheduled_update_count(
+    tx: &rusqlite::Transaction<'_>,
+    occurrence_id: &str,
+    run_id: &str,
+) -> Result<i64> {
+    // Preserve counts for pre-v18 reports without guessing which rows they covered.
+    let legacy: Option<String> = tx
+        .query_row(
+            "DELETE FROM runtime_kv WHERE key = ?1 RETURNING value_json",
+            [format!("sched_track_meta:{occurrence_id}")],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(raw) = legacy
+        && let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw)
+        && let Some(count) = value["appended_updates"].as_i64()
+    {
+        return Ok(count);
+    }
+    Ok(tx.query_row(
+        "SELECT COUNT(*) FROM tracking_research_updates WHERE run_id = ?1",
+        [run_id],
+        |r| r.get(0),
+    )?)
+}
+
 fn cancel_queued_occurrences_in_tx(
     tx: &rusqlite::Transaction<'_>,
     job_id: &str,
@@ -552,7 +578,14 @@ impl Store {
 
         let mut recomputed = 0usize;
         for job in jobs {
-            cancel_queued_occurrences_in_tx(&tx, &job.job_id, "cancelled", None, now)?;
+            // A dispatched one-shot owns its original instant. Recomputing it
+            // would either discard it or create a second reminder after travel.
+            if job.schedule_kind == "once" && job.next_planned_at_ms.is_none() {
+                continue;
+            }
+            if job.schedule_kind != "once" {
+                cancel_queued_occurrences_in_tx(&tx, &job.job_id, "cancelled", None, now)?;
+            }
             let next_slot = compute_job_slot(&job, clean, now, now)?;
             tx.execute(
                 "UPDATE scheduled_jobs
@@ -809,6 +842,30 @@ impl Store {
 
         let resolved_tz = resolve_timezone_in_conn(&tx, &current.timezone_ref, default_tz)?;
         cancel_queued_occurrences_in_tx(&tx, job_id, "cancelled", None, now)?;
+        // Invalidate in-flight work and pending selections in the same transaction
+        // as the version change, including selectors currently awaiting a model.
+        tx.execute(
+            "UPDATE job_worker_reports
+             SET delivery_status = 'aborted', decision = 'skip',
+                 decision_reason = 'job edited or paused', defer_until_ms = NULL,
+                 defer_condition = NULL, decided_at_ms = ?2, updated_at_ms = ?2
+             WHERE job_id = ?1 AND delivery_status IN ('pending_selection', 'deferred')",
+            params![job_id, now],
+        )?;
+        tx.execute(
+            "UPDATE job_occurrences
+             SET status = 'cancelled', claim_token = NULL, claim_until_ms = 0, updated_at_ms = ?2
+             WHERE job_id = ?1 AND status IN ('running', 'report_ready')",
+            params![job_id, now],
+        )?;
+        tx.execute(
+            "UPDATE wakeup_events SET status = 'done', updated_at_ms = ?2
+             WHERE status = 'pending' AND event_id IN (
+                 SELECT ?3 || occurrence_id FROM job_occurrences
+                 WHERE job_id = ?1 AND status = 'cancelled'
+             )",
+            params![job_id, now, JOB_DELIVERY_EVENT_PREFIX],
+        )?;
         let slot = if current.enabled && current.status == "active" {
             let computed = compute_job_slot(&current, &resolved_tz, now, now)?;
             if current.schedule_kind == "once" {
@@ -952,8 +1009,8 @@ impl Store {
             )?;
             tx.execute(
                 "UPDATE job_occurrences
-                 SET status = 'cancelled', updated_at_ms = ?2
-                 WHERE job_id = ?1 AND status = 'report_ready'",
+                 SET status = 'cancelled', claim_token = NULL, claim_until_ms = 0, updated_at_ms = ?2
+                 WHERE job_id = ?1 AND status IN ('running', 'report_ready')",
                 params![job_id, now],
             )?;
             tx.execute(
@@ -1594,7 +1651,9 @@ impl Store {
         };
 
         for (occ_id, job_id, defer_until, deliver_not_before, ch, cid) in pending_reports {
-            let avail = defer_until.unwrap_or(deliver_not_before);
+            let avail = defer_until
+                .unwrap_or(deliver_not_before)
+                .max(deliver_not_before);
             let deliv_ev_id = format!("{JOB_DELIVERY_EVENT_PREFIX}{occ_id}");
             let changed = tx.execute(
                 "INSERT INTO wakeup_events (
@@ -1608,7 +1667,8 @@ impl Store {
                     claim_until_ms = 0,
                     available_at_ms = excluded.available_at_ms,
                     updated_at_ms = excluded.updated_at_ms
-                WHERE wakeup_events.status != 'pending'",
+                WHERE wakeup_events.status != 'pending'
+                   OR wakeup_events.available_at_ms < excluded.available_at_ms",
                 params![
                     deliv_ev_id,
                     PRIORITY_WORKER_HANDOFF,
@@ -1677,6 +1737,17 @@ impl Store {
         };
         for (report_id, defer_until, urgent, ch, cid) in pending_proactivity {
             let avail = defer_until.unwrap_or(0);
+            // A hook uses the original handoff event to drive selection. Do
+            // not create a second selector when recovering that same event.
+            if let Some(run_id) = report_id.strip_prefix("hook_handoff_")
+                && tx.execute(
+                    "UPDATE wakeup_events SET available_at_ms = MAX(available_at_ms, ?2)
+                     WHERE event_id = ?1 AND status IN ('pending', 'processing')",
+                    params![format!("handoff:{run_id}"), avail],
+                )? > 0
+            {
+                continue;
+            }
             let deliv_ev_id = format!(
                 "{}{report_id}",
                 super::proactivity::PROACTIVITY_DELIVERY_EVENT_PREFIX
@@ -1698,7 +1769,8 @@ impl Store {
                     claim_until_ms = 0,
                     available_at_ms = excluded.available_at_ms,
                     updated_at_ms = excluded.updated_at_ms
-                WHERE wakeup_events.status != 'pending'",
+                WHERE wakeup_events.status != 'pending'
+                   OR wakeup_events.available_at_ms < excluded.available_at_ms",
                 params![
                     deliv_ev_id,
                     prio,
@@ -1837,7 +1909,7 @@ impl Store {
         let cap = max_retries.max(1);
         let mut conn = self.lock();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
+        let changed = tx.execute(
             "UPDATE job_occurrences
              SET status = CASE WHEN attempts >= ?4 THEN 'failed' ELSE 'queued' END,
                  claim_token = NULL,
@@ -1847,13 +1919,14 @@ impl Store {
              WHERE occurrence_id = ?1 AND claim_token = ?2 AND status = 'running'",
             params![occurrence_id, claim_token, error, cap, now],
         )?;
-        if let Some((job_id, status)) = tx
-            .query_row(
-                "SELECT job_id, status FROM job_occurrences WHERE occurrence_id = ?1",
-                [occurrence_id],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-            )
-            .optional()?
+        if changed > 0
+            && let Some((job_id, status)) = tx
+                .query_row(
+                    "SELECT job_id, status FROM job_occurrences WHERE occurrence_id = ?1",
+                    [occurrence_id],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                )
+                .optional()?
             && status == "failed"
         {
             tx.execute(
@@ -1861,8 +1934,9 @@ impl Store {
                  SET status = 'completed',
                      status_reason = 'worker failed after max retries',
                      updated_at_ms = ?2
-                 WHERE job_id = ?1 AND schedule_kind = 'once' AND status = 'active'",
-                params![job_id, now],
+                 WHERE job_id = ?1 AND schedule_kind = 'once' AND status = 'active'
+                   AND version = (SELECT job_version FROM job_occurrences WHERE occurrence_id = ?3)",
+                params![job_id, now, occurrence_id],
             )?;
         }
         tx.commit()?;
@@ -1891,6 +1965,9 @@ impl Store {
         else {
             return Ok(false);
         };
+        if occ.status == "cancelled" {
+            return Ok(false);
+        }
         if occ.status != "running" || occ.claim_token.as_deref() != Some(claim_token) {
             bail!("occurrence `{occurrence_id}` lease token lost or superseded before report commit");
         }
@@ -2121,6 +2198,28 @@ impl Store {
             return Ok(None);
         }
 
+        let current: bool = tx.query_row(
+            "SELECT EXISTS (
+                SELECT 1 FROM scheduled_jobs j
+                WHERE j.job_id = ?1 AND j.version = ?2 AND j.enabled = 1 AND j.status = 'active'
+                  AND j.tracked_item_id IS ?3
+                  AND NOT EXISTS (SELECT 1 FROM runtime_kv
+                                  WHERE key = 'cal_tracking_paused:' || j.tracked_item_id AND value_json = '1')
+             )",
+            params![report.job_id, report.job_version, tracked_item_for_run],
+            |r| r.get(0),
+        )?;
+        if !current {
+            Self::commit_scheduled_report_skip_in(
+                &tx,
+                occurrence_id,
+                "job or linked tracking item changed during selection",
+                true,
+                now,
+            )?;
+            tx.commit()?;
+            return Ok(None);
+        }
         insert_delivery(&tx, &outbox, true)?;
 
         if let Some(sess_key) = active_session_key.filter(|s| !s.is_empty()) {
@@ -2164,33 +2263,10 @@ impl Store {
             params![report.job_id, now],
         )?;
 
-        let meta_key = format!("sched_track_meta:{occurrence_id}");
-        let meta_raw: Option<String> = tx
-            .query_row(
-                "SELECT value_json FROM runtime_kv WHERE key = ?1",
-                [&meta_key],
-                |r| r.get(0),
-            )
-            .optional()?;
         if let Some(item_id) = tracked_item_for_run {
-            let appended = meta_raw
-                .as_deref()
-                .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
-                .and_then(|v| v.get("appended_updates").and_then(|n| n.as_u64()))
-                .unwrap_or(0) as i64;
-            if appended > 0 {
-                tx.execute(
-                    "UPDATE tracked_item_updates
-                     SET notified = 1
-                     WHERE update_id IN (
-                         SELECT update_id FROM tracked_item_updates
-                         WHERE item_id = ?1 AND notified = 0
-                         ORDER BY seq DESC LIMIT ?2
-                     )",
-                    params![item_id, appended],
-                )?;
-            }
             let run_id = format!("sched_track_{occurrence_id}");
+            let appended = scheduled_update_count(&tx, occurrence_id, &run_id)?;
+            Self::mark_research_updates_notified(&tx, &run_id, &item_id)?;
             let trig = format!("cron:{}", report.job_id);
             tx.execute(
                 "INSERT OR IGNORE INTO tracking_research_runs (
@@ -2208,7 +2284,6 @@ impl Store {
                     now,
                 ],
             )?;
-            tx.execute("DELETE FROM runtime_kv WHERE key = ?1", [&meta_key])?;
         }
 
         let outbox_ev = NewWakeupEvent::outbox_delivery(&delivery_id, Some(0));
@@ -2272,6 +2347,18 @@ impl Store {
     ) -> Result<()> {
         let mut conn = self.lock();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::commit_scheduled_report_skip_in(&tx, occurrence_id, reason, aborted, now)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(super) fn commit_scheduled_report_skip_in(
+        tx: &rusqlite::Transaction<'_>,
+        occurrence_id: &str,
+        reason: &str,
+        aborted: bool,
+        now: i64,
+    ) -> Result<()> {
         let Some(report) = tx
             .query_row(
                 &format!("SELECT {REPORT_COLS} FROM job_worker_reports WHERE occurrence_id = ?1"),
@@ -2324,21 +2411,9 @@ impl Store {
             )
             .optional()?
             .flatten();
-        let meta_key = format!("sched_track_meta:{occurrence_id}");
         if let Some(item_id) = linked_item {
-            let meta_raw: Option<String> = tx
-                .query_row(
-                    "SELECT value_json FROM runtime_kv WHERE key = ?1",
-                    [&meta_key],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            let appended = meta_raw
-                .as_deref()
-                .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
-                .and_then(|v| v.get("appended_updates").and_then(|n| n.as_u64()))
-                .unwrap_or(0) as i64;
             let run_id = format!("sched_track_{occurrence_id}");
+            let appended = scheduled_update_count(tx, occurrence_id, &run_id)?;
             let trig = format!("cron:{}", report.job_id);
             let run_decision = if aborted { "inactive_abort" } else { "skip" };
             tx.execute(
@@ -2357,9 +2432,7 @@ impl Store {
                     now,
                 ],
             )?;
-            tx.execute("DELETE FROM runtime_kv WHERE key = ?1", [&meta_key])?;
         }
-        tx.commit()?;
         Ok(())
     }
 }

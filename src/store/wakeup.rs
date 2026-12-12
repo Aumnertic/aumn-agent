@@ -412,6 +412,24 @@ impl Store {
                        AND (?2 = 0 OR w.respect_quiet = 0)
                        AND (?3 IS NULL OR w.priority >= ?3)
                        AND NOT (
+                         w.coalesce_key IS 'proactive_research:heartbeat'
+                         AND EXISTS (
+                           SELECT 1 FROM wakeup_events p
+                           WHERE p.status = 'processing' AND p.coalesce_key = w.coalesce_key
+                         )
+                       )
+                       AND NOT (
+                         w.event_id >= 'job_worker:' AND w.event_id < 'job_worker;'
+                         AND EXISTS (
+                           SELECT 1 FROM job_occurrences current_occ
+                           JOIN job_occurrences other ON other.job_id = current_occ.job_id
+                           JOIN wakeup_events p ON p.event_id = 'job_worker:' || other.occurrence_id
+                           WHERE current_occ.occurrence_id = substr(w.event_id, length('job_worker:') + 1)
+                             AND other.status IN ('queued', 'running')
+                             AND p.status = 'processing'
+                         )
+                       )
+                       AND NOT (
                          w.source_kind = 'user_chat'
                          AND w.channel IS NOT NULL
                          AND w.chat_id IS NOT NULL

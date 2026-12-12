@@ -685,23 +685,29 @@ async fn v04_schedule_backlog_superseding_timezone_travel_version_edit_and_once_
     );
 
     // D) One-shot `once` job with `missed_policy = "grace"` (15 mins) expires cleanly if daemon was down 45 mins
-    let once_target = now_ms() + 10 * 60_000;
-    tool.call(
-        &mut ctx,
-        ScheduleToolArgs {
-            op: "create".into(),
-            job_id: Some(" ephemeral_call ".trim().into()),
-            kind: Some("once".into()),
-            delay_minutes: Some(10),
-            timing: Some("exact".into()),
-            missed_policy: Some("grace".into()),
-            grace_mins: Some(15),
-            body: Some("10分钟后提醒我拨通电话".into()),
-            ..Default::default()
-        },
-    )
-    .await?;
-    // Daemon wakes up 45 minutes AFTER `once_target` (> 15m grace window)
+    // An independent store keeps this tick from firing the London or hourly job.
+    let store = Store::open_in_memory()?;
+    let tool = ScheduleTool {
+        store: store.clone(),
+        ..tool
+    };
+    let once = tool
+        .call(
+            &mut ctx,
+            ScheduleToolArgs {
+                op: "create".into(),
+                job_id: Some(" ephemeral_call ".trim().into()),
+                kind: Some("once".into()),
+                delay_minutes: Some(10),
+                timing: Some("exact".into()),
+                missed_policy: Some("grace".into()),
+                grace_mins: Some(15),
+                body: Some("10分钟后提醒我拨通电话".into()),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let once_target = once["next_planned_at_ms"].as_i64().unwrap();
     assert_eq!(
         store.enqueue_due_scheduled_jobs(
             "Asia/Shanghai",
@@ -3702,5 +3708,107 @@ async fn v04_pty_idle_timeout_does_not_need_another_tool_call() -> Result<()> {
         .await?;
     assert_eq!(result["running"], false, "{result}");
     assert_eq!(result["exit_code"], -1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn v04_worker_setup_error_releases_claim_and_retries() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let mut cfg = base_v04_config(&tmp, "http://127.0.0.1:9");
+    cfg.models.worker.provider = "disabled".into();
+    cfg.models.main.provider = "disabled".into();
+    let store = Store::open_in_memory()?;
+    let (_, _, dispatcher, _tx, _rx) = build_runtime_stack(
+        &cfg,
+        store.clone(),
+        Arc::new(ToggleableRecordingChannel::default()),
+    )?;
+    let tool = ScheduleTool {
+        store: store.clone(),
+        default_timezone: "UTC".into(),
+        static_tasks: vec![],
+        origin_channel: None,
+        origin_chat_id: None,
+        workspace_root: None,
+    };
+    let job = tool
+        .call(
+            &mut ToolContext::new(),
+            ScheduleToolArgs {
+                op: "create".into(),
+                job_id: Some("retry".into()),
+                delay_minutes: Some(1),
+                max_retries: Some(2),
+                body: Some("test".into()),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let due = job["next_planned_at_ms"].as_i64().unwrap();
+    store.enqueue_due_scheduled_jobs("UTC", &Default::default(), due)?;
+    for expected in ["queued", "failed"] {
+        assert!(dispatcher.process_one_due_for_test(due, false).await?);
+        assert_eq!(store.list_job_occurrences("retry", 1)?[0].status, expected);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn v04_missing_named_channel_does_not_fall_back_to_primary() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let cfg = base_v04_config(&tmp, "http://127.0.0.1:9");
+    let store = Store::open(&cfg.db_path)?;
+    let channel = Arc::new(ToggleableRecordingChannel::default());
+    let (main, _, dispatcher, _tx, _rx) =
+        build_runtime_stack(&cfg, store.clone(), channel.clone())?;
+    let report_id = "onebot_report";
+    store.submit_proactivity_report(
+        &aumn_agent::store::NewProactivityReport {
+            report_id: report_id.into(),
+            source_kind: "hook_handoff".into(),
+            trigger_kind: "hook:test".into(),
+            tracked_item_id: None,
+            goal_id: None,
+            title: "missing channel".into(),
+            report_markdown: "onebot only".into(),
+            artifacts_json: "[]".into(),
+            proposals_json: "[]".into(),
+            appended_updates: 0,
+            urgent: true,
+            target_channel: Some("onebot".into()),
+            target_chat_id: Some("10001".into()),
+        },
+        true,
+        now_ms(),
+    )?;
+    assert!(
+        dispatcher
+            .process_one_due_for_test(now_ms() + 1000, false)
+            .await?
+    );
+    let report = store.get_proactivity_report(report_id)?.unwrap();
+    assert_eq!(report.defer_condition.as_deref(), Some("channel_available"));
+    // A previously selected, single-bubble outbox entry must also wait.
+    let delivery_id = store
+        .commit_proactivity_report_notify(
+            report_id,
+            "selected",
+            Some("onebot".into()),
+            Some("10001".into()),
+            None,
+            vec!["onebot only".into()],
+            true,
+            now_ms(),
+        )?
+        .unwrap();
+    assert!(
+        main.handle_event(MainEvent::OutboxReady {
+            delivery_id: delivery_id.clone()
+        })
+        .await
+        .is_err()
+    );
+    assert!(store.is_outbox_pending(&delivery_id)?);
+    assert!(channel.texts.lock().unwrap().is_empty());
     Ok(())
 }

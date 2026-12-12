@@ -584,6 +584,7 @@ pub async fn stage_tracking_research_with_worker(
     override_channel: Option<&str>,
     override_chat_id: Option<&str>,
     linked_cron_task_id: Option<&str>,
+    worker_claim: Option<(&str, &str)>,
 ) -> Result<StagedTrackingWorkerOutcome> {
     if let Some(existing) = store.get_tracking_research_run(run_id)? {
         return Ok(StagedTrackingWorkerOutcome::InactiveAbort(existing));
@@ -641,12 +642,13 @@ pub async fn stage_tracking_research_with_worker(
     .await?;
 
     let validated_updates = validate_worker_updates(cfg, &report)?;
-    match store.stage_tracking_research_updates(
+    match store.stage_tracking_research_updates_with_claim(
         run_id,
         item_id,
         trigger_kind,
         &validated_updates,
         linked_cron_task_id,
+        worker_claim,
     )? {
         crate::store::StagedTrackingResearchOutcome::InactiveAbort(aborted) => {
             Ok(StagedTrackingWorkerOutcome::InactiveAbort(aborted))
@@ -776,6 +778,7 @@ pub(crate) async fn execute_tracking_research_wakeup(
         &candidate_context,
         record.channel.as_deref(),
         record.chat_id.as_deref(),
+        None,
         None,
     )
     .await?;

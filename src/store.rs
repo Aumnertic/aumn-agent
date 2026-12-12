@@ -59,7 +59,7 @@ const MIGRATION_0010: &str = include_str!("../migrations/0010_v03_bugfixes.sql")
 const MIGRATION_0011: &str = include_str!("../migrations/0011_chat_history_compactions.sql");
 const MIGRATION_0016: &str = include_str!("../migrations/0016_v04_schedule.sql");
 const MIGRATION_0017: &str = include_str!("../migrations/0017_v04_proactive_research.sql");
-const SCHEMA_VERSION: i64 = 17;
+const SCHEMA_VERSION: i64 = 18;
 
 #[derive(Clone)]
 pub struct Store {
@@ -452,6 +452,11 @@ impl Store {
             }
             if version < 17 {
                 tx.execute_batch(MIGRATION_0017)?;
+            }
+            if version < 18 {
+                tx.execute_batch(include_str!(
+                    "../migrations/0018_tracking_research_updates.sql"
+                ))?;
             }
             if version < SCHEMA_VERSION {
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
@@ -1576,11 +1581,14 @@ impl Store {
         &self,
         delivery: &OutboundDeliveryRecord,
         digest: &[DigestItem],
+        chat_id: Option<&str>,
+        reports: &[proactivity::BriefingReport],
     ) -> Result<bool> {
         let mut conn = self.lock();
         let tx = conn.transaction()?;
         let inserted = insert_delivery(&tx, delivery, true)?;
         if inserted {
+            Self::fold_briefing_reports(&tx, chat_id, reports)?;
             for item in digest {
                 tx.execute(
                     "INSERT INTO pending_briefing_digest

@@ -32,6 +32,7 @@ const DEFAULT_PROACTIVE_RESEARCH_PROMPT: &str =
 const KV_LAST_HEARTBEAT_MS: &str = "proactive_research.last_heartbeat_ms";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(from = "ArtifactInput")]
 pub struct ProactiveArtifactEntry {
     #[serde(default)]
     pub path: String,
@@ -39,8 +40,35 @@ pub struct ProactiveArtifactEntry {
     pub summary: String,
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ArtifactInput {
+    Path(String),
+    Detailed {
+        path: String,
+        #[serde(default)]
+        summary: String,
+    },
+}
+
+impl From<ArtifactInput> for ProactiveArtifactEntry {
+    fn from(value: ArtifactInput) -> Self {
+        match value {
+            ArtifactInput::Path(path) => Self {
+                path,
+                summary: String::new(),
+            },
+            ArtifactInput::Detailed { path, summary } => Self { path, summary },
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct ProactiveResearchModelOutput {
+    #[serde(default)]
+    made_progress: Option<bool>,
+    #[serde(default)]
+    report_markdown: Option<String>,
     #[serde(default)]
     worth_handoff: Option<bool>,
     #[serde(default)]
@@ -388,7 +416,8 @@ pub fn enqueue_proactive_research_if_due(
     if cfg.research.respect_quiet_hours && is_timestamp_in_quiet_hours(cfg, at_ms) {
         return Ok(false);
     }
-    let interval_ms = (cfg.research.interval_secs.max(60) as i64).saturating_mul(1_000);
+    let interval_ms =
+        i64::try_from(cfg.research.interval_secs.max(10).saturating_mul(1_000)).unwrap_or(i64::MAX);
     let last_raw = store.get_kv(KV_LAST_HEARTBEAT_MS)?;
     let last_ms = last_raw
         .as_deref()
@@ -456,12 +485,15 @@ pub async fn execute_proactive_research_wakeup(
     }
 
     // 1. Gather candidate evidence (zero-token pre-triage!)
-    let active_items: Vec<_> = if cfg.tracking.enabled {
-        store
-            .list_tracked_items(Some("active"), None, 30)?
-            .into_iter()
-            .filter(|it| !store.is_tracked_item_cal_paused(&it.item_id).unwrap_or(false))
-            .collect()
+    let (target_channel, target_chat_id) = main_agent.resolve_default_proactive_destination();
+    let mut active_items: Vec<_> = if cfg.tracking.enabled {
+        store.list_tracked_items_scoped(
+            Some("active"),
+            None,
+            target_channel.as_deref(),
+            target_chat_id.as_deref(),
+            30,
+        )?
     } else {
         Vec::new()
     };
@@ -516,10 +548,24 @@ pub async fn execute_proactive_research_wakeup(
 
     // Enroll and check cooldown/clue resets for active tracked items & Goals
     let mut eligible_subjects: Vec<(String, String, Option<String>)> = Vec::new();
-    let per_item_cap = cfg.research.max_daily_runs_per_item as i64;
+    let per_item_cap = i64::try_from(cfg.research.max_daily_runs_per_item).unwrap_or(i64::MAX);
+    if per_item_cap == 0 {
+        return Ok(());
+    }
+
+    let due = |kind: &str, id: &str, marker: Option<&str>| -> Result<bool> {
+        let Some(state) = store.get_proactive_research_state(kind, id)? else {
+            return Ok(kind != "tracked_item" || cfg.research.default_bind_tracking);
+        };
+        let new_clue = marker.is_some() && state.last_clue_marker.as_deref() != marker;
+        if new_clue {
+            store.reset_proactive_research_cooldown(kind, id, marker, now)?;
+        }
+        let under_budget = state.daily_date != today_date || state.daily_run_count < per_item_cap;
+        Ok(under_budget && (new_clue || state.cooldown_until_ms <= now))
+    };
 
     for item in &active_items {
-        store.enroll_proactive_research_subject("tracked_item", &item.item_id, now)?;
         let title_lower = item.title.to_lowercase();
         let matching_inbox_id = recent_inbox
             .iter()
@@ -527,27 +573,7 @@ pub async fn execute_proactive_research_wakeup(
             .map(|ev| ev.id)
             .max();
         let clue_marker = matching_inbox_id.map(|id| format!("inbox:{id}"));
-        let state = store.get_proactive_research_state("tracked_item", &item.item_id)?;
-        if let (Some(marker), Some(st)) = (&clue_marker, &state)
-            && st.last_clue_marker.as_deref() != Some(marker.as_str())
-        {
-            store.reset_proactive_research_cooldown(
-                "tracked_item",
-                &item.item_id,
-                Some(marker),
-                now,
-            )?;
-        }
-        let refreshed = store.get_proactive_research_state("tracked_item", &item.item_id)?;
-        let due = refreshed.as_ref().is_none_or(|st| {
-            let count_today = if st.daily_date == today_date {
-                st.daily_run_count
-            } else {
-                0
-            };
-            st.cooldown_until_ms <= now && count_today < per_item_cap
-        });
-        if due {
+        if due("tracked_item", &item.item_id, clue_marker.as_deref())? {
             eligible_subjects.push(("tracked_item".into(), item.item_id.clone(), clue_marker));
         }
     }
@@ -562,53 +588,29 @@ pub async fn execute_proactive_research_wakeup(
         else {
             continue;
         };
-        store.enroll_proactive_research_subject("cal_goal", gid, now)?;
         let g_updated = goal
             .get("updated_at_ms")
             .and_then(Value::as_i64)
             .unwrap_or(0);
-        let clue_marker = Some(format!(
-            "goal_upd:{g_updated}:{}",
-            latest_inbox_marker.as_deref().unwrap_or("no_inbox")
-        ));
-        let state = store.get_proactive_research_state("cal_goal", gid)?;
-        let due = state.as_ref().is_none_or(|st| {
-            let count_today = if st.daily_date == today_date {
-                st.daily_run_count
-            } else {
-                0
-            };
-            st.cooldown_until_ms <= now && count_today < per_item_cap
-        });
-        if due {
+        let clue_marker = Some(format!("goal_upd:{g_updated}"));
+        if due("cal_goal", gid, clue_marker.as_deref())? {
             eligible_subjects.push(("cal_goal".into(), gid.to_owned(), clue_marker));
         }
     }
 
     // Ambient due todos / upcoming events / unread digest check when no specific item or goal is active
-    if eligible_subjects.is_empty() && (!open_todos.is_empty() || !recent_inbox.is_empty()) {
+    if eligible_subjects.is_empty()
+        && (!open_todos.is_empty() || !recent_inbox.is_empty() || !upcoming_events.is_empty())
+    {
         let ambient_marker = Some(format!(
-            "todos:{}:{}",
+            "todos:{}:event:{}:{}",
             open_todos.len(),
+            upcoming_events
+                .first()
+                .map_or("", |event| event.id.as_str()),
             latest_inbox_marker.as_deref().unwrap_or("none")
         ));
-        let st = store.get_proactive_research_state("ambient", "global")?;
-        if let (Some(marker), Some(prev)) = (&ambient_marker, &st)
-            && prev.last_clue_marker.as_deref() != Some(marker.as_str())
-            && !open_todos.is_empty()
-        {
-            store.reset_proactive_research_cooldown("ambient", "global", Some(marker), now)?;
-        }
-        let refreshed = store.get_proactive_research_state("ambient", "global")?;
-        let due = refreshed.as_ref().is_none_or(|s| {
-            let count_today = if s.daily_date == today_date {
-                s.daily_run_count
-            } else {
-                0
-            };
-            s.cooldown_until_ms <= now && count_today < per_item_cap
-        });
-        if due && (!open_todos.is_empty() || !upcoming_events.is_empty()) {
+        if due("ambient", "global", ambient_marker.as_deref())? {
             eligible_subjects.push(("ambient".into(), "global".into(), ambient_marker));
         }
     }
@@ -619,8 +621,22 @@ pub async fn execute_proactive_research_wakeup(
         return Ok(());
     }
 
-    // Resolve default primary private chat context for tool visibility & schedule ownership
-    let (target_channel, target_chat_id) = main_agent.resolve_default_proactive_destination();
+    // Keep cooling, capped and opted-out items out of the model's work list.
+    active_items.retain(|item| {
+        eligible_subjects
+            .iter()
+            .any(|(kind, id, _)| kind == "tracked_item" && *id == item.item_id)
+    });
+    active_goals.retain(|goal| {
+        let gid = goal
+            .get("id")
+            .or_else(|| goal.get("goal_id"))
+            .and_then(Value::as_str)
+            .map(str::trim);
+        eligible_subjects
+            .iter()
+            .any(|(kind, id, _)| kind == "cal_goal" && Some(id.as_str()) == gid)
+    });
 
     let models = main_agent.models_ref();
     let model = models.research_model()?;
@@ -682,6 +698,7 @@ pub async fn execute_proactive_research_wakeup(
             hooks_enabled: cfg.hooks.enabled,
             patrol_enabled: cfg.patrol.enabled,
             hooks_seed_builtins: cfg.hooks.seed_builtins,
+            default_bind_tracking: cfg.research.default_bind_tracking,
         });
     }
     if cfg.research.auto_schedule_followup && cfg.scheduler.enabled {
@@ -728,12 +745,17 @@ pub async fn execute_proactive_research_wakeup(
     });
 
     let prompt = format!(
-        "当前后台主动研究心跳已唤醒。请按 Do-First 范式巡视以下待跟进目标、事项与新线索；\
+        "当前后台主动研究心跳已唤醒。从 eligible_subjects 中选一项重点跟进，在报告中返回对应 tracked_item_id 或 goal_id。\
          凡是能先替用户查清、拆解待办/里程碑、落盘工作区交付物草稿（建议写在 `artifacts/` 子目录下）、\
          更新 `tracking` 进展、或预约下一步定点 `schedule` 复查的工作，请直接先调用工具做好，最后输出规定的 JSON 报告：\n\n{}",
         wrap_untrusted_background_data(&serde_json::to_string_pretty(&snapshot_json)?),
     );
 
+    // Even a failed tool loop can consume tokens. Reserve before starting,
+    // then account for the chosen subject once we know what was researched.
+    if !store.take_research_budget(&today_date, cfg.research.max_daily_runs)? {
+        return Ok(());
+    }
     let resp = agent
         .prompt(prompt)
         .max_turns(max_turns)
@@ -760,7 +782,8 @@ pub async fn execute_proactive_research_wakeup(
         || !parsed.actions_taken.is_empty()
         || !proposals.is_empty();
     let summary_md = parsed
-        .summary_markdown
+        .report_markdown
+        .or(parsed.summary_markdown)
         .or(parsed.summary)
         .unwrap_or_default();
     let worth_handoff = parsed
@@ -769,24 +792,28 @@ pub async fn execute_proactive_research_wakeup(
         .unwrap_or(has_deliverables)
         && (!summary_md.trim().is_empty() || has_deliverables);
 
-    // Update exponential backoff cooldown & daily budget counters for evaluated subjects
-    for (idx, (kind, sid, marker)) in eligible_subjects.iter().take(4).enumerate() {
-        let subject_progressed = worth_handoff
-            && (parsed.tracked_item_id.as_deref() == Some(sid.as_str())
-                || parsed.goal_id.as_deref() == Some(sid.as_str())
-                || idx == 0);
-        let _ = store.record_proactive_research_attempt(
-            kind,
-            sid,
-            subject_progressed,
-            marker.as_deref(),
-            &today_date,
-            cfg.research.base_cooldown_secs,
-            cfg.research.max_cooldown_secs,
-            idx == 0,
-            now_ms(),
-        );
-    }
+    // One run spends one subject's budget. Older prompts may omit the ID.
+    let (kind, sid, marker) = eligible_subjects
+        .iter()
+        .find(|(kind, id, _)| match kind.as_str() {
+            "tracked_item" => parsed.tracked_item_id.as_ref() == Some(id),
+            "cal_goal" => parsed.goal_id.as_ref() == Some(id),
+            _ => false,
+        })
+        .unwrap_or(&eligible_subjects[0]);
+    store.record_proactive_research_attempt(
+        kind,
+        sid,
+        parsed
+            .made_progress
+            .unwrap_or(worth_handoff || has_deliverables),
+        marker.as_deref(),
+        &today_date,
+        cfg.research.base_cooldown_secs,
+        cfg.research.max_cooldown_secs,
+        false,
+        now_ms(),
+    )?;
 
     if !worth_handoff {
         debug!("proactive research completed with no handoff-worthy delta");
@@ -797,7 +824,10 @@ pub async fn execute_proactive_research_wakeup(
     if !parsed.artifacts.is_empty() {
         report_body.push_str("\n\n【已先行准备的工作区交付物】\n");
         for art in &parsed.artifacts {
-            report_body.push_str(&format!("- `{}`：{}", art.path, art.summary));
+            report_body.push_str(&format!("- `{}`", art.path));
+            if !art.summary.is_empty() {
+                report_body.push_str(&format!("：{}", art.summary));
+            }
             report_body.push('\n');
         }
     }

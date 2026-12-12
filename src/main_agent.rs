@@ -1116,25 +1116,22 @@ impl MainAgent {
                     self.store.mark_outbound_delivery_sent(id)?;
                     return Ok(());
                 }
-                let ch = if reply.messages.is_empty() {
-                    self.channels.resolve(reply.channel.as_deref())
-                } else {
+                if !reply.messages.is_empty() {
                     anyhow::ensure!(
                         reply.chat_id.as_ref().is_some_and(|cid| !cid.is_empty()),
                         "multi-message turn delivery requires the original chat"
                     );
-                    if let Some(ch_name) = reply.channel.as_deref().filter(|s| !s.is_empty()) {
-                        Arc::clone(self.channels.get(ch_name).with_context(|| {
-                            if ch_name == "telegram" {
-                                "Telegram is unavailable".to_owned()
-                            } else {
-                                format!("outbound channel `{ch_name}` is unavailable")
-                            }
-                        })?)
-                    } else {
-                        self.channels.resolve(None)
-                    }
-                };
+                }
+                let ch = self
+                    .channels
+                    .for_delivery(reply.channel.as_deref())
+                    .with_context(|| match reply.channel.as_deref() {
+                        Some("telegram") => "Telegram is unavailable".to_owned(),
+                        other => format!(
+                            "outbound channel `{}` is unavailable",
+                            other.unwrap_or_default()
+                        ),
+                    })?;
                 anyhow::ensure!(
                     ch.is_enabled(),
                     "outbound channel `{}` is disabled",
@@ -1944,6 +1941,7 @@ impl MainAgent {
                 hooks_enabled: self.cfg.hooks.enabled,
                 patrol_enabled: self.cfg.patrol.enabled,
                 hooks_seed_builtins: self.cfg.hooks.seed_builtins,
+                default_bind_tracking: self.cfg.research.default_bind_tracking,
             });
         }
         if self.cfg.browser.enabled {

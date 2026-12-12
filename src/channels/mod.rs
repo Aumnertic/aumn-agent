@@ -222,6 +222,14 @@ impl ChannelRegistry {
             .unwrap_or_else(|| Arc::clone(&self.primary))
     }
 
+    /// A stored chat ID is meaningful only on the channel it came from.
+    pub(crate) fn for_delivery(&self, name: Option<&str>) -> Option<Arc<dyn Channel>> {
+        match name.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(name) => self.channels.get(name).cloned(),
+            None => Some(Arc::clone(&self.primary)),
+        }
+    }
+
     pub fn any_enabled(&self) -> bool {
         self.channels.values().any(|ch| ch.is_enabled())
     }

@@ -2736,6 +2736,7 @@ async fn tracking_literal_wakeup_cancel_atomic_cron_move_backend_validation_and_
         hooks_enabled: true,
         patrol_enabled: true,
         hooks_seed_builtins: false,
+        default_bind_tracking: true,
     };
 
     let mut ctx = ToolContext::new();
@@ -3116,6 +3117,7 @@ async fn cron_conflict_static_precedence_pre_creation_skip_full_uuid_sparse_leap
         hooks_enabled: false,
         patrol_enabled: false,
         hooks_seed_builtins: false,
+        default_bind_tracking: true,
     };
     let mut cron_ids = std::collections::HashSet::new();
     let mut trk_ids = std::collections::HashSet::new();
@@ -3691,6 +3693,7 @@ model = "deepseek-chat"
         hooks_enabled: true,
         patrol_enabled: true,
         hooks_seed_builtins: true,
+        default_bind_tracking: true,
     };
     let tool_chat_b = TrackingTool {
         origin_chat_id: Some("chat_B".into()),

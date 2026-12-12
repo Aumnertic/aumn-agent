@@ -139,6 +139,22 @@ struct TgChat {
 }
 
 impl TelegramChannel {
+    pub(crate) fn resolve_default_chat(
+        cfg: &TelegramConfig,
+        store: &Store,
+        first_allowed: impl FnOnce() -> Option<i64>,
+    ) -> Option<String> {
+        let cid = cfg.default_chat_id.trim();
+        if !cid.is_empty() {
+            return Some(cid.to_string());
+        }
+        store
+            .resolve_fallback_chat_id("telegram")
+            .ok()
+            .flatten()
+            .or_else(|| first_allowed().map(|uid| uid.to_string()))
+    }
+
     pub fn new(cfg: TelegramConfig, store: Store) -> Self {
         let timeout = Duration::from_secs(cfg.poll_timeout_secs.saturating_add(15));
         let mut builder = reqwest::Client::builder().timeout(timeout);
@@ -815,18 +831,12 @@ impl Channel for TelegramChannel {
     }
 
     fn default_chat_id(&self) -> Option<String> {
-        let cid = self.cfg.default_chat_id.trim();
-        if !cid.is_empty() {
-            return Some(cid.to_string());
-        }
-        if let Some(historical) = self.store.resolve_fallback_chat_id("telegram").ok().flatten() {
-            return Some(historical);
-        }
-        self.allowed_user_ids()
-            .ok()?
-            .into_iter()
-            .find(|&uid| uid > 0)
-            .map(|uid| uid.to_string())
+        Self::resolve_default_chat(&self.cfg, &self.store, || {
+            self.allowed_user_ids()
+                .ok()?
+                .into_iter()
+                .find(|&uid| uid > 0)
+        })
     }
 
     async fn keep_typing(&self, chat_id: &str) -> Infallible {

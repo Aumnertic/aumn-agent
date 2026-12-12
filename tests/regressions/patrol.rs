@@ -370,3 +370,91 @@ async fn an_end_before_the_snapshot_start_is_reviewed_without_hiding_a_valid_roo
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn briefing_only_folds_its_own_saved_snapshot_on_success() -> Result<()> {
+    use aumn_agent::store::NewProactivityReport;
+    let mut s = Scenario::new(0).await?;
+    s.cfg.channels.telegram.default_chat_id = "123".into();
+    let store = Store::open(&s.cfg.db_path)?;
+    let defer = |id: &str, chat: &str| -> Result<()> {
+        let now = aumn_agent::store::now_ms();
+        store.submit_proactivity_report(
+            &NewProactivityReport {
+                report_id: id.into(),
+                source_kind: "tracking_research".into(),
+                trigger_kind: "hook".into(),
+                tracked_item_id: None,
+                goal_id: None,
+                title: id.into(),
+                report_markdown: id.into(),
+                artifacts_json: "[]".into(),
+                proposals_json: "[]".into(),
+                appended_updates: 0,
+                urgent: false,
+                target_channel: Some("telegram".into()),
+                target_chat_id: Some(chat.into()),
+            },
+            true,
+            now,
+        )?;
+        store.commit_proactivity_report_defer(
+            id,
+            "briefing",
+            now + 60000,
+            Some("next_briefing"),
+            now,
+        )
+    };
+    let status = |id: &str| -> Result<String> {
+        Ok(store.get_proactivity_report(id)?.unwrap().delivery_status)
+    };
+    defer("mine", "123")?;
+    defer("elsewhere", "456")?;
+    let build = |cfg: &AgentConfig| -> Result<_> {
+        Ok(Scheduler::new(
+            cfg.clone(),
+            store.clone(),
+            CalClient::new(&cfg.cal)?,
+            ModelRegistry::new(cfg.clone()),
+            s.tx.clone(),
+        ))
+    };
+    let scheduler = build(&s.cfg)?;
+    let kind = BriefingKind::Morning;
+    scheduler.generate_briefing(kind, true).await?;
+    assert_eq!(
+        status("mine")?,
+        "deferred",
+        "dry-run must not consume reports"
+    );
+    let mut broken = s.cfg.clone();
+    broken.models.worker.provider = "disabled".into();
+    assert!(
+        build(&broken)?
+            .generate_briefing(kind, false)
+            .await
+            .is_err()
+    );
+    assert_eq!(status("mine")?, "deferred");
+    assert!(store.list_pending_outbound_deliveries()?.is_empty());
+
+    let faults = &s.state.patrol_fixture;
+    faults.pause_once.store(true, Ordering::SeqCst);
+    let writing = tokio::spawn(async move { scheduler.generate_briefing(kind, false).await });
+    tokio::time::timeout(Duration::from_secs(5), faults.entered.notified()).await?;
+    defer("arrived_later", "123")?;
+    faults.resume.notify_one();
+    writing.await??;
+    assert_eq!(status("mine")?, "skipped");
+    assert_eq!(status("arrived_later")?, "deferred");
+    assert_eq!(status("elsewhere")?, "deferred");
+    let inputs = faults.inputs.lock().unwrap();
+    assert!(
+        inputs
+            .iter()
+            .all(|input| input.contains("mine") && !input.contains("elsewhere"))
+    );
+    assert_eq!(store.list_pending_outbound_deliveries()?.len(), 1);
+    Ok(())
+}

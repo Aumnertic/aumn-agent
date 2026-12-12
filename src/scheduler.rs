@@ -11,6 +11,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::cal_client::CalClient;
+use crate::channels::telegram::TelegramChannel;
 use crate::config::AgentConfig;
 use crate::inbox_client::http_status;
 use crate::mailbox::{BriefingKind, MailboxSender, MainEvent};
@@ -306,11 +307,21 @@ impl Scheduler {
     pub async fn generate_briefing(&self, kind: BriefingKind, dry_run: bool) -> Result<String> {
         if dry_run {
             let digest = self.store.fetch_unflushed_digest(30)?;
-            return self.render_briefing(kind, &digest).await;
+            let reports = self
+                .store
+                .briefing_reports(self.briefing_chat_id().as_deref())?;
+            return self.render_briefing(kind, &digest, &reports).await;
         }
         let tz = jiff::tz::TimeZone::get(&self.cfg.timezone).unwrap_or(jiff::tz::TimeZone::UTC);
         self.queue_briefing(kind, jiff::Timestamp::now().to_zoned(tz).date())
             .await
+    }
+
+    fn briefing_chat_id(&self) -> Option<String> {
+        let cfg = &self.cfg.channels.telegram;
+        TelegramChannel::resolve_default_chat(cfg, &self.store, || {
+            cfg.allowed_user_ids.iter().copied().find(|&uid| uid > 0)
+        })
     }
 
     async fn queue_briefing(&self, kind: BriefingKind, date: jiff::civil::Date) -> Result<String> {
@@ -319,10 +330,13 @@ impl Scheduler {
             return Ok(serde_json::from_str::<StoredChatReply>(&existing.payload_json)?.text);
         }
         let digest = self.store.fetch_available_digest(30)?;
-        let text = self.render_briefing(kind, &digest).await?;
+        let chat_id = self.briefing_chat_id();
+        let reports = self.store.briefing_reports(chat_id.as_deref())?;
+        let text = self.render_briefing(kind, &digest, &reports).await?;
+        anyhow::ensure!(!text.is_empty(), "briefing writer returned an empty report");
         let reply = StoredChatReply {
-            channel: None,
-            chat_id: None,
+            channel: (!reports.is_empty()).then(|| "telegram".to_owned()),
+            chat_id: chat_id.clone(),
             text: format!("{}\n\n{}", kind.title(), text),
             messages: Vec::new(),
             tracked_item_id: None,
@@ -337,7 +351,10 @@ impl Scheduler {
         } else {
             &[]
         };
-        if self.store.queue_briefing(&delivery, reserved)? {
+        if self
+            .store
+            .queue_briefing(&delivery, reserved, chat_id.as_deref(), &reports)?
+        {
             let _ = self
                 .mailbox_tx
                 .try_send(MainEvent::OutboxReady { delivery_id: id });
@@ -354,6 +371,7 @@ impl Scheduler {
         &self,
         kind: BriefingKind,
         digest_items: &[DigestItem],
+        reports: &[crate::store::proactivity::BriefingReport],
     ) -> Result<String> {
         let now = now_ms();
         let cal_end = now + 48 * 3_600_000;
@@ -403,13 +421,14 @@ impl Scheduler {
             }
         }
 
-        if let Ok(deferred_notes) = self.store.consume_briefing_deferred_reports(now)
-            && !deferred_notes.is_empty()
-        {
+        if !reports.is_empty() {
             context_doc.push_str("\n## 已延迟折叠至本次简报的主动跟进事项\n");
-            for note in deferred_notes {
-                context_doc.push_str(&note);
-                context_doc.push('\n');
+            for report in reports {
+                context_doc.push_str(&format!(
+                    "- 【{}】{}\n",
+                    report.title,
+                    report.markdown.trim()
+                ));
             }
         }
 

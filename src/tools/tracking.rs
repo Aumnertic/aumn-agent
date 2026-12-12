@@ -21,7 +21,7 @@ pub struct TrackingToolArgs {
     /// - `"create_entry"` (or `"append_update"`): append a new progress record to `tracked_item_updates`
     /// - `"update_meta"`: update item title, background, linked calendar/todo IDs, or reference paths
     /// - `"bind_check"`: bind a shared hook (`hub-digest` / `hub-urgent`), dedicated hook, or `cron` schedule
-    /// - `"set_status"`: set item status (`"active"` or `"completed"`) with a user-visible `reason`
+    /// - `"set_status"`: set item status (`"active"`, `"paused"`, or `"completed"`) with a user-visible `reason`
     /// - `"list"` / `"search"`: list or search tracked items
     /// - `"get"` / `"timeline"`: inspect a tracked item and its chronological timeline (newest effective first; pass `cursor` to page older history)
     pub op: String,
@@ -62,7 +62,7 @@ pub struct TrackingToolArgs {
     /// Optional references to memory pages, workspace `GOAL.md`, `goal:<goal_id>`, or attachment paths.
     #[serde(default)]
     pub refs: Option<Vec<String>>,
-    /// Target status for `set_status` (`"active"` or `"completed"`) or filter for `list`.
+    /// Target status for `set_status` (`"active"`, `"paused"`, or `"completed"`) or filter for `list`.
     #[serde(default)]
     pub status: Option<String>,
     /// User-visible reason for `set_status` (e.g. `"已完成报名提交"` or `"用户表示不用继续跟进"`).
@@ -227,6 +227,7 @@ pub struct TrackingTool {
     pub hooks_enabled: bool,
     pub patrol_enabled: bool,
     pub hooks_seed_builtins: bool,
+    pub default_bind_tracking: bool,
 }
 
 fn validate_cron_task_id(id: &str) -> anyhow::Result<()> {
@@ -387,31 +388,77 @@ impl TrackingTool {
                 };
                 let resolved_refs =
                     resolve_refs_with_goal_patch(args.refs.as_deref(), None).unwrap_or_default();
-                let (item, initial_update) = self.store.create_tracked_item(&NewTrackedItem {
-                    item_id,
-                    title: title.to_owned(),
-                    background: args.background.unwrap_or_default(),
-                    initial_state: initial_state.to_owned(),
-                    initial_update_title: Some("初始状态".into()),
-                    initial_description: args.description,
-                    effective_at_ms,
-                    cal_event_id: args.cal_event_id,
-                    cal_todo_id: args.cal_todo_id,
-                    refs: resolved_refs,
-                    origin_channel: self.origin_channel.clone(),
-                    origin_chat_id: self.origin_chat_id.clone(),
-                    source_kind: args.source_kind.or_else(|| Some("user_chat".into())),
-                    source_event_id: args.source_event_id,
-                    source_ref: args.source_ref,
-                })?;
+                let schedule = if let Some(cron_expr) = args
+                    .cron
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    ensure!(
+                        self.scheduler_enabled,
+                        "cannot schedule cron follow-up while `scheduler.enabled` is false"
+                    );
+                    validate_and_next_occurrence_ms(cron_expr, tz, now_ms())?;
+                    let cid = args
+                        .target_name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("cron_trk_{}", item_id));
+                    validate_cron_task_id(&cid)?;
+                    if self.static_cron_tasks.iter().any(|t| t.id == cid) {
+                        bail!(
+                            "cron target_name `{cid}` conflicts with a static `agent.toml` cron task"
+                        );
+                    }
+                    let prompt = args.cron_prompt.unwrap_or_else(|| {
+                        format!(
+                            "复查跟踪项「{}」（{}）的最新进展，若有实质信息增量或可代办事项先处理并交主 Agent 选发。",
+                            title, item_id
+                        )
+                    });
+                    let now = now_ms();
+                    Some(ScheduledCronTaskRecord {
+                        task_id: cid,
+                        title: format!("复查：{}", title),
+                        cron_expr: cron_expr.to_owned(),
+                        timezone: tz.clone(),
+                        prompt,
+                        target_channel: self.origin_channel.clone(),
+                        target_chat_id: self.origin_chat_id.clone(),
+                        tracked_item_id: Some(item_id.clone()),
+                        status: "active".into(),
+                        cancel_reason: None,
+                        created_at_ms: now,
+                        updated_at_ms: now,
+                    })
+                } else {
+                    None
+                };
+                let (item, initial_update) = self.store.create_tracked_item_with_schedule(
+                    &NewTrackedItem {
+                        item_id,
+                        title: title.to_owned(),
+                        background: args.background.unwrap_or_default(),
+                        initial_state: initial_state.to_owned(),
+                        initial_update_title: Some("初始状态".into()),
+                        initial_description: args.description,
+                        effective_at_ms,
+                        cal_event_id: args.cal_event_id,
+                        cal_todo_id: args.cal_todo_id,
+                        refs: resolved_refs,
+                        origin_channel: self.origin_channel.clone(),
+                        origin_chat_id: self.origin_chat_id.clone(),
+                        source_kind: args.source_kind.or_else(|| Some("user_chat".into())),
+                        source_event_id: args.source_event_id,
+                        source_ref: args.source_ref,
+                    },
+                    self.default_bind_tracking,
+                    schedule.as_ref(),
+                )?;
                 let mut auto_subscriptions = Vec::new();
-                let default_bind_enabled = self
-                    .store
-                    .get_kv("research.default_bind_tracking")
-                    .ok()
-                    .flatten()
-                    .is_none_or(|v| v.trim() != "false" && v.trim() != "0");
-                if default_bind_enabled && self.hooks_enabled && self.patrol_enabled {
+                if self.default_bind_tracking && self.hooks_enabled && self.patrol_enabled {
                     let hub_digest_ready = match self.store.get_hook("hub-digest")? {
                         Some(hook) => hook.enabled,
                         None => self.hooks_seed_builtins,
@@ -434,47 +481,7 @@ impl TrackingTool {
                         }
                     }
                 }
-                if let Some(cron_expr) = args.cron.as_deref().map(str::trim).filter(|s| !s.is_empty())
-                {
-                    ensure!(
-                        self.scheduler_enabled,
-                        "cannot schedule cron follow-up while `scheduler.enabled` is false"
-                    );
-                    validate_and_next_occurrence_ms(cron_expr, tz, now_ms())?;
-                    let cid = args
-                        .target_name
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| format!("cron_trk_{}", item.item_id));
-                    validate_cron_task_id(&cid)?;
-                    if self.static_cron_tasks.iter().any(|t| t.id == cid) {
-                        bail!(
-                            "cron target_name `{cid}` conflicts with a static `agent.toml` cron task"
-                        );
-                    }
-                    let prompt = args.cron_prompt.unwrap_or_else(|| {
-                        format!(
-                            "复查跟踪项「{}」（{}）的最新进展，若有实质信息增量或可代办事项先处理并交主 Agent 选发。",
-                            item.title, item.item_id
-                        )
-                    });
-                    let now = now_ms();
-                    let saved = self.store.insert_scheduled_cron_task(&ScheduledCronTaskRecord {
-                        task_id: cid,
-                        title: format!("复查：{}", item.title),
-                        cron_expr: cron_expr.to_owned(),
-                        timezone: tz.clone(),
-                        prompt,
-                        target_channel: self.origin_channel.clone(),
-                        target_chat_id: self.origin_chat_id.clone(),
-                        tracked_item_id: Some(item.item_id.clone()),
-                        status: "active".into(),
-                        cancel_reason: None,
-                        created_at_ms: now,
-                        updated_at_ms: now,
-                    })?;
+                if let Some(saved) = schedule {
                     let sub = self.store.upsert_tracked_item_subscription(
                         &item.item_id,
                         "cron",
@@ -496,7 +503,7 @@ impl TrackingTool {
                 Ok(json!({
                     "item": item_view_with_store(&self.store, &item, tz),
                     "initial_update": initial_update.as_ref().map(|u| update_view(u, tz)),
-                    "auto_scheduled": true,
+                    "auto_scheduled": self.default_bind_tracking || !auto_subscriptions.is_empty(),
                     "subscriptions": auto_subscriptions,
                 }))
             }
@@ -782,18 +789,10 @@ impl TrackingTool {
                     matches!(target_status, "active" | "paused" | "completed"),
                     "`status` must be `active`, `paused`, or `completed`"
                 );
-                let db_status = if target_status == "paused" {
-                    "active"
-                } else {
-                    target_status
-                };
                 let updated = self
                     .store
-                    .set_tracked_item_status(item_id, db_status, args.reason.as_deref())?
+                    .set_tracked_item_status(item_id, target_status, args.reason.as_deref())?
                     .ok_or_else(|| anyhow!("tracked item `{item_id}` not found"))?;
-                if target_status == "paused" {
-                    self.store.set_tracked_item_cal_paused(item_id, true)?;
-                }
                 if let Some(cal) = self.store.cal_client() {
                     cal.mirror_tracked_item_best_effort(
                         &self.store,

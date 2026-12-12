@@ -234,6 +234,15 @@ impl Store {
     ) -> Result<ScheduledCronTaskRecord> {
         let mut conn = self.lock();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let saved = Self::insert_scheduled_cron_task_in(&tx, task)?;
+        tx.commit()?;
+        Ok(saved)
+    }
+
+    fn insert_scheduled_cron_task_in(
+        tx: &rusqlite::Transaction<'_>,
+        task: &ScheduledCronTaskRecord,
+    ) -> Result<ScheduledCronTaskRecord> {
         if let Some(existing) = tx
             .query_row(
                 &format!("SELECT {CRON_COLS} FROM scheduled_cron_tasks WHERE task_id = ?1"),
@@ -347,7 +356,6 @@ impl Store {
             [&task.task_id],
             read_cron_task,
         )?;
-        tx.commit()?;
         Ok(saved)
     }
 
@@ -573,8 +581,8 @@ impl Store {
             )?;
             tx.execute(
                 "UPDATE job_occurrences
-                 SET status = 'cancelled', updated_at_ms = ?2
-                 WHERE job_id = ?1 AND status IN ('queued', 'report_ready')",
+                 SET status = 'cancelled', claim_token = NULL, claim_until_ms = 0, updated_at_ms = ?2
+                 WHERE job_id = ?1 AND status IN ('queued', 'running', 'report_ready')",
                 params![task_id, now],
             )?;
             let jw_lo = format!("job_worker:occ:{task_id}:");
@@ -612,6 +620,15 @@ impl Store {
         &self,
         req: &NewTrackedItem,
     ) -> Result<(TrackedItemRecord, Option<TrackedItemUpdateRecord>)> {
+        self.create_tracked_item_with_schedule(req, true, None)
+    }
+
+    pub(crate) fn create_tracked_item_with_schedule(
+        &self,
+        req: &NewTrackedItem,
+        enroll: bool,
+        schedule: Option<&ScheduledCronTaskRecord>,
+    ) -> Result<(TrackedItemRecord, Option<TrackedItemUpdateRecord>)> {
         validate_tracked_item_id(req.item_id.trim())?;
         ensure!(
             !req.title.trim().is_empty(),
@@ -619,6 +636,19 @@ impl Store {
         );
         let mut conn = self.lock();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let created = Self::create_tracked_item_in(&tx, req, enroll)?;
+        if let Some(task) = schedule {
+            Self::insert_scheduled_cron_task_in(&tx, task)?;
+        }
+        tx.commit()?;
+        Ok(created)
+    }
+
+    fn create_tracked_item_in(
+        tx: &rusqlite::Transaction<'_>,
+        req: &NewTrackedItem,
+        enroll: bool,
+    ) -> Result<(TrackedItemRecord, Option<TrackedItemUpdateRecord>)> {
         if let Some(existing) = tx
             .query_row(
                 &format!("SELECT {ITEM_COLS} FROM tracked_items WHERE item_id = ?1"),
@@ -721,13 +751,14 @@ impl Store {
             [&req.item_id],
             read_tracked_item,
         )?;
-        super::proactivity::enroll_proactive_research_in_tx(
-            &tx,
-            "tracked_item",
-            &req.item_id,
-            now,
-        )?;
-        tx.commit()?;
+        if enroll {
+            super::proactivity::enroll_proactive_research_in_tx(
+                tx,
+                "tracked_item",
+                &req.item_id,
+                now,
+            )?;
+        }
         Ok((item, first_update))
     }
 
@@ -941,7 +972,8 @@ impl Store {
 
     pub fn is_tracked_item_active(&self, item_id: &str) -> Result<bool> {
         Ok(self.lock().query_row(
-            "SELECT EXISTS(SELECT 1 FROM tracked_items WHERE item_id = ?1 AND status = 'active')",
+            "SELECT EXISTS(SELECT 1 FROM tracked_items WHERE item_id = ?1 AND status = 'active')
+             AND NOT EXISTS(SELECT 1 FROM runtime_kv WHERE key = 'cal_tracking_paused:' || ?1 AND value_json = '1')",
             [item_id],
             |r| r.get(0),
         )?)
@@ -1033,7 +1065,13 @@ impl Store {
             .map(|q| format!("%{}%", q.to_lowercase()));
         let mut stmt = conn.prepare(&format!(
             "SELECT {ITEM_COLS} FROM tracked_items
-             WHERE (?1 IS NULL OR status = ?1)
+             WHERE (?1 IS NULL
+                    OR (?1 = 'completed' AND status = 'completed')
+                    OR (?1 IN ('active', 'paused') AND status = 'active'
+                        AND (?1 = 'paused') = EXISTS(
+                            SELECT 1 FROM runtime_kv
+                            WHERE key = 'cal_tracking_paused:' || tracked_items.item_id AND value_json = '1'
+                        )))
                AND (?2 IS NULL
                     OR LOWER(title) LIKE ?2
                     OR LOWER(background) LIKE ?2
@@ -1151,8 +1189,8 @@ impl Store {
         reason: Option<&str>,
     ) -> Result<Option<TrackedItemRecord>> {
         ensure!(
-            matches!(status, "active" | "completed"),
-            "tracked item status must be `active` or `completed`"
+            matches!(status, "active" | "paused" | "completed"),
+            "tracked item status must be `active`, `paused` or `completed`"
         );
         let mut conn = self.lock();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1164,15 +1202,17 @@ impl Store {
                  status_reason = CASE WHEN ?2 = 'active' THEN ?3 ELSE COALESCE(?3, status_reason) END,
                  updated_at_ms = MAX(updated_at_ms + 1, ?4)
              WHERE item_id = ?1",
-            params![item_id, status, clean_reason, now],
+            params![item_id, if status == "paused" { "active" } else { status }, clean_reason, now],
         )?;
         if changed == 0 {
             return Ok(None);
         }
-        tx.execute(
-            "DELETE FROM runtime_kv WHERE key = ?1",
-            [format!("cal_tracking_paused:{item_id}")],
-        )?;
+        let pause_key = format!("cal_tracking_paused:{item_id}");
+        if status == "paused" {
+            Self::set_kv_in(&tx, &pause_key, "1")?;
+        } else {
+            tx.execute("DELETE FROM runtime_kv WHERE key = ?1", [pause_key])?;
+        }
 
         if status == "completed" {
             // 1. Disable dedicated non-builtin hooks bound exclusively to this item (not still shared by another active item),
@@ -1311,8 +1351,8 @@ impl Store {
                 )?;
                 tx.execute(
                     "UPDATE job_occurrences
-                     SET status = 'cancelled', updated_at_ms = ?2
-                     WHERE job_id = ?1 AND status IN ('queued', 'report_ready')",
+                     SET status = 'cancelled', claim_token = NULL, claim_until_ms = 0, updated_at_ms = ?2
+                     WHERE job_id = ?1 AND status IN ('queued', 'running', 'report_ready')",
                     params![cid, now],
                 )?;
                 tx.execute(
@@ -1979,29 +2019,31 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
-    /// Atomically drains and marks `'coalesced'` any pending `track_research:<item_id>:*`
-    /// wakeups due on or before `max_available_at_ms`, returning their `candidate_context`
-    /// strings so a scheduled due-check cron run can fold accumulated clues into a single worker call.
+    /// Attach due clues to their scheduled run. Retrying the same run after a
+    /// model failure or restart must recover the same inputs.
     pub fn drain_due_pending_tracking_research(
         &self,
         item_id: &str,
         max_available_at_ms: i64,
+        run_id: &str,
     ) -> Result<Vec<String>> {
         let mut conn = self.lock();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let lo = format!("track_research:{item_id}:");
         let hi = format!("track_research:{item_id};");
         let ck = format!("track_research:{item_id}");
+        let batch = format!("scheduled_clues:{item_id}:{run_id}");
         let rows = {
             let mut stmt = tx.prepare(
                 "SELECT event_id, payload_json
                  FROM wakeup_events
-                 WHERE status = 'pending'
+                 WHERE (status = 'pending'
                    AND available_at_ms <= ?4
-                   AND ((event_id >= ?1 AND event_id < ?2) OR coalesce_key = ?3)
-                 ORDER BY created_at_ms ASC",
+                   AND ((event_id >= ?1 AND event_id < ?2) OR coalesce_key = ?3))
+                    OR (status = 'coalesced' AND coalesce_key = ?5)
+                 ORDER BY created_at_ms ASC, event_id ASC",
             )?;
-            let mapped = stmt.query_map(params![lo, hi, ck, max_available_at_ms], |r| {
+            let mapped = stmt.query_map(params![lo, hi, ck, max_available_at_ms, batch], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
             })?;
             mapped.collect::<rusqlite::Result<Vec<_>>>()?
@@ -2028,8 +2070,9 @@ impl Store {
                 }
             }
             tx.execute(
-                "UPDATE wakeup_events SET status = 'coalesced', updated_at_ms = ?2 WHERE event_id = ?1",
-                params![eid, now],
+                "UPDATE wakeup_events SET status = 'coalesced', updated_at_ms = ?2, coalesce_key = ?3
+                 WHERE event_id = ?1 AND status = 'pending'",
+                params![eid, now, batch],
             )?;
         }
         tx.commit()?;

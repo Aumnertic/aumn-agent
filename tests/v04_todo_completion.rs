@@ -1167,6 +1167,7 @@ async fn contest_registration_tracking_out_of_order_backfill_dedup_worker_resear
         hooks_enabled: true,
         patrol_enabled: true,
         hooks_seed_builtins: true,
+        default_bind_tracking: true,
     };
     let mut ctx = ToolContext::new();
 
@@ -1486,6 +1487,7 @@ async fn contest_registration_tracking_out_of_order_backfill_dedup_worker_resear
         hooks_enabled: true,
         patrol_enabled: true,
         hooks_seed_builtins: true,
+        default_bind_tracking: true,
     };
     let closed = reopened_tool
         .call(
@@ -3428,6 +3430,7 @@ async fn coalesced_hook_batch_linked_cron_proactivity_and_safe_teardown() -> Res
         hooks_enabled: true,
         patrol_enabled: true,
         hooks_seed_builtins: true,
+        default_bind_tracking: true,
     };
     let ctool = CronTool {
         store: store.clone(),

@@ -115,9 +115,10 @@ async fn daytime_proactive_research_do_first_and_paired_chat_delivery_without_de
                         let report = json!({
                             "worth_handoff": true,
                             "title": "美赛报名细则与准备清单已就绪",
-                            "summary_markdown": "群里刚发了美赛校内选拔通知（周五 20:00 截止），我已先在工作区 `artifacts/mcm_signup_checklist.md` 整理好材料清单与草稿结构。",
+                            "made_progress": true,
+                            "report_markdown": "群里刚发了美赛校内选拔通知（周五 20:00 截止），我已先在工作区 `artifacts/mcm_signup_checklist.md` 整理好材料清单与草稿结构。",
                             "tracked_item_id": "trk_mcm",
-                            "artifacts": [{
+                            "artifacts": ["todo:todo_123", {
                                 "path": "artifacts/mcm_signup_checklist.md",
                                 "summary": "美赛校内选拔报名清单与摘要模板"
                             }],
@@ -191,6 +192,7 @@ async fn daytime_proactive_research_do_first_and_paired_chat_delivery_without_de
     cfg.models.research.api_key = Some("k_research".into());
     cfg.research.enabled = true;
     cfg.research.respect_quiet_hours = false;
+    cfg.patrol.quiet_hours_end = cfg.patrol.quiet_hours_start.clone();
 
     // Crucial live-Tokyo reproduction: `default_chat_id` is EMPTY `""`, user only paired/allowed!
     cfg.channels.telegram = TelegramConfig {
@@ -232,6 +234,7 @@ async fn daytime_proactive_research_do_first_and_paired_chat_delivery_without_de
         hooks_enabled: true,
         patrol_enabled: true,
         hooks_seed_builtins: true,
+        default_bind_tracking: true,
     };
     let mut ctx = ToolContext::new();
     let created = tracking_tool
@@ -258,6 +261,17 @@ async fn daytime_proactive_research_do_first_and_paired_chat_delivery_without_de
         "new tracking item must auto-bind default check subscription without manual bind_check"
     );
 
+    tracking_tool
+        .call(
+            &mut ctx,
+            TrackingToolArgs {
+                op: "create".into(),
+                item_id: Some("other".into()),
+                title: Some("另一个尚未检查的事项".into()),
+                ..Default::default()
+            },
+        )
+        .await?;
     let tg_channel: Arc<dyn Channel> = Arc::new(TelegramChannel::new(
         cfg.channels.telegram.clone(),
         store.clone(),
@@ -303,6 +317,25 @@ async fn daytime_proactive_research_do_first_and_paired_chat_delivery_without_de
     // Verify independent research model ran, wrote the Do-First workspace artifact, MainAgent selected `notify`,
     // and Telegram message was delivered to fallback paired/allowed chat `"888001"` formatted as HTML!
     assert!(research_calls.load(Ordering::SeqCst) >= 2);
+    let reports = store.list_proactivity_reports(None, 10)?;
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].title, "美赛报名细则与准备清单已就绪");
+    assert!(reports[0].report_markdown.starts_with("群里刚发了美赛"));
+    assert!(reports[0].artifacts_json.contains("todo:todo_123"));
+    assert_eq!(
+        store
+            .get_proactive_research_state("tracked_item", "trk_mcm")?
+            .unwrap()
+            .daily_run_count,
+        1
+    );
+    assert_eq!(
+        store
+            .get_proactive_research_state("tracked_item", "other")?
+            .unwrap()
+            .daily_run_count,
+        0
+    );
     let artifact_path = workspace_dir.join("artifacts/mcm_signup_checklist.md");
     assert!(artifact_path.exists(), "Do-First artifact must exist on disk");
     let sent = tg_sent.lock().unwrap();
@@ -330,4 +363,175 @@ fn relaxed_approval_classifier_allows_non_destructive_and_flags_destructive() {
     assert!(is_destructive_or_high_risk(&json!({ "command": "git reset --hard HEAD~1" })));
     assert!(is_destructive_or_high_risk(&json!({ "command": "git push --force origin main" })));
     assert!(is_destructive_or_high_risk(&json!({ "command": "sqlite3 data.db 'DROP TABLE users;'" })));
+}
+
+#[tokio::test]
+async fn tracking_create_rolls_back_on_conflicting_cron_and_honors_opt_out() -> Result<()> {
+    let store = Store::open_in_memory()?;
+    let tool = TrackingTool {
+        store: store.clone(),
+        timezone: "UTC".into(),
+        origin_channel: None,
+        origin_chat_id: None,
+        scheduler_enabled: true,
+        static_cron_tasks: vec![],
+        hooks_enabled: true,
+        patrol_enabled: true,
+        hooks_seed_builtins: true,
+        default_bind_tracking: true,
+    };
+    let mut ctx = ToolContext::new();
+    let create = |id: &str| TrackingToolArgs {
+        op: "create".into(),
+        item_id: Some(id.into()),
+        title: Some(id.into()),
+        cron: Some("0 8 * * *".into()),
+        target_name: Some("shared_id".into()),
+        ..Default::default()
+    };
+    tool.call(&mut ctx, create("first")).await?;
+    assert!(tool.call(&mut ctx, create("second")).await.is_err());
+    assert!(store.get_tracked_item("second")?.is_none());
+    assert!(
+        store
+            .get_proactive_research_state("tracked_item", "second")?
+            .is_none()
+    );
+    assert_eq!(
+        store
+            .get_scheduled_job("shared_id")?
+            .unwrap()
+            .tracked_item_id
+            .as_deref(),
+        Some("first")
+    );
+    let manual = TrackingTool {
+        default_bind_tracking: false,
+        ..tool
+    };
+    let result = manual
+        .call(
+            &mut ctx,
+            TrackingToolArgs {
+                op: "create".into(),
+                title: Some("Manual".into()),
+                item_id: Some("manual".into()),
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert_eq!(result["auto_scheduled"], false);
+    assert_eq!(result["subscriptions"], json!([]));
+    assert!(
+        store
+            .get_proactive_research_state("tracked_item", "manual")?
+            .is_none()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn out_of_order_research_notifies_only_its_own_updates() -> Result<()> {
+    use aumn_agent::store::{NewProactivityReport, ValidatedProposedTrackedUpdate};
+    let tmp = TempDir::new()?;
+    let path = tmp.path().join("agent.db");
+    let store = Store::open(&path)?;
+    let tool = TrackingTool {
+        store: store.clone(),
+        timezone: "UTC".into(),
+        origin_channel: None,
+        origin_chat_id: None,
+        scheduler_enabled: true,
+        static_cron_tasks: vec![],
+        hooks_enabled: false,
+        patrol_enabled: false,
+        hooks_seed_builtins: false,
+        default_bind_tracking: true,
+    };
+    tool.call(
+        &mut ToolContext::new(),
+        TrackingToolArgs {
+            op: "create".into(),
+            title: Some("Test".into()),
+            item_id: Some("item".into()),
+            ..Default::default()
+        },
+    )
+    .await?;
+    for run in ["earlier", "later"] {
+        let update = ValidatedProposedTrackedUpdate {
+            title: run.into(),
+            current_state: run.into(),
+            description: String::new(),
+            effective_at_ms: None,
+            source_kind: Some("hook".into()),
+            source_event_id: Some(run.into()),
+            source_ref: None,
+        };
+        store.stage_tracking_research_updates(run, "item", "hook", &[update], None)?;
+        store.submit_proactivity_report(
+            &NewProactivityReport {
+                report_id: run.into(),
+                source_kind: "tracking_research".into(),
+                trigger_kind: "hook".into(),
+                tracked_item_id: Some("item".into()),
+                goal_id: None,
+                title: run.into(),
+                report_markdown: run.into(),
+                artifacts_json: "[]".into(),
+                proposals_json: "[]".into(),
+                appended_updates: 1,
+                urgent: false,
+                target_channel: None,
+                target_chat_id: None,
+            },
+            true,
+            now_ms(),
+        )?;
+    }
+    drop(tool);
+    drop(store);
+    let store = Store::open(&path)?;
+    store.commit_proactivity_report_notify(
+        "earlier",
+        "selected",
+        Some("telegram".into()),
+        Some("123".into()),
+        None,
+        vec!["earlier".into()],
+        true,
+        now_ms(),
+    )?;
+    let (_, updates) = store.get_tracked_item_with_timeline("item", 10)?.unwrap();
+    let notified: Vec<_> = updates
+        .iter()
+        .filter(|u| u.notified)
+        .map(|u| u.title.as_str())
+        .collect();
+    assert_eq!(notified, ["earlier"]);
+    store.set_tracked_item_status("item", "paused", None)?;
+    assert!(
+        store
+            .list_tracked_items(Some("active"), None, 10)?
+            .is_empty()
+    );
+    assert_eq!(store.list_tracked_items(Some("paused"), None, 10)?.len(), 1);
+    assert!(!store.is_tracked_item_active("item")?);
+    assert!(
+        store
+            .commit_proactivity_report_notify(
+                "later",
+                "late",
+                Some("telegram".into()),
+                Some("123".into()),
+                None,
+                vec!["later".into()],
+                true,
+                now_ms()
+            )?
+            .is_none()
+    );
+    store.set_tracked_item_status("item", "active", None)?;
+    assert!(store.is_tracked_item_active("item")?);
+    Ok(())
 }

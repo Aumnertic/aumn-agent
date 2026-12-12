@@ -93,6 +93,7 @@ fn build_tracking_tool(store: &Store) -> TrackingTool {
         hooks_enabled: true,
         patrol_enabled: true,
         hooks_seed_builtins: true,
+        default_bind_tracking: true,
     }
 }
 

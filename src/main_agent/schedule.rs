@@ -40,6 +40,21 @@ struct ScheduledDeliverySelection {
 }
 
 impl MainAgent {
+    fn report_destination(
+        &self,
+        channel: Option<&str>,
+        chat_id: Option<&str>,
+    ) -> Option<(Arc<dyn crate::channels::Channel>, String)> {
+        let ch = self.channels.for_delivery(channel)?;
+        if !ch.is_enabled() {
+            return None;
+        }
+        let chat_id = crate::store::clean_non_empty_opt(chat_id)
+            .or_else(|| ch.default_chat_id())
+            .filter(|id| !id.trim().is_empty())?;
+        Some((ch, chat_id))
+    }
+
     fn select_schedule_worker_model(
         &self,
     ) -> Result<rig_core::DynModel<rig_core::operation::Completion>> {
@@ -79,6 +94,30 @@ impl MainAgent {
             return Ok(());
         };
 
+        let result = self.execute_claimed_job(&job, &occ, &claim_token).await;
+        // Setup, tracking and persistence failures must release the occurrence
+        // just like a model timeout. Otherwise the retried wakeup sees a busy
+        // lease, returns success, and leaves the job stranded until restart.
+        if let Err(err) = &result {
+            self.store.fail_job_occurrence_attempt(
+                occurrence_id,
+                &claim_token,
+                &format!("{err:#}"),
+                job.max_retries,
+                now_ms(),
+            )?;
+        }
+        crate::tools::schedule::refresh_existing_schedule_projections(&self.store, &self.cfg);
+        result
+    }
+
+    async fn execute_claimed_job(
+        &self,
+        job: &crate::store::ScheduledJobRecord,
+        occ: &crate::store::JobOccurrenceRecord,
+        claim_token: &str,
+    ) -> Result<()> {
+        let occurrence_id = &occ.occurrence_id;
         let timeout_dur = Duration::from_secs(job.timeout_secs.max(10) as u64);
 
         // Tracking-bound scheduled check: preserve 100% of Tracking Research Worker timeline & runs semantics
@@ -86,7 +125,7 @@ impl MainAgent {
             if !self.cfg.tracking.enabled || !self.store.is_tracked_item_active(item_id)? {
                 self.store.record_tracking_job_occurrence_outcome(
                     occurrence_id,
-                    &claim_token,
+                    claim_token,
                     "",
                     "skip",
                     "tracked item inactive or tracking disabled",
@@ -106,7 +145,7 @@ impl MainAgent {
                 }
                 self.store.record_tracking_job_occurrence_outcome(
                     occurrence_id,
-                    &claim_token,
+                    claim_token,
                     &existing.summary,
                     &existing.decision,
                     &existing.reason,
@@ -123,9 +162,11 @@ impl MainAgent {
                 "定时复查计划时刻：{scheduled_at}\n当前时刻：{current_time}\n复查任务（{}）：{}",
                 job.title, job.body
             );
-            let drained_clues = self
-                .store
-                .drain_due_pending_tracking_research(item_id, occ.planned_at_ms.max(now_ms()))?;
+            let drained_clues = self.store.drain_due_pending_tracking_research(
+                item_id,
+                occ.planned_at_ms.max(now_ms()),
+                &run_id,
+            )?;
             if !drained_clues.is_empty() {
                 candidate_context.push_str("\n\n【本周期累积待复查线索】\n");
                 candidate_context.push_str(&drained_clues.join("\n---\n"));
@@ -140,13 +181,14 @@ impl MainAgent {
                     &self.inbox,
                     &self.cal,
                     self.memory_ref(),
-                    &run_id,
+                    &format!("sched_track_{occurrence_id}"),
                     item_id,
                     &format!("cron:{}", job.job_id),
                     &candidate_context,
                     job.target_channel.as_deref(),
                     job.target_chat_id.as_deref(),
                     Some(&job.job_id),
+                    Some((occurrence_id, claim_token)),
                 ),
             )
             .await;
@@ -155,7 +197,7 @@ impl MainAgent {
                 Ok(Ok(crate::tracking::StagedTrackingWorkerOutcome::InactiveAbort(aborted))) => {
                     self.store.record_tracking_job_occurrence_outcome(
                         occurrence_id,
-                        &claim_token,
+                        claim_token,
                         &aborted.summary,
                         &aborted.decision,
                         &aborted.reason,
@@ -165,60 +207,23 @@ impl MainAgent {
                     return Ok(());
                 }
                 Ok(Ok(crate::tracking::StagedTrackingWorkerOutcome::Staged {
-                    appended_updates,
                     candidate_markdown,
                     ..
                 })) => {
-                    let meta_key = format!("sched_track_meta:{occurrence_id}");
-                    self.store.set_kv(
-                        &meta_key,
-                        &serde_json::json!({
-                            "item_id": item_id,
-                            "appended_updates": appended_updates,
-                        })
-                        .to_string(),
-                    )?;
                     let now = now_ms();
                     self.store.submit_job_worker_report(
                         occurrence_id,
-                        &claim_token,
+                        claim_token,
                         &candidate_markdown,
                         now,
                     )?;
-                    crate::tools::schedule::refresh_existing_schedule_projections(
-                        &self.store,
-                        &self.cfg,
-                    );
                     return Ok(());
                 }
-                Ok(Err(err)) => {
-                    let _ = self.store.fail_job_occurrence_attempt(
-                        occurrence_id,
-                        &claim_token,
-                        &format!("{err:#}"),
-                        job.max_retries,
-                        now_ms(),
-                    );
-                    crate::tools::schedule::refresh_existing_schedule_projections(
-                        &self.store,
-                        &self.cfg,
-                    );
-                    return Err(err);
-                }
+                Ok(Err(err)) => return Err(err),
                 Err(_) => {
-                    let err = anyhow!("scheduled tracking worker timed out after {timeout_dur:?}");
-                    let _ = self.store.fail_job_occurrence_attempt(
-                        occurrence_id,
-                        &claim_token,
-                        &err.to_string(),
-                        job.max_retries,
-                        now_ms(),
-                    );
-                    crate::tools::schedule::refresh_existing_schedule_projections(
-                        &self.store,
-                        &self.cfg,
-                    );
-                    return Err(err);
+                    return Err(anyhow!(
+                        "scheduled tracking worker timed out after {timeout_dur:?}"
+                    ));
                 }
             }
         }
@@ -290,40 +295,20 @@ impl MainAgent {
         let report_markdown = match worker_res {
             Ok(Ok(resp)) => resp.output().trim().to_string(),
             Ok(Err(err)) => {
-                let err = anyhow::Error::new(err).context("scheduled job worker model call failed");
-                let _ = self.store.fail_job_occurrence_attempt(
-                    occurrence_id,
-                    &claim_token,
-                    &format!("{err:#}"),
-                    job.max_retries,
-                    now_ms(),
+                return Err(
+                    anyhow::Error::new(err).context("scheduled job worker model call failed")
                 );
-                crate::tools::schedule::refresh_existing_schedule_projections(
-                    &self.store,
-                    &self.cfg,
-                );
-                return Err(err);
             }
             Err(_) => {
-                let err = anyhow!("scheduled job worker timed out after {timeout_dur:?}");
-                let _ = self.store.fail_job_occurrence_attempt(
-                    occurrence_id,
-                    &claim_token,
-                    &err.to_string(),
-                    job.max_retries,
-                    now_ms(),
-                );
-                crate::tools::schedule::refresh_existing_schedule_projections(
-                    &self.store,
-                    &self.cfg,
-                );
-                return Err(err);
+                return Err(anyhow!(
+                    "scheduled job worker timed out after {timeout_dur:?}"
+                ));
             }
         };
 
         self.store.submit_job_worker_report(
             occurrence_id,
-            &claim_token,
+            claim_token,
             &report_markdown,
             now_ms(),
         )?;
@@ -372,7 +357,7 @@ impl MainAgent {
         {
             self.store.commit_scheduled_report_skip(
                 occurrence_id,
-                "linked tracked item already completed",
+                "linked tracked item inactive or paused",
                 true,
                 now,
             )?;
@@ -391,17 +376,9 @@ impl MainAgent {
 
         // If target channel or chat destination is temporarily unavailable, hold the persisted
         // report in `deferred` state and retry later without re-running the worker!
-        let ch = self.channels.resolve(
-            crate::store::clean_non_empty_opt(job.target_channel.as_deref()).as_deref(),
-        );
-        let target_chat_id = crate::store::clean_non_empty_opt(job.target_chat_id.as_deref())
-            .or_else(|| ch.default_chat_id());
-        if !self.channels.any_enabled()
-            || !ch.is_enabled()
-            || target_chat_id
-                .as_deref()
-                .is_none_or(|cid| cid.trim().is_empty())
-        {
+        let Some((ch, chat_id)) =
+            self.report_destination(job.target_channel.as_deref(), job.target_chat_id.as_deref())
+        else {
             self.store.commit_scheduled_report_defer(
                 occurrence_id,
                 "target channel or chat unavailable; holding report for recovery",
@@ -410,8 +387,7 @@ impl MainAgent {
                 now,
             )?;
             return Ok(());
-        }
-        let chat_id = target_chat_id.expect("checked non-empty chat_id");
+        };
 
         let logical_key = format!("{}:{chat_id}", ch.name());
         let active_session_key = self.store.current_active_session_key(&logical_key)?;
@@ -624,9 +600,7 @@ impl MainAgent {
 
         let now = now_ms();
         if let Some(item_id) = report.tracked_item_id.as_deref().filter(|s| !s.is_empty())
-            && (!self.cfg.tracking.enabled
-                || !self.store.is_tracked_item_active(item_id)?
-                || self.store.is_tracked_item_cal_paused(item_id)?)
+            && (!self.cfg.tracking.enabled || !self.store.is_tracked_item_active(item_id)?)
         {
             self.store.commit_proactivity_report_skip(
                 report_id,
@@ -647,17 +621,10 @@ impl MainAgent {
             return Ok(());
         }
 
-        let ch = self.channels.resolve(
-            crate::store::clean_non_empty_opt(report.target_channel.as_deref()).as_deref(),
-        );
-        let target_chat_id = crate::store::clean_non_empty_opt(report.target_chat_id.as_deref())
-            .or_else(|| ch.default_chat_id());
-        if !self.channels.any_enabled()
-            || !ch.is_enabled()
-            || target_chat_id
-                .as_deref()
-                .is_none_or(|cid| cid.trim().is_empty())
-        {
+        let Some((ch, chat_id)) = self.report_destination(
+            report.target_channel.as_deref(),
+            report.target_chat_id.as_deref(),
+        ) else {
             self.store.commit_proactivity_report_defer(
                 report_id,
                 "target channel or chat unavailable; holding candidate report for recovery",
@@ -666,8 +633,7 @@ impl MainAgent {
                 now,
             )?;
             return Ok(());
-        }
-        let chat_id = target_chat_id.expect("checked non-empty chat_id");
+        };
 
         let logical_key = format!("{}:{chat_id}", ch.name());
         let active_session_key = self.store.current_active_session_key(&logical_key)?;
@@ -874,18 +840,13 @@ impl MainAgent {
         else {
             return Ok(());
         };
-        if proposals.is_empty() {
+        if proposals.is_empty() || report.delivery_status != "notified" {
             return Ok(());
         }
-        let ch = self.channels.resolve(
-            crate::store::clean_non_empty_opt(report.target_channel.as_deref()).as_deref(),
-        );
-        if !ch.is_enabled() {
-            return Ok(());
-        }
-        let Some(chat_id) = crate::store::clean_non_empty_opt(report.target_chat_id.as_deref())
-            .or_else(|| ch.default_chat_id())
-        else {
+        let Some((ch, chat_id)) = self.report_destination(
+            report.target_channel.as_deref(),
+            report.target_chat_id.as_deref(),
+        ) else {
             return Ok(());
         };
         let sent_key = format!("proactivity_cards_sent:{}", report.report_id);

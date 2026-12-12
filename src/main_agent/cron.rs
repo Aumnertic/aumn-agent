@@ -61,6 +61,7 @@ impl MainAgent {
             let drained_clues = self.store.drain_due_pending_tracking_research(
                 item_id,
                 occurrence.scheduled_at_ms.max(crate::store::now_ms()),
+                &run_id,
             )?;
             if !drained_clues.is_empty() {
                 candidate_context.push_str("\n\n【本周期累积待复查线索】\n");
@@ -80,6 +81,7 @@ impl MainAgent {
                 task.target_channel.as_deref(),
                 task.target_chat_id.as_deref(),
                 Some(&task.task_id),
+                None,
             )
             .await?;
             match staged {

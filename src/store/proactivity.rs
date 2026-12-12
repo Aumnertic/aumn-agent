@@ -173,6 +173,15 @@ pub(crate) fn enroll_proactive_research_in_tx(
     Ok(())
 }
 
+#[derive(Debug, Eq, Hash, PartialEq)]
+pub(crate) struct BriefingReport {
+    scheduled: bool,
+    id: String,
+    pub title: String,
+    pub markdown: String,
+    updated_at_ms: i64,
+}
+
 impl Store {
     pub fn enroll_proactive_research_subject(
         &self,
@@ -252,21 +261,44 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    fn daily_count(conn: &rusqlite::Connection, daily_date: &str) -> Result<usize> {
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT value_json FROM runtime_kv WHERE key = ?1",
+                [KV_DAILY_GLOBAL_RESEARCH],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(raw
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .filter(|v| v["date"].as_str() == Some(daily_date))
+            .and_then(|v| v["count"].as_u64())
+            .unwrap_or_default() as usize)
+    }
+
     pub fn global_proactive_research_runs_on_date(&self, daily_date: &str) -> Result<usize> {
-        let Some(raw) = self.get_kv(KV_DAILY_GLOBAL_RESEARCH)? else {
-            return Ok(0);
-        };
-        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
-            return Ok(0);
-        };
-        if val.get("date").and_then(Value::as_str) == Some(daily_date) {
-            Ok(val
-                .get("count")
-                .and_then(Value::as_u64)
-                .unwrap_or(0) as usize)
-        } else {
-            Ok(0)
+        Self::daily_count(&self.lock(), daily_date)
+    }
+
+    fn take_daily_budget_in(tx: &Transaction<'_>, date: &str, limit: usize) -> Result<bool> {
+        let count = Self::daily_count(tx, date)?;
+        if count >= limit {
+            return Ok(false);
         }
+        Self::set_kv_in(
+            tx,
+            KV_DAILY_GLOBAL_RESEARCH,
+            &json!({ "date": date, "count": count + 1 }).to_string(),
+        )?;
+        Ok(true)
+    }
+
+    pub(crate) fn take_research_budget(&self, date: &str, limit: usize) -> Result<bool> {
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let ok = Self::take_daily_budget_in(&tx, date, limit)?;
+        tx.commit()?;
+        Ok(ok)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -300,7 +332,7 @@ impl Store {
             .as_ref()
             .map_or(0, |s| s.consecutive_no_progress.max(0));
         let (next_no_prog, cooldown_secs) = if made_progress {
-            (0, base_cooldown_secs.min(max_cooldown_secs.max(base_cooldown_secs)))
+            (0, base_cooldown_secs)
         } else {
             let n = prev_no_prog.saturating_add(1);
             let shift = (n.saturating_sub(1)).clamp(0, 6) as u32;
@@ -308,8 +340,8 @@ impl Store {
             let secs = base_cooldown_secs.saturating_mul(1u64 << shift).min(cap);
             (n, secs)
         };
-        let cooldown_until_ms =
-            now.saturating_add((cooldown_secs as i64).saturating_mul(1_000));
+        let cooldown_until_ms = now
+            .saturating_add(i64::try_from(cooldown_secs.saturating_mul(1_000)).unwrap_or(i64::MAX));
         let next_daily_count = match existing.as_ref() {
             Some(prev) if prev.daily_date == daily_date => prev.daily_run_count.saturating_add(1),
             _ => 1,
@@ -351,23 +383,7 @@ impl Store {
         )?;
 
         if increment_global {
-            let prev_global: Option<String> = tx
-                .query_row(
-                    "SELECT value_json FROM runtime_kv WHERE key = ?1",
-                    [KV_DAILY_GLOBAL_RESEARCH],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            let prev_count = prev_global
-                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-                .filter(|v| v.get("date").and_then(Value::as_str) == Some(daily_date))
-                .and_then(|v| v.get("count").and_then(Value::as_u64))
-                .unwrap_or(0);
-            Self::set_kv_in(
-                &tx,
-                KV_DAILY_GLOBAL_RESEARCH,
-                &json!({ "date": daily_date, "count": prev_count + 1 }).to_string(),
-            )?;
+            Self::take_daily_budget_in(&tx, daily_date, usize::MAX)?;
         }
 
         let saved = tx.query_row(
@@ -390,9 +406,44 @@ impl Store {
         updates: &[ValidatedProposedTrackedUpdate],
         linked_cron_task_id: Option<&str>,
     ) -> Result<StagedTrackingResearchOutcome> {
+        self.stage_tracking_research_updates_with_claim(
+            run_id,
+            item_id,
+            trigger_kind,
+            updates,
+            linked_cron_task_id,
+            None,
+        )
+    }
+
+    pub(crate) fn stage_tracking_research_updates_with_claim(
+        &self,
+        run_id: &str,
+        item_id: &str,
+        trigger_kind: &str,
+        updates: &[ValidatedProposedTrackedUpdate],
+        linked_cron_task_id: Option<&str>,
+        worker_claim: Option<(&str, &str)>,
+    ) -> Result<StagedTrackingResearchOutcome> {
         let mut conn = self.lock();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let now = now_ms();
+
+        // A model call can finish after an edit, rebind or lease recovery.
+        // Verify ownership before appending anything to the shared timeline.
+        if let Some((occurrence_id, token)) = worker_claim {
+            let owns_claim: bool = tx.query_row(
+                "SELECT EXISTS (
+                    SELECT 1 FROM job_occurrences o JOIN scheduled_jobs j ON j.job_id = o.job_id
+                    WHERE o.occurrence_id = ?1 AND o.claim_token = ?2 AND o.status = 'running'
+                      AND j.version = o.job_version AND j.tracked_item_id = ?3
+                      AND j.status = 'active' AND j.enabled = 1
+                 )",
+                params![occurrence_id, token, item_id],
+                |r| r.get(0),
+            )?;
+            anyhow::ensure!(owns_claim, "scheduled tracking worker lost its claim");
+        }
 
         let insert_abort = |tx: &Transaction<'_>, reason: &str| -> Result<TrackingResearchRun> {
             let aborted = TrackingResearchRun {
@@ -526,6 +577,10 @@ impl Store {
                     clean_non_empty_opt(upd.source_ref.as_deref()),
                 ],
             )?;
+            tx.execute(
+                "INSERT INTO tracking_research_updates (run_id, update_id) VALUES (?1, ?2)",
+                params![run_id, update_id],
+            )?;
             update_ids.push(update_id);
             appended += 1;
         }
@@ -557,6 +612,21 @@ impl Store {
             origin_channel: clean_non_empty_opt(origin_channel.as_deref()),
             origin_chat_id: clean_non_empty_opt(origin_chat_id.as_deref()),
         })
+    }
+
+    pub(super) fn mark_research_updates_notified(
+        tx: &Transaction<'_>,
+        run_id: &str,
+        item_id: &str,
+    ) -> Result<()> {
+        tx.execute(
+            "UPDATE tracked_item_updates SET notified = 1
+             WHERE item_id = ?1 AND update_id IN (
+                SELECT update_id FROM tracking_research_updates WHERE run_id = ?2
+             )",
+            params![item_id, run_id],
+        )?;
+        Ok(())
     }
 
     pub fn submit_proactivity_report(
@@ -762,14 +832,14 @@ impl Store {
                 |r| r.get(0),
             )?;
             if !active || paused {
-                drop(tx);
-                drop(conn);
-                self.commit_proactivity_report_skip(
+                Self::commit_proactivity_report_skip_in(
+                    &tx,
                     report_id,
                     "tracked item became inactive or paused before delivery",
                     true,
                     now,
                 )?;
+                tx.commit()?;
                 return Ok(None);
             }
         }
@@ -835,18 +905,7 @@ impl Store {
         )?;
 
         if let Some(item_id) = report.tracked_item_id.as_deref() {
-            if report.appended_updates > 0 {
-                tx.execute(
-                    "UPDATE tracked_item_updates
-                     SET notified = 1
-                     WHERE update_id IN (
-                         SELECT update_id FROM tracked_item_updates
-                         WHERE item_id = ?1 AND notified = 0
-                         ORDER BY seq DESC LIMIT ?2
-                     )",
-                    params![item_id, report.appended_updates as i64],
-                )?;
-            }
+            Self::mark_research_updates_notified(&tx, report_id, item_id)?;
             tx.execute(
                 "INSERT OR IGNORE INTO tracking_research_runs (
                     run_id, item_id, trigger_kind, appended_updates, decision,
@@ -930,6 +989,18 @@ impl Store {
     ) -> Result<()> {
         let mut conn = self.lock();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::commit_proactivity_report_skip_in(&tx, report_id, reason, aborted, now)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(super) fn commit_proactivity_report_skip_in(
+        tx: &rusqlite::Transaction<'_>,
+        report_id: &str,
+        reason: &str,
+        aborted: bool,
+        now: i64,
+    ) -> Result<()> {
         let Some(report) = tx
             .query_row(
                 &format!(
@@ -981,117 +1052,85 @@ impl Store {
                 ],
             )?;
         }
-        tx.commit()?;
         Ok(())
     }
 
-    /// Consumes any `deferred` reports tagged with `defer_condition = 'next_briefing'` when a
-    /// morning or evening briefing is being assembled, folding their content into the briefing
-    /// so they never stay dangling in `deferred` forever!
-    pub fn consume_briefing_deferred_reports(&self, now: i64) -> Result<Vec<String>> {
-        let mut conn = self.lock();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut notes = Vec::new();
+    pub(crate) fn briefing_reports(&self, chat_id: Option<&str>) -> Result<Vec<BriefingReport>> {
+        Self::briefing_reports_in(&self.lock(), chat_id)
+    }
 
-        let proact_rows = {
-            let mut stmt = tx.prepare(
-                "SELECT report_id, title, report_markdown, tracked_item_id, trigger_kind, appended_updates
-                 FROM proactivity_reports
-                 WHERE delivery_status = 'deferred' AND defer_condition = 'next_briefing'
-                 ORDER BY created_at_ms ASC",
-            )?;
-            let mapped = stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, Option<String>>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, i64>(5)?,
-                ))
-            })?;
-            mapped.collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        for (rid, title, md, item_id, trig, appended) in proact_rows {
-            notes.push(format!("- 【{title}】{}", md.trim()));
-            tx.execute(
-                "UPDATE proactivity_reports
-                 SET delivery_status = 'skipped',
-                     decision = 'skip',
-                     decision_reason = 'folded_into_briefing',
-                     defer_until_ms = NULL,
-                     decided_at_ms = ?2,
-                     updated_at_ms = ?2
-                 WHERE report_id = ?1",
-                params![rid, now],
-            )?;
-            let ev_id = format!("{PROACTIVITY_DELIVERY_EVENT_PREFIX}{rid}");
+    fn briefing_reports_in(
+        conn: &rusqlite::Connection,
+        chat_id: Option<&str>,
+    ) -> Result<Vec<BriefingReport>> {
+        let mut stmt = conn.prepare(
+            "WITH candidates AS (
+                SELECT 0 AS scheduled, report_id AS id, title, report_markdown, tracked_item_id,
+                       target_channel, target_chat_id, created_at_ms, updated_at_ms
+                FROM proactivity_reports
+                WHERE delivery_status = 'deferred' AND defer_condition = 'next_briefing'
+                UNION ALL
+                SELECT 1, r.occurrence_id, j.title, r.report_markdown, j.tracked_item_id,
+                       j.target_channel, j.target_chat_id, r.created_at_ms, r.updated_at_ms
+                FROM job_worker_reports r JOIN scheduled_jobs j ON j.job_id = r.job_id
+                WHERE r.delivery_status = 'deferred' AND r.defer_condition = 'next_briefing'
+                  AND j.enabled = 1 AND j.status = 'active' AND j.version = r.job_version
+             )
+             SELECT scheduled, id, title, report_markdown, updated_at_ms FROM candidates AS c
+             WHERE (target_channel IS NULL OR target_channel = 'telegram')
+               AND (target_chat_id IS NULL OR target_chat_id = ?1)
+               AND (tracked_item_id IS NULL OR (
+                    EXISTS (SELECT 1 FROM tracked_items WHERE item_id = c.tracked_item_id AND status = 'active')
+                    AND NOT EXISTS (SELECT 1 FROM runtime_kv WHERE key = 'cal_tracking_paused:' || c.tracked_item_id AND value_json = '1')
+               ))
+             ORDER BY created_at_ms, scheduled, id",
+        )?;
+        let rows = stmt.query_map([chat_id], |r| {
+            Ok(BriefingReport {
+                scheduled: r.get(0)?,
+                id: r.get(1)?,
+                title: r.get(2)?,
+                markdown: r.get(3)?,
+                updated_at_ms: r.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(super) fn fold_briefing_reports(
+        tx: &Transaction<'_>,
+        chat_id: Option<&str>,
+        snapshot: &[BriefingReport],
+    ) -> Result<()> {
+        if snapshot.is_empty() {
+            return Ok(());
+        }
+        // The model ran outside the transaction. If any input became stale,
+        // roll back the outbox insert and let the next tick regenerate it.
+        let current: std::collections::HashSet<_> = Self::briefing_reports_in(tx, chat_id)?
+            .into_iter()
+            .collect();
+        let now = now_ms();
+        for report in snapshot {
+            anyhow::ensure!(
+                current.contains(report),
+                "deferred report changed during briefing"
+            );
+            let reason = "folded_into_briefing";
+            let prefix = if report.scheduled {
+                Self::commit_scheduled_report_skip_in(tx, &report.id, reason, false, now)?;
+                super::JOB_DELIVERY_EVENT_PREFIX
+            } else {
+                Self::commit_proactivity_report_skip_in(tx, &report.id, reason, false, now)?;
+                PROACTIVITY_DELIVERY_EVENT_PREFIX
+            };
             tx.execute(
                 "UPDATE wakeup_events SET status = 'done', updated_at_ms = ?2
                  WHERE event_id = ?1 AND status = 'pending'",
-                params![ev_id, now],
-            )?;
-            if let Some(iid) = item_id {
-                tx.execute(
-                    "INSERT OR IGNORE INTO tracking_research_runs (
-                        run_id, item_id, trigger_kind, appended_updates, decision,
-                        reason, summary, delivery_id, delivered, created_at_ms
-                     ) VALUES (?1, ?2, ?3, ?4, 'skip', 'folded_into_briefing', ?5, NULL, 0, ?6)",
-                    params![rid, iid, trig, appended, md, now],
-                )?;
-            }
-        }
-
-        let sched_rows = {
-            let mut stmt = tx.prepare(
-                "SELECT r.occurrence_id, j.title, r.report_markdown, r.job_id
-                 FROM job_worker_reports AS r
-                 JOIN scheduled_jobs AS j ON j.job_id = r.job_id
-                 WHERE r.delivery_status = 'deferred' AND r.defer_condition = 'next_briefing'
-                 ORDER BY r.created_at_ms ASC",
-            )?;
-            let mapped = stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                ))
-            })?;
-            mapped.collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        for (occ_id, title, md, job_id) in sched_rows {
-            notes.push(format!("- 【{title}】{}", md.trim()));
-            tx.execute(
-                "UPDATE job_worker_reports
-                 SET delivery_status = 'skipped',
-                     decision = 'skip',
-                     decision_reason = 'folded_into_briefing',
-                     defer_until_ms = NULL,
-                     decided_at_ms = ?2,
-                     updated_at_ms = ?2
-                 WHERE occurrence_id = ?1",
-                params![occ_id, now],
-            )?;
-            tx.execute(
-                "UPDATE job_occurrences SET status = 'handed_off', updated_at_ms = ?2 WHERE occurrence_id = ?1",
-                params![occ_id, now],
-            )?;
-            tx.execute(
-                "UPDATE scheduled_jobs SET status = 'completed', updated_at_ms = ?2
-                 WHERE job_id = ?1 AND schedule_kind = 'once' AND status = 'active'",
-                params![job_id, now],
-            )?;
-            let ev_id = format!("job_delivery:{occ_id}");
-            tx.execute(
-                "UPDATE wakeup_events SET status = 'done', updated_at_ms = ?2
-                 WHERE event_id = ?1 AND status = 'pending'",
-                params![ev_id, now],
+                params![format!("{prefix}{}", report.id), now],
             )?;
         }
-
-        tx.commit()?;
-        Ok(notes)
+        Ok(())
     }
 
     /// Resolves a private fallback destination chat ID from historical authorized interactions,
@@ -1199,5 +1238,23 @@ impl Store {
         }
 
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn research_attempt_budget_is_shared_across_connections_and_resets_daily() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let db = tmp.path().join("agent.db");
+        let a = Store::open(&db)?;
+        let b = Store::open(&db)?;
+        assert!(a.take_research_budget("2026-12-11", 1)?);
+        assert!(!b.take_research_budget("2026-12-11", 1)?);
+        assert!(b.take_research_budget("2026-12-12", 1)?);
+        assert_eq!(a.global_proactive_research_runs_on_date("2026-12-12")?, 1);
+        Ok(())
     }
 }
