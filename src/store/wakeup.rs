@@ -185,6 +185,68 @@ impl Store {
                         false
                     }
                 }
+                "worker_handoff" if event.event_id.starts_with("job_delivery:") => {
+                    let occ_id = serde_json::from_str::<Value>(&event.payload_json)
+                        .ok()
+                        .and_then(|v| {
+                            v.get("occurrence_id")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned)
+                        })
+                        .or_else(|| {
+                            event
+                                .event_id
+                                .strip_prefix("job_delivery:")
+                                .map(str::to_owned)
+                        });
+                    match occ_id {
+                        Some(oid) => tx
+                            .query_row(
+                                "SELECT EXISTS(
+                                    SELECT 1 FROM job_worker_reports
+                                    WHERE occurrence_id = ?1
+                                      AND delivery_status IN ('pending_selection', 'deferred')
+                                )",
+                                [&oid],
+                                |r| r.get::<_, bool>(0),
+                            )?
+                            && matches!(status.as_str(), "done" | "failed"),
+                        None => false,
+                    }
+                }
+                "worker_handoff"
+                    if event
+                        .event_id
+                        .starts_with(super::proactivity::PROACTIVITY_DELIVERY_EVENT_PREFIX) =>
+                {
+                    let rid = serde_json::from_str::<Value>(&event.payload_json)
+                        .ok()
+                        .and_then(|v| {
+                            v.get("report_id")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned)
+                        })
+                        .or_else(|| {
+                            event
+                                .event_id
+                                .strip_prefix(super::proactivity::PROACTIVITY_DELIVERY_EVENT_PREFIX)
+                                .map(str::to_owned)
+                        });
+                    match rid {
+                        Some(rid) => tx
+                            .query_row(
+                                "SELECT EXISTS(
+                                    SELECT 1 FROM proactivity_reports
+                                    WHERE report_id = ?1
+                                      AND delivery_status IN ('pending_selection', 'deferred')
+                                )",
+                                [&rid],
+                                |r| r.get::<_, bool>(0),
+                            )?
+                            && matches!(status.as_str(), "done" | "failed"),
+                        None => false,
+                    }
+                }
                 _ => false,
             };
             if should_rearm {
@@ -254,9 +316,19 @@ impl Store {
             tx.execute(
                 "UPDATE wakeup_events
                  SET payload_json = ?2, priority = ?3, respect_quiet = ?4,
-                     available_at_ms = ?5, updated_at_ms = ?6
+                     available_at_ms = ?5, updated_at_ms = ?6,
+                     channel = COALESCE(channel, ?7), chat_id = COALESCE(chat_id, ?8)
                  WHERE event_id = ?1",
-                params![existing_id, merged_payload, prio, quiet, next_avail, now],
+                params![
+                    existing_id,
+                    merged_payload,
+                    prio,
+                    quiet,
+                    next_avail,
+                    now,
+                    event.channel,
+                    event.chat_id,
+                ],
             )?;
             tx.commit()?;
             self.wakeup_notify.notify_waiters();
@@ -351,10 +423,93 @@ impl Store {
                              AND p.chat_id = w.chat_id
                          )
                        )
+                       AND NOT (
+                         w.priority < ?4
+                         AND (
+                           (
+                             w.chat_id IS NOT NULL
+                             AND w.chat_id != ''
+                             AND (
+                               (w.event_id >= 'track_research:' AND w.event_id < 'track_research;')
+                               OR (w.event_id >= 'job_delivery:' AND w.event_id < 'job_delivery;')
+                               OR (w.event_id >= 'proactivity_delivery:' AND w.event_id < 'proactivity_delivery;')
+                               OR (w.event_id >= 'proactive_research:' AND w.event_id < 'proactive_research;')
+                               OR (w.source_kind = 'worker_handoff')
+                               OR (
+                                 w.event_id >= 'job_worker:'
+                                 AND w.event_id < 'job_worker;'
+                                 AND EXISTS (
+                                   SELECT 1 FROM scheduled_jobs AS sj
+                                   WHERE sj.tracked_item_id IS NOT NULL
+                                     AND w.event_id >= ('job_worker:occ:' || sj.job_id || ':')
+                                     AND w.event_id < ('job_worker:occ:' || sj.job_id || ';')
+                                 )
+                               )
+                               OR (
+                                 w.event_id >= 'cron:'
+                                 AND w.event_id < 'cron;'
+                                 AND EXISTS (
+                                   SELECT 1 FROM scheduled_cron_tasks AS ct
+                                   WHERE ct.tracked_item_id IS NOT NULL
+                                     AND w.event_id >= ('cron:' || ct.task_id || ':')
+                                     AND w.event_id < ('cron:' || ct.task_id || ';')
+                                 )
+                               )
+                             )
+                             AND (
+                               EXISTS (
+                                 SELECT 1 FROM wakeup_events AS fg
+                                 WHERE fg.source_kind = 'user_chat'
+                                   AND fg.status IN ('pending', 'processing')
+                                   AND fg.chat_id = w.chat_id
+                                   AND (w.channel IS NULL OR fg.channel IS NULL OR fg.channel = w.channel)
+                               )
+                               OR EXISTS (
+                                 SELECT 1 FROM inbound_updates AS iu
+                                 WHERE iu.status = 'pending'
+                                   AND iu.claimed_at_ms IS NOT NULL
+                                   AND iu.inbound_lane IN ('agent', 'barrier')
+                                   AND iu.chat_id = w.chat_id
+                                   AND (w.channel IS NULL OR iu.channel = w.channel)
+                               )
+                             )
+                           )
+                           OR (
+                             (w.chat_id IS NULL OR w.chat_id = '')
+                             AND (
+                               (w.event_id >= 'job_delivery:' AND w.event_id < 'job_delivery;')
+                               OR (w.event_id >= 'proactivity_delivery:' AND w.event_id < 'proactivity_delivery;')
+                               OR (w.event_id >= 'proactive_research:' AND w.event_id < 'proactive_research;')
+                               OR (w.event_id >= 'track_research:' AND w.event_id < 'track_research;')
+                               OR (w.source_kind = 'worker_handoff')
+                             )
+                             AND (
+                               EXISTS (
+                                 SELECT 1 FROM wakeup_events AS fg
+                                 WHERE fg.source_kind = 'user_chat'
+                                   AND fg.status IN ('pending', 'processing')
+                                   AND (w.channel IS NULL OR fg.channel IS NULL OR fg.channel = w.channel)
+                               )
+                               OR EXISTS (
+                                 SELECT 1 FROM inbound_updates AS iu
+                                 WHERE iu.status = 'pending'
+                                   AND iu.claimed_at_ms IS NOT NULL
+                                   AND iu.inbound_lane IN ('agent', 'barrier')
+                                   AND (w.channel IS NULL OR iu.channel = w.channel)
+                               )
+                             )
+                           )
+                         )
+                       )
                      ORDER BY w.priority DESC, w.available_at_ms ASC, w.created_at_ms ASC
                      LIMIT 1"
                 ),
-                params![now, i64::from(in_quiet_hours), min_priority],
+                params![
+                    now,
+                    i64::from(in_quiet_hours),
+                    min_priority,
+                    PRIORITY_URGENT_HOOK
+                ],
                 read_wakeup,
             )
             .optional()?;
@@ -446,15 +601,26 @@ impl Store {
     ) -> Result<bool> {
         let now = now_ms();
         let next_avail = available_at_ms.max(now);
+        self.defer_wakeup_event_exact(event_id, token, next_avail)
+    }
+
+    pub fn defer_wakeup_event_exact(
+        &self,
+        event_id: &str,
+        token: &str,
+        available_at_ms: i64,
+    ) -> Result<bool> {
+        let now = now_ms();
         let changed = self.lock().execute(
             "UPDATE wakeup_events
              SET status = 'pending',
                  claim_token = NULL,
                  claim_until_ms = 0,
+                 attempts = 0,
                  available_at_ms = ?3,
                  updated_at_ms = ?4
              WHERE event_id = ?1 AND claim_token = ?2 AND status = 'processing'",
-            params![event_id, token, next_avail, now],
+            params![event_id, token, available_at_ms, now],
         )?;
         if changed > 0 {
             self.wakeup_notify.notify_waiters();

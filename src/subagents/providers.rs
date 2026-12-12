@@ -16,7 +16,7 @@ use rig_core::http_client::{
 use rig_core::operation::Completion;
 use rig_core::providers::chatgpt;
 use rig_core::providers::gemini::GeminiConfig;
-use rig_core::providers::openai::OpenAIConfig;
+use rig_core::providers::openai::{OpenAIConfig, wire::DEEPSEEK};
 use rig_core::tool::{Tool, ToolContext, args_schema};
 use rig_core::wasm_compat::WasmBoxedFuture;
 use rig_core::{DynModel, Model};
@@ -152,13 +152,15 @@ impl CodexAuthManager {
         allow_refresh: bool,
     ) -> Self {
         let auth_path = expand_tilde(&auth_path.into());
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(20))
-            .build()
-            .unwrap_or_default();
+        let oauth_token_url = oauth_token_url.into();
+        let mut http_builder = reqwest::Client::builder().timeout(Duration::from_secs(20));
+        if is_loopback_endpoint(&oauth_token_url) {
+            http_builder = http_builder.no_proxy();
+        }
+        let http = http_builder.build().unwrap_or_default();
         Self {
             auth_path,
-            oauth_token_url: oauth_token_url.into(),
+            oauth_token_url,
             oauth_client_id: oauth_client_id.into(),
             allow_refresh,
             http,
@@ -805,6 +807,45 @@ impl HttpMiddleware for CodexOAuthMiddleware {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProviderKind {
+    Gemini,
+    CodexOAuth,
+    DeepSeek,
+    OpenAi,
+    Disabled,
+    Unknown,
+}
+
+pub(crate) fn classify_provider(raw: &str) -> ProviderKind {
+    let normalized = raw.trim();
+    if normalized.eq_ignore_ascii_case("gemini")
+        || normalized.eq_ignore_ascii_case("ai_studio")
+        || normalized.eq_ignore_ascii_case("ai_studio_gemini")
+    {
+        ProviderKind::Gemini
+    } else if normalized.eq_ignore_ascii_case("codex_oauth")
+        || normalized.eq_ignore_ascii_case("chatgpt")
+        || normalized.eq_ignore_ascii_case("codex")
+    {
+        ProviderKind::CodexOAuth
+    } else if normalized.eq_ignore_ascii_case("deepseek") {
+        ProviderKind::DeepSeek
+    } else if normalized.eq_ignore_ascii_case("openai")
+        || normalized.eq_ignore_ascii_case("openai_chat")
+        || normalized.eq_ignore_ascii_case("openai_compatible")
+    {
+        ProviderKind::OpenAi
+    } else if normalized.eq_ignore_ascii_case("disabled")
+        || normalized.eq_ignore_ascii_case("none")
+        || normalized.eq_ignore_ascii_case("off")
+    {
+        ProviderKind::Disabled
+    } else {
+        ProviderKind::Unknown
+    }
+}
+
 pub fn normalize_codex_base_url(endpoint: &str) -> String {
     let trimmed = endpoint.trim_end_matches('/');
     trimmed
@@ -813,11 +854,31 @@ pub fn normalize_codex_base_url(endpoint: &str) -> String {
         .to_string()
 }
 
+pub(crate) fn is_loopback_endpoint(raw: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(raw.trim()) else {
+        return false;
+    };
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let unbracketed = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    unbracketed
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
 #[derive(Clone)]
 pub struct ModelRegistry {
     cfg: AgentConfig,
     codex_auth: CodexAuthManager,
     http: ReqwestClient,
+    http_loopback: ReqwestClient,
     main_reasoning: Option<Reasoning>,
     live_sessions: LiveSessions,
 }
@@ -830,11 +891,19 @@ impl ModelRegistry {
             cfg.models.worker.oauth_client_id.clone(),
             cfg.models.worker.allow_token_refresh,
         );
-        let http = reqwest::Client::builder()
-            .pool_idle_timeout(Duration::from_secs(90))
-            .tcp_keepalive(Duration::from_secs(30))
-            .connect_timeout(Duration::from_secs(10))
-            .redirect(reqwest::redirect::Policy::none())
+        let make_http_builder = || {
+            reqwest::Client::builder()
+                .pool_idle_timeout(Duration::from_secs(90))
+                .tcp_keepalive(Duration::from_secs(30))
+                .connect_timeout(Duration::from_secs(10))
+                .redirect(reqwest::redirect::Policy::none())
+        };
+        let http = make_http_builder()
+            .build()
+            .map(ReqwestClient::from)
+            .unwrap_or_default();
+        let http_loopback = make_http_builder()
+            .no_proxy()
             .build()
             .map(ReqwestClient::from)
             .unwrap_or_default();
@@ -854,6 +923,7 @@ impl ModelRegistry {
             cfg,
             codex_auth,
             http,
+            http_loopback,
             main_reasoning,
             live_sessions: LiveSessions::default(),
         }
@@ -869,15 +939,19 @@ impl ModelRegistry {
         base_url: &str,
         model_name: &str,
     ) -> Result<DynModel<Completion>> {
+        let model = model_name.trim();
+        ensure!(!model.is_empty(), "Gemini model name must not be empty");
         let config = Self::gemini_config(api_key, base_url)?;
-        Ok(config
-            .connect(self.model_http())
-            .completion(model_name)
-            .erase())
+        let http = self.model_http_for(&config.base_url);
+        Ok(config.connect(http).completion(model).erase())
     }
 
-    fn model_http(&self) -> DynHttpClient {
-        DynHttpClient::new(self.http.clone())
+    fn model_http_for(&self, target_base_url: &str) -> DynHttpClient {
+        if is_loopback_endpoint(target_base_url) {
+            DynHttpClient::new(self.http_loopback.clone())
+        } else {
+            DynHttpClient::new(self.http.clone())
+        }
     }
 
     fn gemini_config(api_key: Option<&str>, base_url: &str) -> Result<GeminiConfig> {
@@ -896,8 +970,13 @@ impl ModelRegistry {
             })?;
 
         let mut gemini_cfg = GeminiConfig::new(resolved_key);
-        if !base_url.trim().is_empty() {
-            gemini_cfg = gemini_cfg.with_base_url(base_url.trim());
+        let trimmed_base = base_url.trim();
+        if !trimmed_base.is_empty() {
+            gemini_cfg = gemini_cfg.with_base_url(trimmed_base);
+        } else if let Ok(env_base) = std::env::var("GEMINI_BASE_URL")
+            && !env_base.trim().is_empty()
+        {
+            gemini_cfg = gemini_cfg.with_base_url(env_base.trim());
         }
         Ok(gemini_cfg)
     }
@@ -911,36 +990,57 @@ impl ModelRegistry {
         worker_cfg: &WorkerModelConfig,
         model_name: &str,
     ) -> Result<DynModel<Completion>> {
+        let model = model_name.trim();
+        ensure!(!model.is_empty(), "Codex model name must not be empty");
         let mut openai_cfg =
             OpenAIConfig::with_key(&chatgpt::DIALECT, "codex-oauth-managed-by-middleware");
         openai_cfg.instructions = None;
         openai_cfg.base_url = normalize_codex_base_url(&worker_cfg.codex_endpoint);
 
         let http = self
-            .model_http()
+            .model_http_for(&openai_cfg.base_url)
             .with_middleware(CodexOAuthMiddleware::new(self.codex_auth.clone()));
-        Ok(openai_cfg.connect(http).responses(model_name).erase())
+        Ok(openai_cfg.connect(http).responses(model).erase())
     }
 
     pub fn main_model(&self) -> Result<DynModel<Completion>> {
         self.route_model(&self.cfg.models.main)
     }
 
+    fn implicit_deepseek_fallback(&self) -> Option<&ModelRouteConfig> {
+        self.cfg.models.main_fallback.as_ref().filter(|fb| {
+            classify_provider(&fb.provider) == ProviderKind::DeepSeek
+                && !self.cfg.models.aliases.contains_key("deepseek")
+        })
+    }
+
     pub(crate) fn foreground_aliases(&self) -> impl Iterator<Item = &str> {
         self.cfg
             .models
             .aliases
-            .keys()
-            .map(String::as_str)
-            .filter(|name| valid_model_alias(name))
+            .iter()
+            .filter(|(name, route)| {
+                valid_model_alias(name)
+                    && classify_provider(&route.provider) != ProviderKind::Disabled
+            })
+            .map(|(name, _)| name.as_str())
+            .chain(self.implicit_deepseek_fallback().map(|_| "deepseek"))
     }
 
     pub(crate) fn foreground_alias(&self, name: &str) -> Option<&ModelRouteConfig> {
-        if valid_model_alias(name) {
-            self.cfg.models.aliases.get(name)
-        } else {
-            None
+        if !valid_model_alias(name) {
+            return None;
         }
+        self.cfg
+            .models
+            .aliases
+            .get(name)
+            .filter(|route| classify_provider(&route.provider) != ProviderKind::Disabled)
+            .or_else(|| {
+                (name == "deepseek")
+                    .then(|| self.implicit_deepseek_fallback())
+                    .flatten()
+            })
     }
 
     pub(crate) fn foreground_route(&self, alias: Option<&str>) -> &ModelRouteConfig {
@@ -964,22 +1064,163 @@ impl ModelRegistry {
         }
     }
 
-    pub(crate) fn main_fallback_model(&self) -> Option<Result<DynModel<Completion>>> {
-        let route = self.cfg.models.main_fallback.as_ref()?;
-        Some(match route.provider.as_str() {
-            "codex_oauth" | "chatgpt" | "codex" => self.route_model(route),
-            "gemini" | "ai_studio" | "ai_studio_gemini"
+    pub fn build_deepseek(
+        &self,
+        api_key: Option<&str>,
+        base_url: &str,
+        model_name: &str,
+    ) -> Result<DynModel<Completion>> {
+        let resolved_key = api_key
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| {
+                std::env::var("DEEPSEEK_API_KEY")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
+            .ok_or_else(|| {
+                anyhow!(
+                    "missing DeepSeek API key: set DEEPSEEK_API_KEY or AUMN_MAIN_FALLBACK_API_KEY"
+                )
+            })?;
+        let mut config = OpenAIConfig::with_key(&DEEPSEEK, resolved_key);
+        let trimmed_base = base_url.trim();
+        if !trimmed_base.is_empty() && trimmed_base != "https://generativelanguage.googleapis.com" {
+            config = config.with_base_url(trimmed_base);
+        } else if let Ok(env_base) = std::env::var("DEEPSEEK_BASE_URL")
+            && !env_base.trim().is_empty()
+        {
+            config = config.with_base_url(env_base.trim());
+        }
+        let model = if model_name.trim().is_empty() {
+            "deepseek-chat"
+        } else {
+            model_name.trim()
+        };
+        let http = self.model_http_for(&config.base_url);
+        Ok(config.connect(http).chat(model).erase())
+    }
+
+    pub fn build_openai_chat(
+        &self,
+        api_key: Option<&str>,
+        base_url: &str,
+        model_name: &str,
+    ) -> Result<DynModel<Completion>> {
+        let model = model_name.trim();
+        ensure!(
+            !model.is_empty(),
+            "OpenAI-compatible model name must not be empty"
+        );
+        let resolved_key = api_key
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| {
+                std::env::var("OPENAI_API_KEY")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
+            .ok_or_else(|| anyhow!("missing OpenAI-compatible API key"))?;
+        let mut config = OpenAIConfig::new(resolved_key);
+        let trimmed_base = base_url.trim();
+        if !trimmed_base.is_empty() && trimmed_base != "https://generativelanguage.googleapis.com" {
+            config = config.with_base_url(trimmed_base);
+        } else if let Ok(env_base) = std::env::var("OPENAI_BASE_URL")
+            && !env_base.trim().is_empty()
+        {
+            config = config.with_base_url(env_base.trim());
+        }
+        let http = self.model_http_for(&config.base_url);
+        Ok(config.connect(http).chat(model).erase())
+    }
+
+    pub(crate) fn effective_advisor_route(&self) -> Option<ModelRouteConfig> {
+        let mut route = match &self.cfg.models.advisor {
+            Some(explicit) if classify_provider(&explicit.provider) == ProviderKind::Disabled => {
+                return None;
+            }
+            Some(explicit) => explicit.clone(),
+            None => crate::config::ModelsConfig::default_advisor_route(),
+        };
+        if route
+            .api_key
+            .as_deref()
+            .is_none_or(|key| key.trim().is_empty())
+            && let Ok(key) = std::env::var("AUMN_ADVISOR_API_KEY")
+            && !key.trim().is_empty()
+        {
+            route.api_key = Some(key);
+        }
+        Some(route)
+    }
+
+    pub fn is_advisor_available(&self) -> bool {
+        let Some(route) = self.effective_advisor_route() else {
+            return false;
+        };
+        if classify_provider(&route.provider) == ProviderKind::CodexOAuth
+            && !self.codex_auth.credentials_configured()
+        {
+            return false;
+        }
+        self.route_model(&route).is_ok()
+    }
+
+    pub fn advisor_model(
+        &self,
+    ) -> Result<(ModelRouteConfig, DynModel<Completion>, Option<Reasoning>)> {
+        let route = self
+            .effective_advisor_route()
+            .ok_or_else(|| anyhow!("models.advisor is disabled"))?;
+        let reasoning = route.reasoning_effort.as_deref().and_then(|effort| {
+            let parsed = parse_reasoning_effort(effort);
+            if parsed.is_none() {
+                warn!("unrecognized models.advisor.reasoning_effort, using provider default");
+            }
+            parsed
+        });
+        let model = self.route_model(&route)?;
+        Ok((route, model, reasoning))
+    }
+
+    pub fn main_fallback_model(&self) -> Option<Result<DynModel<Completion>>> {
+        let configured = self.cfg.models.main_fallback.as_ref()?;
+        let kind = classify_provider(&configured.provider);
+        if kind == ProviderKind::Disabled {
+            return None;
+        }
+        let mut route = configured.clone();
+        if route
+            .api_key
+            .as_deref()
+            .is_none_or(|key| key.trim().is_empty())
+            && let Ok(key) = std::env::var("AUMN_MAIN_FALLBACK_API_KEY")
+            && !key.trim().is_empty()
+        {
+            route.api_key = Some(key);
+        }
+        Some(match kind {
+            ProviderKind::CodexOAuth | ProviderKind::DeepSeek | ProviderKind::OpenAi => {
+                self.route_model(&route)
+            }
+            ProviderKind::Gemini
                 if route
                     .api_key
                     .as_deref()
                     .is_some_and(|key| !key.trim().is_empty()) =>
             {
-                self.route_model(route)
+                self.route_model(&route)
             }
-            "gemini" | "ai_studio" | "ai_studio_gemini" => Err(anyhow!(
+            ProviderKind::Gemini => Err(anyhow!(
                 "missing fallback API key: set AUMN_MAIN_FALLBACK_API_KEY"
             )),
-            _ => Err(anyhow!("unknown models.main_fallback.provider")),
+            ProviderKind::Disabled | ProviderKind::Unknown => {
+                Err(anyhow!("unknown models.main_fallback.provider"))
+            }
         })
     }
 
@@ -989,6 +1230,9 @@ impl ModelRegistry {
 
     pub(crate) fn main_fallback_generation(&self) -> Option<(f64, Option<Reasoning>)> {
         let route = self.cfg.models.main_fallback.as_ref()?;
+        if classify_provider(&route.provider) == ProviderKind::Disabled {
+            return None;
+        }
         let reasoning = route.reasoning_effort.as_deref().and_then(|effort| {
             let reasoning = parse_reasoning_effort(effort);
             if reasoning.is_none() {
@@ -999,35 +1243,231 @@ impl ModelRegistry {
         Some((route.temperature, reasoning))
     }
 
-    pub fn worker_model(&self) -> Result<DynModel<Completion>> {
-        match self.cfg.models.worker.provider.as_str() {
-            "gemini" | "ai_studio" | "ai_studio_gemini" => self.build_ai_studio_gemini(
+    fn inherited_gemini_main_route(&self) -> (Option<&str>, &str) {
+        if classify_provider(&self.cfg.models.main.provider) == ProviderKind::Gemini {
+            (
                 self.cfg.models.main.api_key.as_deref(),
-                &self.cfg.models.main.api_base_url,
-                &self.cfg.models.worker.model,
-            ),
-            _ => self.build_codex_oauth(&self.cfg.models.worker.model),
+                self.cfg.models.main.api_base_url.as_str(),
+            )
+        } else {
+            (None, "")
+        }
+    }
+
+    pub fn worker_model(&self) -> Result<DynModel<Completion>> {
+        let (gemini_key, gemini_base) = self.inherited_gemini_main_route();
+        match classify_provider(&self.cfg.models.worker.provider) {
+            ProviderKind::Gemini => {
+                self.build_ai_studio_gemini(gemini_key, gemini_base, &self.cfg.models.worker.model)
+            }
+            ProviderKind::CodexOAuth => self.build_codex_oauth(&self.cfg.models.worker.model),
+            ProviderKind::DeepSeek => self.build_deepseek(None, "", &self.cfg.models.worker.model),
+            ProviderKind::OpenAi => self.build_openai_chat(None, "", &self.cfg.models.worker.model),
+            ProviderKind::Disabled | ProviderKind::Unknown => {
+                Err(anyhow!("unknown models.worker.provider"))
+            }
         }
     }
 
     pub fn patrol_model(&self) -> Result<DynModel<Completion>> {
-        match self.cfg.models.patrol.provider.as_str() {
-            "gemini" | "ai_studio" | "ai_studio_gemini" => self.build_ai_studio_gemini(
-                self.cfg.models.main.api_key.as_deref(),
-                &self.cfg.models.main.api_base_url,
-                &self.cfg.models.patrol.model,
-            ),
-            _ => self.build_codex_oauth(&self.cfg.models.patrol.model),
+        let (gemini_key, gemini_base) = self.inherited_gemini_main_route();
+        match classify_provider(&self.cfg.models.patrol.provider) {
+            ProviderKind::Gemini => {
+                self.build_ai_studio_gemini(gemini_key, gemini_base, &self.cfg.models.patrol.model)
+            }
+            ProviderKind::CodexOAuth => self.build_codex_oauth(&self.cfg.models.patrol.model),
+            ProviderKind::DeepSeek => self.build_deepseek(None, "", &self.cfg.models.patrol.model),
+            ProviderKind::OpenAi => self.build_openai_chat(None, "", &self.cfg.models.patrol.model),
+            ProviderKind::Disabled | ProviderKind::Unknown => {
+                Err(anyhow!("unknown models.patrol.provider"))
+            }
+        }
+    }
+
+    pub fn research_reasoning(&self) -> Option<Reasoning> {
+        self.cfg
+            .models
+            .research
+            .reasoning_effort
+            .as_deref()
+            .and_then(|effort| {
+                let parsed = parse_reasoning_effort(effort);
+                if parsed.is_none() {
+                    warn!("unrecognized models.research.reasoning_effort, using provider default");
+                }
+                parsed
+            })
+    }
+
+    pub fn research_route_label(&self) -> String {
+        let res = &self.cfg.models.research;
+        if res.is_inherit() {
+            let worker_kind = classify_provider(&self.cfg.models.worker.provider);
+            let worker_ready = (worker_kind != ProviderKind::CodexOAuth
+                || self.codex_auth.credentials_configured())
+                && self.worker_model().is_ok();
+            if worker_ready {
+                let model = if res.model.trim().is_empty() {
+                    self.cfg.models.worker.model.as_str()
+                } else {
+                    res.model.trim()
+                };
+                format!("inherit(worker: {} / {model})", self.cfg.models.worker.provider)
+            } else {
+                let model = if res.model.trim().is_empty() {
+                    self.cfg.models.main.model.as_str()
+                } else {
+                    res.model.trim()
+                };
+                format!("inherit(main: {} / {model})", self.cfg.models.main.provider)
+            }
+        } else {
+            let model = if res.model.trim().is_empty() {
+                match classify_provider(&res.provider) {
+                    ProviderKind::CodexOAuth => "gpt-6.2-sol",
+                    ProviderKind::Gemini => "gemini-3.8-flash",
+                    ProviderKind::DeepSeek => "deepseek-chat",
+                    _ => "(default)",
+                }
+            } else {
+                res.model.trim()
+            };
+            format!("{} / {model}", res.provider.trim())
+        }
+    }
+
+    pub fn is_research_model_ready(&self) -> bool {
+        let res = &self.cfg.models.research;
+        if !res.is_inherit() && classify_provider(&res.provider) == ProviderKind::CodexOAuth {
+            return self.codex_auth.credentials_configured() && self.research_model().is_ok();
+        }
+        self.research_model().is_ok()
+    }
+
+    pub fn research_model(&self) -> Result<DynModel<Completion>> {
+        let res = &self.cfg.models.research;
+        let (gemini_key, gemini_base) = self.inherited_gemini_main_route();
+        let env_res_key = std::env::var("AUMN_RESEARCH_API_KEY")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+
+        if res.is_inherit() {
+            let worker_kind = classify_provider(&self.cfg.models.worker.provider);
+            let custom_model = res.model.trim();
+            if worker_kind != ProviderKind::CodexOAuth || self.codex_auth.credentials_configured() {
+                let candidate = if custom_model.is_empty() {
+                    self.worker_model()
+                } else {
+                    match worker_kind {
+                        ProviderKind::Gemini => {
+                            self.build_ai_studio_gemini(gemini_key, gemini_base, custom_model)
+                        }
+                        ProviderKind::CodexOAuth => self.build_codex_oauth(custom_model),
+                        ProviderKind::DeepSeek => self.build_deepseek(None, "", custom_model),
+                        ProviderKind::OpenAi => self.build_openai_chat(None, "", custom_model),
+                        ProviderKind::Disabled | ProviderKind::Unknown => {
+                            Err(anyhow!("unknown models.worker.provider"))
+                        }
+                    }
+                };
+                if let Ok(model) = candidate {
+                    return Ok(model);
+                }
+            }
+            if let Ok(main) = self.main_model() {
+                return Ok(main);
+            }
+            if let Some(Ok(fb)) = self.main_fallback_model() {
+                return Ok(fb);
+            }
+            return self.main_model();
+        }
+
+        let explicit_key = res
+            .api_key
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or(env_res_key.as_deref());
+        let explicit_base = res.api_base_url.trim();
+        match classify_provider(&res.provider) {
+            ProviderKind::CodexOAuth => {
+                ensure!(
+                    self.codex_auth.credentials_configured(),
+                    "missing Codex OAuth credentials for models.research (run `aumn-agent auth login`)"
+                );
+                let model = if res.model.trim().is_empty() {
+                    if self.cfg.models.worker.model.trim().is_empty() {
+                        "gpt-6.2-sol"
+                    } else {
+                        self.cfg.models.worker.model.trim()
+                    }
+                } else {
+                    res.model.trim()
+                };
+                self.build_codex_oauth(model)
+            }
+            ProviderKind::Gemini => {
+                let key = explicit_key.or(gemini_key);
+                let base = if explicit_base.is_empty() {
+                    gemini_base
+                } else {
+                    explicit_base
+                };
+                let model = if res.model.trim().is_empty() {
+                    if classify_provider(&self.cfg.models.main.provider) == ProviderKind::Gemini
+                        && !self.cfg.models.main.model.trim().is_empty()
+                    {
+                        self.cfg.models.main.model.trim()
+                    } else {
+                        "gemini-3.8-flash"
+                    }
+                } else {
+                    res.model.trim()
+                };
+                self.build_ai_studio_gemini(key, base, model)
+            }
+            ProviderKind::DeepSeek => {
+                let model = if res.model.trim().is_empty() {
+                    "deepseek-chat"
+                } else {
+                    res.model.trim()
+                };
+                self.build_deepseek(explicit_key, explicit_base, model)
+            }
+            ProviderKind::OpenAi => {
+                self.build_openai_chat(explicit_key, explicit_base, res.model.trim())
+            }
+            ProviderKind::Disabled => Err(anyhow!("models.research is disabled")),
+            ProviderKind::Unknown => Err(anyhow!("unknown models.research.provider")),
         }
     }
 
     fn route_model(&self, route: &ModelRouteConfig) -> Result<DynModel<Completion>> {
-        match route.provider.as_str() {
-            "codex_oauth" | "chatgpt" | "codex" => self.build_codex_oauth(&route.model),
-            _ if route.transport == "gemini_live_ws" => {
+        match classify_provider(&route.provider) {
+            ProviderKind::CodexOAuth => {
+                ensure!(
+                    self.codex_auth.credentials_configured(),
+                    "missing Codex OAuth credentials (run `aumn-agent auth login`)"
+                );
+                self.build_codex_oauth(&route.model)
+            }
+            ProviderKind::DeepSeek => {
+                self.build_deepseek(route.api_key.as_deref(), &route.api_base_url, &route.model)
+            }
+            ProviderKind::OpenAi => {
+                self.build_openai_chat(route.api_key.as_deref(), &route.api_base_url, &route.model)
+            }
+            ProviderKind::Gemini
+                if route
+                    .transport
+                    .trim()
+                    .eq_ignore_ascii_case("gemini_live_ws") =>
+            {
+                let model = route.model.trim();
+                ensure!(!model.is_empty(), "Gemini model name must not be empty");
                 let config = Self::gemini_config(route.api_key.as_deref(), &route.api_base_url)?;
                 let base = config.base_url.clone();
-                let rest = config.connect(self.model_http()).completion(&route.model);
+                let rest = config.connect(self.model_http_for(&base)).completion(model);
                 let transport = GeminiLiveWs::new(
                     rest.transport,
                     &base,
@@ -1036,16 +1476,18 @@ impl ModelRegistry {
                 );
                 Ok(Model::new(rest.wire, transport).erase())
             }
-            _ => self.build_ai_studio_gemini(
+            ProviderKind::Gemini => self.build_ai_studio_gemini(
                 route.api_key.as_deref(),
                 &route.api_base_url,
                 &route.model,
             ),
+            ProviderKind::Disabled => Err(anyhow!("model route is disabled")),
+            ProviderKind::Unknown => Err(anyhow!("unknown model provider")),
         }
     }
 }
 
-fn valid_model_alias(name: &str) -> bool {
+pub(crate) fn valid_model_alias(name: &str) -> bool {
     !name.is_empty()
         && name != "default"
         && name

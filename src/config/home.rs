@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -6,11 +7,48 @@ use std::sync::OnceLock;
 
 use anyhow::{Context, Result, ensure};
 use include_dir::{Dir, include_dir};
+use sha2::{Digest, Sha256};
 
 use super::{AgentConfig, McpConfig, expand_tilde, read_settings};
 
 const PROMPTS: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/config/prompts");
 const SKILLS: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/skills");
+const BUNDLED_PROMPTS_MANIFEST: &str = ".bundled-manifest.json";
+const LEGACY_BUNDLED_PROMPTS: &[(&str, &[&str])] = &[
+    (
+        "assistant.md",
+        &[
+            "c4ee9dae44e268f3792d1471c35301fd0bbe84a86001f204456654c7adfe7f22",
+            "e259f1170b97af9734bc6c81b41a115cb0dfb0f0537b04e3b011b4920fda17db",
+            "59752a46cdb011c2d63d5f53f1b44b91c06be8d904e603d87bb49f83999969b3",
+            "84cd39a5eff9f6ce67fe957cb1cf58e0d84c7317343023244937e2546d5b9b1d",
+            "b75529fc69f8333c55bace60dbb7264b9ef747400d8458ce99b58e9c77c0a015",
+        ],
+    ),
+    (
+        "briefing.md",
+        &[
+            "3fcc71b07bb1cc88ef0c757506d6c8620b5ec16dd1c67bc598d94f7f665e3809",
+            "f8d8a45761590c00d60352425e9a7b00d4203f0078d38ef96a3a1da378535019",
+        ],
+    ),
+    (
+        "memory_archivist.md",
+        &["d3f76a882560a2faf2f9032c6281eb89c9237e01a313dfaa4a0b450a617cbb7f"],
+    ),
+    (
+        "patrol.md",
+        &["784b79593d2dc90e53b02c7e6af172dfa2a106dbe8a7bd157869b182a4351215"],
+    ),
+    ("proactive_research.md", &[]),
+    (
+        "worker_calendar.md",
+        &[
+            "7d87c93261860d6580630aad07ac0cc436f2d40af3875935cc9f6d2baaa7e8c5",
+            "d304511d18ba8257b1891c97f2c9a350ca18d3959b92e2e646caa97df2d6239d",
+        ],
+    ),
+];
 static SECRET_ENV_KEYS: OnceLock<Vec<String>> = OnceLock::new();
 
 pub(crate) fn secret_env_keys() -> &'static [String] {
@@ -23,7 +61,8 @@ pub fn agent_home() -> PathBuf {
 
 pub fn is_profile_config(path: &Path) -> bool {
     let standard = agent_home().join("agent.toml");
-    std::path::absolute(path).is_ok_and(|p| p == standard)
+    path == standard
+        || std::path::absolute(path).is_ok_and(|p| p == standard)
         || path
             .canonicalize()
             .is_ok_and(|p| standard.canonicalize().is_ok_and(|s| p == s))
@@ -52,13 +91,39 @@ pub fn migrate(path: &Path) -> Result<()> {
     {
         workspace.insert("main_mode", value("full-access"));
     }
+    if !workspace.contains_key("pty_enabled") {
+        workspace.insert("pty_enabled", value(true));
+    }
+    let scheduler = doc
+        .entry("scheduler")
+        .or_insert_with(|| Item::Table(Table::new()))
+        .as_table_like_mut()
+        .context("scheduler must be a TOML table")?;
+    let legacy_schedule_tool = scheduler
+        .remove("schedule_tool")
+        .and_then(|item| item.as_bool());
+    if !scheduler.contains_key("cron_tool") {
+        scheduler.insert("cron_tool", value(legacy_schedule_tool.unwrap_or(true)));
+    }
+    let tracking = doc
+        .entry("tracking")
+        .or_insert_with(|| Item::Table(Table::new()))
+        .as_table_like_mut()
+        .context("tracking must be a TOML table")?;
+    if !tracking.contains_key("enabled") {
+        tracking.insert("enabled", value(true));
+    }
     let updated = doc.to_string();
-    toml::from_str::<AgentConfig>(&updated)
+    let parsed_cfg = toml::from_str::<AgentConfig>(&updated)
         .map_err(|_| anyhow::anyhow!("invalid settings in {}", path.display()))?;
+    let parent = path.parent().context("missing config directory")?;
+    if is_profile_config(&path) {
+        let prompts_dir = parent.join(expand_tilde(&parsed_cfg.prompts_dir));
+        sync_bundled_prompts(&prompts_dir)?;
+    }
     if updated == original && fs::metadata(&path)?.permissions().mode() & 0o7777 == 0o600 {
         return Ok(());
     }
-    let parent = path.parent().context("missing config directory")?;
     let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
     tmp.as_file()
         .set_permissions(fs::Permissions::from_mode(0o600))?;
@@ -107,6 +172,116 @@ fn seed_tree(root: &Path, dir: &Dir<'_>) -> Result<()> {
     Ok(())
 }
 
+fn sha256_hex(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn is_legacy_bundled_prompt(rel_key: &str, digest: &str) -> bool {
+    LEGACY_BUNDLED_PROMPTS
+        .iter()
+        .find(|(name, _)| *name == rel_key)
+        .is_some_and(|(_, hashes)| hashes.contains(&digest))
+}
+
+fn sync_bundled_prompts_dir(
+    root: &Path,
+    dir: &Dir<'_>,
+    manifest: &mut BTreeMap<String, String>,
+    manifest_dirty: &mut bool,
+) -> Result<()> {
+    for file in dir.files() {
+        let rel = file.path();
+        let rel_key = rel.to_string_lossy().replace('\\', "/");
+        if rel_key == BUNDLED_PROMPTS_MANIFEST {
+            continue;
+        }
+        let target = root.join(rel);
+        let bundled = file.contents();
+        let bundled_hash = sha256_hex(bundled);
+        match fs::symlink_metadata(&target) {
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                seed(&target, bundled)?;
+                manifest.insert(rel_key, bundled_hash);
+                *manifest_dirty = true;
+            }
+            Err(err) => {
+                return Err(err).with_context(|| format!("inspect {}", target.display()));
+            }
+            Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
+                // Never follow symlinks or clobber non-regular user files.
+            }
+            Ok(meta) => {
+                let current =
+                    fs::read(&target).with_context(|| format!("read {}", target.display()))?;
+                let current_hash = sha256_hex(&current);
+                if current_hash == bundled_hash {
+                    if manifest.get(&rel_key) != Some(&bundled_hash) {
+                        manifest.insert(rel_key, bundled_hash);
+                        *manifest_dirty = true;
+                    }
+                    continue;
+                }
+                let unmodified_bundled = manifest
+                    .get(&rel_key)
+                    .is_some_and(|recorded| recorded == &current_hash)
+                    || is_legacy_bundled_prompt(&rel_key, &current_hash);
+                if unmodified_bundled {
+                    let parent = target.parent().context("prompt file has no parent")?;
+                    private_dir(parent)?;
+                    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+                    let mode = meta.permissions().mode() & 0o777;
+                    if mode != 0 {
+                        tmp.as_file()
+                            .set_permissions(fs::Permissions::from_mode(mode))?;
+                    }
+                    tmp.write_all(bundled)?;
+                    tmp.as_file().sync_all()?;
+                    if fs::read(&target).is_ok_and(|latest| sha256_hex(&latest) == current_hash) {
+                        tmp.persist(&target)
+                            .with_context(|| format!("upgrade {}", target.display()))?;
+                        manifest.insert(rel_key, bundled_hash);
+                        *manifest_dirty = true;
+                    }
+                }
+            }
+        }
+    }
+    for child in dir.dirs() {
+        sync_bundled_prompts_dir(root, child, manifest, manifest_dirty)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn sync_bundled_prompts(prompts_root: &Path) -> Result<()> {
+    private_dir(prompts_root)?;
+    let manifest_path = prompts_root.join(BUNDLED_PROMPTS_MANIFEST);
+    let mut manifest: BTreeMap<String, String> = match fs::symlink_metadata(&manifest_path) {
+        Ok(meta) if meta.file_type().is_file() => fs::read_to_string(&manifest_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default(),
+        _ => BTreeMap::new(),
+    };
+    let mut dirty = false;
+    sync_bundled_prompts_dir(prompts_root, &PROMPTS, &mut manifest, &mut dirty)?;
+    if dirty || !manifest_path.is_file() {
+        if let Ok(meta) = fs::symlink_metadata(&manifest_path)
+            && meta.file_type().is_symlink()
+        {
+            return Ok(());
+        }
+        let encoded = serde_json::to_vec_pretty(&manifest)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(prompts_root)?;
+        tmp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))?;
+        tmp.write_all(&encoded)?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(&manifest_path)
+            .with_context(|| format!("write {}", manifest_path.display()))?;
+    }
+    Ok(())
+}
+
 pub fn ensure_runtime_dirs() -> Result<PathBuf> {
     let root = agent_home();
     ensure!(
@@ -120,6 +295,7 @@ pub fn ensure_runtime_dirs() -> Result<PathBuf> {
     if metadata.is_dir() && metadata.permissions().mode() & 0o077 != 0 {
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
     }
+    sync_bundled_prompts(&root.join("prompts"))?;
     Ok(root)
 }
 
@@ -162,7 +338,6 @@ pub fn initialize() -> Result<PathBuf> {
     }
     seed(&root.join("secrets.env"), b"")?;
     seed_tree(&root.join("skills"), &SKILLS)?;
-    seed_tree(&root.join("prompts"), &PROMPTS)?;
     if !config.is_file() {
         let mut defaults = AgentConfig::default();
         defaults.map_paths(|p| p.strip_prefix(&root).unwrap_or(p).to_owned());

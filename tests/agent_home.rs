@@ -512,7 +512,11 @@ http_base_url = "{url}/configured"
 
     let unlistening = TcpSocket::new_v4()?;
     unlistening.bind("127.0.0.1:0".parse()?)?;
-    write_config(&format!("http://{}/configured", unlistening.local_addr()?))?;
+    let unlistening_addr = unlistening.local_addr()?;
+    // Darwin XNU silently drops SYN to a TCPS_CLOSED bound TCP PCB instead of sending RST.
+    #[cfg(target_os = "macos")]
+    drop(unlistening);
+    write_config(&format!("http://{unlistening_addr}/configured"))?;
     let stdout = check(false).await?;
     assert!(stdout.contains("连接不可达"), "{stdout}");
     assert_eq!(calls.load(Ordering::Relaxed), 11);
@@ -597,5 +601,137 @@ fn migrate_rejects_legacy_at_load_and_atomically_preserves_other_settings() -> R
         .output()?;
     assert!(!bad.status.success());
     assert!(!String::from_utf8_lossy(&bad.stderr).contains("migration-fixture-secret"));
+    Ok(())
+}
+
+#[test]
+fn init_and_migrate_upgrade_unmodified_bundled_prompts_while_preserving_custom_edits() -> Result<()>
+{
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("account");
+    let root = home.join(".aumn/agent");
+    output(agent(&home, tmp.path()).arg("init"))?;
+
+    let prompts = root.join("prompts");
+    let assistant_path = prompts.join("assistant.md");
+    let worker_path = prompts.join("worker_calendar.md");
+    let manifest_path = prompts.join(".bundled-manifest.json");
+    let skill_path = root.join("skills/spec-compiler/SKILL.md");
+
+    let bundled_assistant = include_str!("../config/prompts/assistant.md");
+    assert_eq!(fs::read_to_string(&assistant_path)?, bundled_assistant);
+    assert!(manifest_path.is_file());
+    assert_eq!(
+        fs::metadata(&manifest_path)?.permissions().mode() & 0o777,
+        0o600
+    );
+
+    // 1. Pre-manifest historical bundled assistant.md versions (58d7cda & 68a0fb9) upgrade cleanly,
+    //    while user-edited prompt files and skill files are never overwritten.
+    fs::write(&worker_path, "# user-customized worker prompt\n")?;
+    fs::write(&skill_path, "# user-customized skill\n")?;
+
+    for (rev, legacy_bytes) in [
+        (
+            "58d7cda",
+            include_bytes!("fixtures/legacy_assistant_58d7cda.md").as_slice(),
+        ),
+        (
+            "68a0fb9",
+            include_bytes!("fixtures/legacy_assistant_68a0fb9.md").as_slice(),
+        ),
+    ] {
+        let _ = fs::remove_file(&manifest_path);
+        fs::write(&assistant_path, legacy_bytes)?;
+        assert_ne!(fs::read_to_string(&assistant_path)?, bundled_assistant);
+
+        if rev == "58d7cda" {
+            output(agent(&home, tmp.path()).arg("init"))?;
+        } else {
+            output(agent(&home, tmp.path()).args(["config", "migrate"]))?;
+        }
+
+        assert_eq!(
+            fs::read_to_string(&assistant_path)?,
+            bundled_assistant,
+            "unmodified historical bundled prompt {rev} should upgrade"
+        );
+        assert_eq!(
+            fs::read_to_string(&worker_path)?,
+            "# user-customized worker prompt\n"
+        );
+        assert_eq!(fs::read_to_string(&skill_path)?, "# user-customized skill\n");
+    }
+
+    // 2. Manifest-recorded prior bundled content upgrades even if not in static legacy table,
+    //    whereas user-modified assistant.md is strictly preserved.
+    let prior_release_bytes = b"# simulated prior bundled release\n";
+    let prior_hash = {
+        use sha2::{Digest, Sha256};
+        format!("{:x}", Sha256::digest(prior_release_bytes))
+    };
+    fs::write(&assistant_path, prior_release_bytes)?;
+    fs::write(
+        &manifest_path,
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "assistant.md": prior_hash
+        }))?,
+    )?;
+    output(agent(&home, tmp.path()).args(["config", "migrate"]))?;
+    assert_eq!(fs::read_to_string(&assistant_path)?, bundled_assistant);
+
+    // 3. Hand-edited assistant.md diverges from manifest and must NOT be clobbered by init or migrate.
+    let custom_assistant = "# my custom persona prompt\nkeep me\n";
+    fs::write(&assistant_path, custom_assistant)?;
+    output(agent(&home, tmp.path()).arg("init"))?;
+    assert_eq!(fs::read_to_string(&assistant_path)?, custom_assistant);
+    output(agent(&home, tmp.path()).args(["config", "migrate"]))?;
+    assert_eq!(fs::read_to_string(&assistant_path)?, custom_assistant);
+
+    Ok(())
+}
+
+#[test]
+fn ensure_runtime_dirs_auto_upgrades_unmodified_bundled_prompts_on_existing_profile_startup()
+-> Result<()> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("account");
+    let root = home.join(".aumn/agent");
+    output(agent(&home, tmp.path()).arg("init"))?;
+
+    let prompts = root.join("prompts");
+    let assistant_path = prompts.join("assistant.md");
+    let worker_path = prompts.join("worker_calendar.md");
+    let manifest_path = prompts.join(".bundled-manifest.json");
+    let bundled_assistant = include_str!("../config/prompts/assistant.md");
+
+    // Simulate an already-initialized legacy profile (`agent.toml` exists, so startup calls `ensure_runtime_dirs()`)
+    let _ = fs::remove_file(&manifest_path);
+    fs::write(
+        &assistant_path,
+        include_bytes!("fixtures/legacy_assistant_68a0fb9.md"),
+    )?;
+    fs::write(&worker_path, "# user-edited worker prompt\n")?;
+    assert_ne!(fs::read_to_string(&assistant_path)?, bundled_assistant);
+
+    // Normal runtime launch (`stats` goes through `ensure_runtime_dirs()`, NOT `init` or `config migrate`)
+    output(agent(&home, tmp.path()).arg("stats"))?;
+    assert_eq!(fs::read_to_string(&assistant_path)?, bundled_assistant);
+    assert_eq!(
+        fs::read_to_string(&worker_path)?,
+        "# user-edited worker prompt\n"
+    );
+
+    // User-edited assistant.md MUST remain untouched across subsequent `ensure_runtime_dirs()` calls (`stats` & `config show`)
+    let custom_assistant = "# customized assistant persona\ndo not overwrite\n";
+    fs::write(&assistant_path, custom_assistant)?;
+    output(agent(&home, tmp.path()).arg("stats"))?;
+    assert_eq!(fs::read_to_string(&assistant_path)?, custom_assistant);
+    output(
+        agent(&home, tmp.path())
+            .args(["config", "show", "--section", "timezone"]),
+    )?;
+    assert_eq!(fs::read_to_string(&assistant_path)?, custom_assistant);
+
     Ok(())
 }

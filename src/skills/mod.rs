@@ -23,13 +23,14 @@ use tracing::warn;
 
 use crate::config::SkillsConfig;
 use crate::store::{Store, UnlockedSkillTool, now_ms};
+use crate::tools::AgentToolError;
 use crate::tools::workspace::{ProcessGroupKillGuard, scrub_subprocess_env};
-use crate::tools::{AgentToolError, telegram_messages::SendTelegramMessagesTool};
 
 const FRONTMATTER_MAX_BYTES: u64 = 64 * 1024;
 const SKILL_TOOL_MAX_OUTPUT_BYTES: usize = 64 * 1024;
 const RESIDENT_TOOL_NAMES: &[&str] = &[
     "shell",
+    "pty",
     "read",
     "write",
     "edit",
@@ -40,7 +41,16 @@ const RESIDENT_TOOL_NAMES: &[&str] = &[
     "dispatch_subagent",
     "manage_subagents",
     "manage_hooks",
-    SendTelegramMessagesTool::NAME,
+    "cron",
+    "schedule",
+    "tracking",
+    "browser",
+    "ask_advisor",
+    "web_search",
+    "load_tool_namespace",
+    "tool_search",
+    "tool_describe",
+    "tool_call",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -740,7 +750,13 @@ impl Tool for LoadSkillTool {
                         .store
                         .get_chat_session(&sink.logical_session_key)?
                         .filter(|s| s.active_session_key == sink.active_session_key)
-                        .map(|s| s.unlocked_tools.into_iter().map(|t| t.tool_name).collect())
+                        .map(|s| {
+                            s.unlocked_tools
+                                .into_iter()
+                                .filter(|t| t.skill_name != crate::mcp::MCP_NAMESPACE_SENTINEL)
+                                .map(|t| t.tool_name)
+                                .collect()
+                        })
                         .unwrap_or_default();
                     let after = sink.store.append_session_unlocked_tools(
                         &sink.logical_session_key,

@@ -86,6 +86,37 @@ pub(crate) fn private_command(name: &str) -> Option<&'static CommandSpec> {
     command_spec(name.split('@').next()?).filter(|spec| spec.requires_private_provenance)
 }
 
+/// Classifies an inbound update into one of four execution lanes:
+/// - `"callback"`: button callbacks and `/pair` (never waits for chat turns or commands)
+/// - `"direct"`: non-Agent local queries and control mutations (`/skills`, `/thinking`, `/model`,
+///   `/dnd`, `/mute`, `/tasks`, `/today`, `/todo`, `/status`, `/help`, `/stop`, or usage errors)
+///   — ordered relative to prior `"direct"` / `"barrier"` commands in the same chat, never blocked
+///   by an in-flight `"agent"` turn!
+/// - `"barrier"`: session-rotating or model-summarizing commands (`/new`, `/clear`, `/compact`
+///   without extra arguments) — ordered relative to all non-callback updates in the same chat
+/// - `"agent"`: normal user dialogue and media turns requiring MainAgent inference
+pub(crate) fn classify_inbound_lane(kind: &str, text: &str, has_media: bool) -> &'static str {
+    if matches!(kind, "callback" | "private_pair") {
+        return "callback";
+    }
+    if has_media {
+        return "agent";
+    }
+    let (cmd, args) = split_command(text);
+    let Some(spec) = private_command(cmd).or_else(|| command_spec(cmd)) else {
+        return "agent";
+    };
+    if matches!(spec.name, "new" | "clear" | "compact") && args.is_empty() {
+        "barrier"
+    } else {
+        "direct"
+    }
+}
+
+pub(crate) fn is_direct_user_command(text: &str, has_media: bool) -> bool {
+    classify_inbound_lane("message", text, has_media) == "direct"
+}
+
 pub(crate) fn telegram_help() -> String {
     BOT_COMMANDS
         .iter()
@@ -184,7 +215,8 @@ pub(crate) fn control_reply(
         channel: Some(channel.to_owned()),
         chat_id: Some(chat_id.to_owned()),
         text,
-        telegram_messages: Vec::new(),
+        messages: Vec::new(),
+        tracked_item_id: None,
         briefing: None,
         reschedule_prompt: false,
         stopped_calendar_update: None,

@@ -133,7 +133,8 @@ impl Store {
                 channel: Some("telegram".into()),
                 chat_id: Some(chat_id),
                 text,
-                telegram_messages: Vec::new(),
+                messages: Vec::new(),
+                tracked_item_id: None,
                 briefing: None,
                 reschedule_prompt: false,
                 stopped_calendar_update: None,
@@ -259,6 +260,10 @@ impl Store {
             id
         } else {
             Self::insert_inbound_update(tx, record)?;
+            tx.execute(
+                "UPDATE inbound_updates SET inbound_lane='agent' WHERE channel=?1 AND update_id=?2",
+                params![record.channel, record.update_id],
+            )?;
             record.update_id
         };
         tx.execute("INSERT INTO telegram_attachments(update_id,owner_id,chat_id,user_id,group_id,file_json) VALUES(?1,?2,?3,?4,?5,?6)",
@@ -316,6 +321,7 @@ impl Store {
             .query_row(
                 "SELECT update_id, kind, payload_text FROM inbound_updates
                  WHERE channel=?1 AND chat_id=?2 AND status='pending' AND update_id<?3
+                   AND inbound_lane = 'agent'
                    AND (claimed_at_ms IS NOT NULL OR attempts > 0 OR turn_json IS NOT NULL)
                  ORDER BY update_id LIMIT 1",
                 params![command.channel, command.chat_id, command.update_id],
@@ -354,7 +360,8 @@ impl Store {
                 (None, _) => "当前没有可停止的回合。",
             }
             .into(),
-            telegram_messages: Vec::new(),
+            messages: Vec::new(),
+            tracked_item_id: None,
             briefing: None,
             reschedule_prompt: false,
             stopped_calendar_update: None,

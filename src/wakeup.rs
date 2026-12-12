@@ -1,4 +1,5 @@
-use std::sync::Arc;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -10,13 +11,15 @@ use tracing::{error, info, warn};
 use crate::config::AgentConfig;
 use crate::hooks::{HookRunner, WorkerHandoffPayload};
 use crate::mailbox::{MainEvent, MainMailbox};
-use crate::main_agent::MainAgent;
+use crate::main_agent::{DirectChatOutcome, MainAgent};
 use crate::patrol::is_minute_in_window;
 use crate::scheduler::cron::{CronOccurrence, EVENT_PREFIX};
 use crate::store::{
     NewWakeupEvent, PRIORITY_OUTBOX, PRIORITY_URGENT_HOOK, PRIORITY_USER_CHAT,
     PRIORITY_WORKER_HANDOFF, Store, WakeupEventRecord, now_ms,
 };
+
+const DIRECT_LANE_CAPACITY: usize = 8;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WakeupUserChatPayload {
@@ -45,6 +48,7 @@ pub struct WakeupDispatcher {
     store: Store,
     main_agent: Arc<MainAgent>,
     hook_runner: Arc<HookRunner>,
+    direct_lanes: Mutex<HashMap<(String, String), VecDeque<WakeupUserChatPayload>>>,
 }
 
 impl WakeupDispatcher {
@@ -59,6 +63,7 @@ impl WakeupDispatcher {
             store,
             main_agent,
             hook_runner,
+            direct_lanes: Mutex::new(HashMap::new()),
         })
     }
 
@@ -95,7 +100,120 @@ impl WakeupDispatcher {
         })
     }
 
-    pub fn enqueue_mailbox_event(&self, event: MainEvent) -> Result<()> {
+    pub fn active_direct_lane_count(&self) -> usize {
+        self.direct_lanes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
+    fn dispatch_direct_control(self: &Arc<Self>, payload: WakeupUserChatPayload) {
+        let key = (payload.channel.clone(), payload.chat_id.clone());
+        {
+            let mut lanes = self.direct_lanes.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(queue) = lanes.get_mut(&key) {
+                if queue.len() >= DIRECT_LANE_CAPACITY {
+                    drop(lanes);
+                    if let Some(uid) = payload.inbound_update_id {
+                        let _ = self
+                            .store
+                            .release_inbound_update_claim(&payload.channel, uid);
+                    } else if let Err(err) = self.enqueue_user_chat(&payload) {
+                        warn!(?err, "failed overflowing synthetic direct event to wakeup_events");
+                    }
+                    return;
+                }
+                queue.push_back(payload);
+                return;
+            }
+            lanes.insert(key.clone(), VecDeque::new());
+        }
+
+        let dispatcher = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut current = payload;
+            loop {
+                match dispatcher
+                    .main_agent
+                    .handle_direct_user_chat(
+                        current.channel.clone(),
+                        current.chat_id.clone(),
+                        current.user_id.clone(),
+                        current.text.clone(),
+                        current.inbound_update_id,
+                    )
+                    .await
+                {
+                    Ok(DirectChatOutcome::Handled) => {}
+                    Ok(DirectChatOutcome::RerouteToAgentLane) => {
+                        if let Err(err) = dispatcher.enqueue_user_chat(&current) {
+                            error!(?err, "failed rerouting unmatched direct event to agent lane");
+                            if let Some(uid) = current.inbound_update_id
+                                && dispatcher
+                                    .store
+                                    .is_inbound_update_pending_and_claimed(&current.channel, uid)
+                                    .unwrap_or(false)
+                            {
+                                let _ = dispatcher
+                                    .store
+                                    .fail_inbound_attempt(&current.channel, uid, 6);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        error!(?err, "MainAgent failed handling direct control event");
+                        if let Some(uid) = current.inbound_update_id {
+                            if dispatcher
+                                .store
+                                .is_inbound_update_pending_and_claimed(&current.channel, uid)
+                                .unwrap_or(false)
+                            {
+                                let _ = dispatcher
+                                    .store
+                                    .fail_inbound_attempt(&current.channel, uid, 6);
+                            } else if dispatcher
+                                .store
+                                .inbound_update_status(&current.channel, uid)
+                                .ok()
+                                .flatten()
+                                .as_deref()
+                                == Some("done")
+                            {
+                                let outbox_id =
+                                    format!("outbox_reply_{}_{uid}", current.channel);
+                                if dispatcher.store.is_outbox_pending(&outbox_id).unwrap_or(false)
+                                {
+                                    let _ = dispatcher.store.enqueue_wakeup_event(
+                                        &NewWakeupEvent::outbox_delivery(&outbox_id, None),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                let next = {
+                    let mut lanes = dispatcher
+                        .direct_lanes
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    match lanes.get_mut(&key).and_then(VecDeque::pop_front) {
+                        Some(item) => Some(item),
+                        None => {
+                            lanes.remove(&key);
+                            None
+                        }
+                    }
+                };
+                dispatcher.store.notify_inbound_progress();
+                match next {
+                    Some(item) => current = item,
+                    None => break,
+                }
+            }
+        });
+    }
+
+    pub fn enqueue_mailbox_event(self: &Arc<Self>, event: MainEvent) -> Result<()> {
         match event {
             MainEvent::UserChat {
                 channel,
@@ -104,13 +222,28 @@ impl WakeupDispatcher {
                 text,
                 inbound_update_id,
             } => {
-                self.enqueue_user_chat(&WakeupUserChatPayload {
-                    channel,
-                    chat_id,
-                    user_id,
-                    text,
+                if self.store.is_direct_inbound_chat_event(
+                    &channel,
+                    &chat_id,
+                    &text,
                     inbound_update_id,
-                })?;
+                ) {
+                    self.dispatch_direct_control(WakeupUserChatPayload {
+                        channel,
+                        chat_id,
+                        user_id,
+                        text,
+                        inbound_update_id,
+                    });
+                } else {
+                    self.enqueue_user_chat(&WakeupUserChatPayload {
+                        channel,
+                        chat_id,
+                        user_id,
+                        text,
+                        inbound_update_id,
+                    })?;
+                }
             }
             MainEvent::OutboxReady { delivery_id } => {
                 self.store
@@ -136,6 +269,15 @@ impl WakeupDispatcher {
         let recovered = self.store.mark_stale_processing_on_startup(now_ms())?;
         if recovered > 0 {
             info!(recovered, "recovered interrupted wakeup_events on startup");
+        }
+        let recovered_sched = self
+            .store
+            .recover_scheduled_occurrences_and_reports(now_ms())?;
+        if recovered_sched > 0 {
+            info!(
+                recovered_sched,
+                "recovered scheduled job occurrences and reports on startup"
+            );
         }
 
         if self.cfg.hooks.enabled {
@@ -166,6 +308,7 @@ impl WakeupDispatcher {
                     warn!(?err, "failed to enqueue mailbox event into wakeup_events");
                 }
             }
+            self.recover_non_telegram_inbound_messages();
 
             while tasks.len() < 8 {
                 let now = now_ms();
@@ -202,6 +345,7 @@ impl WakeupDispatcher {
                     }
                 }
                 _ = self.store.wakeup_notified() => {}
+                _ = self.store.inbound_advanced() => {}
                 _ = tick.tick() => {}
             }
         }
@@ -212,6 +356,40 @@ impl WakeupDispatcher {
             }
         }
         Ok(())
+    }
+
+    fn recover_non_telegram_inbound_messages(self: &Arc<Self>) {
+        let non_tg: Vec<String> = self
+            .main_agent
+            .channels_ref()
+            .enabled_channel_names()
+            .filter(|&name| name != "telegram")
+            .map(str::to_owned)
+            .collect();
+        for ch_name in non_tg {
+            match self.store.claim_unclaimed_inbound_messages(&ch_name) {
+                Ok(reclaimed) => {
+                    for rec in reclaimed {
+                        let ev = MainEvent::UserChat {
+                            channel: rec.channel.clone(),
+                            chat_id: rec.chat_id,
+                            user_id: rec.user_id,
+                            text: rec.payload_text,
+                            inbound_update_id: Some(rec.update_id),
+                        };
+                        if let Err(err) = self.enqueue_mailbox_event(ev) {
+                            let _ = self
+                                .store
+                                .release_inbound_update_claim(&rec.channel, rec.update_id);
+                            warn!(?err, "failed recovering non-Telegram inbound message");
+                        }
+                    }
+                }
+                Err(err) => {
+                    warn!(channel = %ch_name, ?err, "failed claiming non-Telegram inbound messages");
+                }
+            }
+        }
     }
 
     pub async fn process_one_due_for_test(&self, now: i64, in_quiet_hours: bool) -> Result<bool> {
@@ -263,7 +441,67 @@ impl WakeupDispatcher {
                 } else {
                     false
                 };
-                if still_pending_outbox {
+                let deferred_until = if record
+                    .event_id
+                    .starts_with(crate::store::JOB_DELIVERY_EVENT_PREFIX)
+                {
+                    let occ_id = serde_json::from_str::<serde_json::Value>(&record.payload_json)
+                        .ok()
+                        .and_then(|v| {
+                            v.get("occurrence_id")
+                                .and_then(|id| id.as_str())
+                                .map(str::to_owned)
+                        })
+                        .or_else(|| {
+                            record
+                                .event_id
+                                .strip_prefix(crate::store::JOB_DELIVERY_EVENT_PREFIX)
+                                .map(str::to_owned)
+                        });
+                    occ_id.and_then(|oid| {
+                        self.store
+                            .scheduled_report_defer_until(&oid)
+                            .ok()
+                            .flatten()
+                    })
+                } else if record
+                    .event_id
+                    .starts_with(crate::store::PROACTIVITY_DELIVERY_EVENT_PREFIX)
+                {
+                    let rep_id = serde_json::from_str::<serde_json::Value>(&record.payload_json)
+                        .ok()
+                        .and_then(|v| {
+                            v.get("report_id")
+                                .and_then(|id| id.as_str())
+                                .map(str::to_owned)
+                        })
+                        .or_else(|| {
+                            record
+                                .event_id
+                                .strip_prefix(crate::store::PROACTIVITY_DELIVERY_EVENT_PREFIX)
+                                .map(str::to_owned)
+                        });
+                    rep_id.and_then(|rid| {
+                        self.store
+                            .proactivity_report_defer_until(&rid)
+                            .ok()
+                            .flatten()
+                    })
+                } else if let Some(run_id) = record.event_id.strip_prefix("handoff:") {
+                    self.store
+                        .proactivity_report_defer_until(&format!("hook_handoff_{run_id}"))
+                        .ok()
+                        .flatten()
+                } else {
+                    None
+                };
+                if let Some(until_ms) = deferred_until {
+                    let _ = self.store.defer_wakeup_event_exact(
+                        &record.event_id,
+                        &token,
+                        until_ms,
+                    );
+                } else if still_pending_outbox {
                     let _ = self.store.defer_wakeup_event(
                         &record.event_id,
                         &token,
@@ -296,6 +534,16 @@ impl WakeupDispatcher {
                         .and_then(|p| p.inbound_update_id.map(|uid| (p.channel, uid)))
                         .and_then(|(ch, uid)| self.store.is_inbound_update_pending(&ch, uid).ok())
                         .map_or(5, |still_pending| if still_pending { i64::MAX } else { 1 })
+                } else if let Some(occ_id) = record
+                    .event_id
+                    .strip_prefix(crate::store::JOB_WORKER_EVENT_PREFIX)
+                {
+                    self.store
+                        .scheduled_worker_max_retries(occ_id)
+                        .ok()
+                        .flatten()
+                        .unwrap_or(3)
+                        .max(1)
                 } else {
                     5
                 };
@@ -331,9 +579,10 @@ impl WakeupDispatcher {
                 {
                     let (mut channel, mut chat_id) =
                         (record.channel.clone(), record.chat_id.clone());
-                    if (channel.is_none() || chat_id.is_none())
-                        && let Ok(Some(hook)) = self.store.get_hook(&handoff.hook_name)
-                    {
+                    if let Ok(Some(hook)) = self.store.get_hook(&handoff.hook_name) {
+                        if !hook.enabled && !handoff.is_circuit_breaker_alert {
+                            return Ok(());
+                        }
                         if channel.is_none() {
                             channel = hook.target_channel;
                         }
@@ -360,13 +609,57 @@ impl WakeupDispatcher {
                 }
                 Ok(())
             }
+            "worker_handoff"
+                if record
+                    .event_id
+                    .starts_with(crate::store::PROACTIVITY_DELIVERY_EVENT_PREFIX) =>
+            {
+                let report_id = serde_json::from_str::<serde_json::Value>(&record.payload_json)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("report_id")
+                            .and_then(|id| id.as_str())
+                            .map(str::to_owned)
+                    })
+                    .or_else(|| {
+                        record
+                            .event_id
+                            .strip_prefix(crate::store::PROACTIVITY_DELIVERY_EVENT_PREFIX)
+                            .map(str::to_owned)
+                    })
+                    .ok_or_else(|| anyhow::anyhow!("proactivity_delivery missing report_id"))?;
+                self.main_agent.deliver_proactivity_report(&report_id).await
+            }
+            "worker_handoff"
+                if record
+                    .event_id
+                    .starts_with(crate::store::JOB_DELIVERY_EVENT_PREFIX) =>
+            {
+                let occ_id = serde_json::from_str::<serde_json::Value>(&record.payload_json)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("occurrence_id")
+                            .and_then(|id| id.as_str())
+                            .map(str::to_owned)
+                    })
+                    .or_else(|| {
+                        record
+                            .event_id
+                            .strip_prefix(crate::store::JOB_DELIVERY_EVENT_PREFIX)
+                            .map(str::to_owned)
+                    })
+                    .ok_or_else(|| anyhow::anyhow!("job_delivery missing occurrence_id"))?;
+                self.main_agent.deliver_scheduled_job_report(&occ_id).await
+            }
             "worker_handoff" => {
                 let StoredWorkerHandoff { handoff, urgent } =
                     serde_json::from_str(&record.payload_json)?;
-                let (mut channel, mut chat_id) = (record.channel.clone(), record.chat_id.clone());
-                if (channel.is_none() || chat_id.is_none())
-                    && let Ok(Some(hook)) = self.store.get_hook(&handoff.hook_name)
-                {
+                let mut channel = record.channel.clone();
+                let mut chat_id = record.chat_id.clone();
+                if let Ok(Some(hook)) = self.store.get_hook(&handoff.hook_name) {
+                    if !hook.enabled && !handoff.is_circuit_breaker_alert {
+                        return Ok(());
+                    }
                     if channel.is_none() {
                         channel = hook.target_channel;
                     }
@@ -390,6 +683,27 @@ impl WakeupDispatcher {
                     .ok_or_else(|| anyhow::anyhow!("outbox_delivery missing delivery_id"))?;
                 self.main_agent.deliver_outbox_strict(delivery_id).await
             }
+            "timer_task"
+                if record
+                    .event_id
+                    .starts_with(crate::store::JOB_WORKER_EVENT_PREFIX) =>
+            {
+                let occ_id = serde_json::from_str::<serde_json::Value>(&record.payload_json)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("occurrence_id")
+                            .and_then(|id| id.as_str())
+                            .map(str::to_owned)
+                    })
+                    .or_else(|| {
+                        record
+                            .event_id
+                            .strip_prefix(crate::store::JOB_WORKER_EVENT_PREFIX)
+                            .map(str::to_owned)
+                    })
+                    .ok_or_else(|| anyhow::anyhow!("job_worker missing occurrence_id"))?;
+                self.main_agent.run_scheduled_job_worker(&occ_id).await
+            }
             "timer_task" if record.event_id.starts_with(EVENT_PREFIX) => {
                 let occurrence: CronOccurrence = serde_json::from_str(&record.payload_json)?;
                 anyhow::ensure!(
@@ -398,8 +712,36 @@ impl WakeupDispatcher {
                 );
                 if let Some(task) = occurrence.configured_task(&self.cfg.scheduler)? {
                     self.main_agent.run_cron_task(task, &occurrence).await?;
+                } else if let Some(dyn_task) =
+                    occurrence.dynamic_task(&self.cfg.scheduler, &self.store)?
+                {
+                    self.main_agent
+                        .run_dynamic_cron_task(&dyn_task, &occurrence)
+                        .await?;
                 }
                 Ok(())
+            }
+            "timer_task"
+                if record
+                    .event_id
+                    .starts_with(crate::store::PROACTIVE_RESEARCH_EVENT_PREFIX) =>
+            {
+                crate::proactive_research::execute_proactive_research_wakeup(
+                    &self.cfg,
+                    &self.store,
+                    &self.main_agent,
+                    record,
+                )
+                .await
+            }
+            "timer_task" if record.event_id.starts_with(crate::tracking::RESEARCH_EVENT_PREFIX) => {
+                crate::tracking::execute_tracking_research_wakeup(
+                    &self.cfg,
+                    &self.store,
+                    &self.main_agent,
+                    record,
+                )
+                .await
             }
             "timer_task" => {
                 let val: serde_json::Value = serde_json::from_str(&record.payload_json)?;

@@ -1,4 +1,5 @@
 pub(crate) mod cron;
+pub use cron::validate_and_next_occurrence_ms;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -73,12 +74,16 @@ impl Scheduler {
             info!("Scheduler disabled in config");
             return;
         }
-        if !self.cfg.scheduler.cron_tasks.is_empty() {
+        {
             let sched = Arc::clone(self);
             let shutdown = shutdown.clone();
             tokio::spawn(async move {
-                if let Err(err) =
-                    cron::run(&sched.cfg.scheduler.cron_tasks, &sched.store, shutdown).await
+                if let Err(err) = cron::run(
+                    &sched.cfg,
+                    &sched.store,
+                    shutdown,
+                )
+                .await
                 {
                     warn!(%err, "could not start cron scheduler");
                 }
@@ -114,6 +119,20 @@ impl Scheduler {
         });
     }
 
+    pub fn enqueue_due_cron_at(&self, now_ms: i64) -> Result<usize> {
+        if !self.cfg.scheduler.enabled {
+            return Ok(0);
+        }
+        let enqueued = cron::enqueue_due_all(
+            &self.cfg.scheduler.cron_tasks,
+            &self.cfg.timezone,
+            &self.store,
+            now_ms,
+        )?;
+        crate::tools::schedule::refresh_existing_schedule_projections(&self.store, &self.cfg);
+        Ok(enqueued)
+    }
+
     pub async fn tick_once(&self) -> Result<()> {
         if self.cfg.memory.enabled
             && let Ok(slot) = Arc::clone(&self.archive_slot).try_lock_owned()
@@ -143,8 +162,17 @@ impl Scheduler {
                 .await?;
             }
         }
+        if let Err(err) =
+            crate::proactive_research::enqueue_proactive_research_if_due(&self.cfg, &self.store, now)
+        {
+            warn!(%err, "proactive research heartbeat enqueue failed");
+        }
         self.check_daily_briefings().await?;
         Ok(())
+    }
+
+    pub fn enqueue_proactive_research_at(&self, now_ms: i64) -> Result<bool> {
+        crate::proactive_research::enqueue_proactive_research_if_due(&self.cfg, &self.store, now_ms)
     }
 
     pub async fn check_due_reminders(&self, current_ms: i64) -> Result<usize> {
@@ -296,7 +324,8 @@ impl Scheduler {
             channel: None,
             chat_id: None,
             text: format!("{}\n\n{}", kind.title(), text),
-            telegram_messages: Vec::new(),
+            messages: Vec::new(),
+            tracked_item_id: None,
             briefing: Some(BriefingReceipt { kind, date }),
             reschedule_prompt: false,
             stopped_calendar_update: None,
@@ -371,6 +400,16 @@ impl Scheduler {
                     d.conversation_title.as_deref().unwrap_or("未知会话"),
                     d.summary
                 ));
+            }
+        }
+
+        if let Ok(deferred_notes) = self.store.consume_briefing_deferred_reports(now)
+            && !deferred_notes.is_empty()
+        {
+            context_doc.push_str("\n## 已延迟折叠至本次简报的主动跟进事项\n");
+            for note in deferred_notes {
+                context_doc.push_str(&note);
+                context_doc.push('\n');
             }
         }
 

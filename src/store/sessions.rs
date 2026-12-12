@@ -318,8 +318,32 @@ impl Store {
         };
         let mut added = false;
         for tool in new_tools {
-            if !unlocked.iter().any(|item| item.tool_name == tool.tool_name) {
-                unlocked.push(tool.clone());
+            let is_mcp_ns = tool.skill_name == crate::mcp::MCP_NAMESPACE_SENTINEL;
+            let already_present = if is_mcp_ns {
+                let target_ns = crate::mcp::normalize_mcp_namespace_unlock_key(&tool.tool_name);
+                unlocked.iter().any(|item| {
+                    item.skill_name == crate::mcp::MCP_NAMESPACE_SENTINEL
+                        && crate::mcp::normalize_mcp_namespace_unlock_key(&item.tool_name)
+                            == target_ns
+                })
+            } else {
+                unlocked.iter().any(|item| {
+                    item.skill_name != crate::mcp::MCP_NAMESPACE_SENTINEL
+                        && item.tool_name == tool.tool_name
+                })
+            };
+            if !already_present {
+                let normalized_tool = if is_mcp_ns {
+                    UnlockedSkillTool {
+                        skill_name: crate::mcp::MCP_NAMESPACE_SENTINEL.into(),
+                        tool_name: crate::mcp::encode_mcp_namespace_unlock_key(
+                            crate::mcp::normalize_mcp_namespace_unlock_key(&tool.tool_name),
+                        ),
+                    }
+                } else {
+                    tool.clone()
+                };
+                unlocked.push(normalized_tool);
                 added = true;
             }
         }

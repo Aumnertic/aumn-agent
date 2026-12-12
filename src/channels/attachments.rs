@@ -17,12 +17,26 @@ pub struct Attachment {
     pub content: Option<UserContent>,
     pub error: Option<String>,
     pub inline_notice: Option<String>,
+    pub sticker: Option<Value>,
 }
 
 impl Attachment {
     pub(crate) fn metadata(&self) -> Value {
-        json!({"name":self.name,"mime":self.mime,"caption":self.caption,"forward_origin":self.forward_origin,
-               "path":self.path,"error":self.error,"inline_notice":self.inline_notice})
+        let mut val = json!({
+            "name": self.name,
+            "mime": self.mime,
+            "caption": self.caption,
+            "forward_origin": self.forward_origin,
+            "path": self.path,
+            "error": self.error,
+            "inline_notice": self.inline_notice,
+        });
+        if let Some(sticker) = &self.sticker
+            && let Some(obj) = val.as_object_mut()
+        {
+            obj.insert("sticker".into(), sticker.clone());
+        }
+        val
     }
 
     pub(crate) fn supported(
