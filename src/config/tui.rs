@@ -40,6 +40,7 @@ const CATEGORIES: &[(&str, &str)] = &[
 enum ItemKind {
     Bool,
     Enum(&'static [(&'static str, &'static str)]),
+    MultiSelect(&'static [(&'static str, &'static str)]),
     Text { hint: &'static str },
     Secret { env_key: String, hint: &'static str },
     Info { note: String },
@@ -556,8 +557,16 @@ fn interact_with_item(
     match &item.kind {
         ItemKind::Bool => Ok(Some(toggle_bool_item(ws, item))),
         ItemKind::Info { note } => Ok(Some((false, note.clone()))),
-        ItemKind::Enum(options) => {
-            if let Some(chosen) = run_enum_modal(term, &item.title, &item.key, options, &item.edit_initial)? {
+        ItemKind::Enum(options) | ItemKind::MultiSelect(options) => {
+            let multi = matches!(item.kind, ItemKind::MultiSelect(_));
+            if let Some(chosen) = run_choice_modal(
+                term,
+                &item.title,
+                &item.key,
+                options,
+                &item.edit_initial,
+                multi,
+            )? {
                 return Ok(Some(match ws.set_key(&item.key, &chosen) {
                     Ok(_) => (false, format!("已暂存 {} = {chosen}（按 s 保存）", item.key)),
                     Err(e) => (true, format!("✗ {e}")),
@@ -949,6 +958,25 @@ fn run_enum_modal(
     options: &[(&str, &str)],
     current: &str,
 ) -> Result<Option<String>> {
+    run_choice_modal(term, title, key_label, options, current, false)
+}
+
+fn run_choice_modal(
+    term: &mut dyn TermBackend,
+    title: &str,
+    key_label: &str,
+    options: &[(&str, &str)],
+    current: &str,
+    multi: bool,
+) -> Result<Option<String>> {
+    let mut checked: Vec<bool> = options
+        .iter()
+        .map(|(name, _)| {
+            current
+                .split(',')
+                .any(|v| v.trim().eq_ignore_ascii_case(name))
+        })
+        .collect();
     let mut selected = options
         .iter()
         .position(|(v, _)| v.eq_ignore_ascii_case(current))
@@ -962,7 +990,10 @@ fn run_enum_modal(
         lines.push(
             format!(
                 "\x1b[1;36m{}",
-                truncate_to_width(&format!("选择枚举值 · {title}"), cols)
+                truncate_to_width(
+                    &format!("{} · {title}", if multi { "多选" } else { "选择枚举值" }),
+                    cols
+                )
             ) + "\x1b[0m",
         );
         lines.push(truncate_to_width(&format!("键路径: {key_label}"), cols));
@@ -974,6 +1005,11 @@ fn run_enum_modal(
             } else {
                 format!("{val} — {desc}")
             };
+            let text = if multi {
+                format!("[{}] {text}", if checked[idx] { "x" } else { " " })
+            } else {
+                text
+            };
             if idx == selected {
                 focus_idx = lines.len();
                 let trunc = truncate_to_width(&format!("  ❯ {text}"), cols);
@@ -984,7 +1020,11 @@ fn run_enum_modal(
         }
         lines.push(String::new());
         lines.push(truncate_to_width(
-            "[↑/↓ 或 j/k] 选择  [Enter] 确认  [Esc/←] 取消",
+            if multi {
+                "[↑/↓] 移动  [空格] 勾选  [Enter] 确认  [Esc] 取消"
+            } else {
+                "[↑/↓ 或 j/k] 选择  [Enter] 确认  [Esc/←] 取消"
+            },
             cols,
         ));
         let visible = fit_modal_lines(lines, rows, focus_idx);
@@ -1000,6 +1040,15 @@ fn run_enum_modal(
             }
             KeyEvent::Down | KeyEvent::Char('j') => {
                 selected = (selected + 1) % options.len();
+            }
+            KeyEvent::Char(' ') if multi => checked[selected] = !checked[selected],
+            KeyEvent::Enter if multi => {
+                let values = options
+                    .iter()
+                    .zip(&checked)
+                    .filter_map(|((key, _), &set)| set.then_some(*key))
+                    .collect::<Vec<_>>();
+                return Ok(Some(values.join(",")));
             }
             KeyEvent::Enter => return Ok(Some(options[selected].0.to_string())),
             KeyEvent::Esc | KeyEvent::Left | KeyEvent::Backspace | KeyEvent::Ctrl('c') | KeyEvent::Eof => {
@@ -2227,9 +2276,15 @@ fn build_all_items(ws: &ConfigWorkspace) -> Vec<TuiItem> {
     ));
     items.push(mk_entry(
         3,
-        "编码子代理后端 (acp_coder.backend)",
+        "编码子代理默认后端 (acp_coder.backend)",
         "models.acp_coder.backend",
         ItemKind::Enum(ACP_BACKEND_OPTIONS),
+    ));
+    items.push(mk_entry(
+        3,
+        "启用编码后端（含默认后端） (acp_coder.enabled_backends)",
+        "models.acp_coder.enabled_backends",
+        ItemKind::MultiSelect(ACP_BACKEND_OPTIONS),
     ));
     items.push(mk_entry(
         3,
@@ -2265,6 +2320,14 @@ fn build_all_items(ws: &ConfigWorkspace) -> Vec<TuiItem> {
         "models.acp_coder.codex_bin",
         ItemKind::Text {
             hint: "codex 可执行文件路径",
+        },
+    ));
+    items.push(mk_entry(
+        3,
+        "Codex ACP 适配器 (acp_coder.codex_acp_bin)",
+        "models.acp_coder.codex_acp_bin",
+        ItemKind::Text {
+            hint: "默认查找 codex-acp，未安装或留空时使用 codex exec",
         },
     ));
     items.push(mk_entry(

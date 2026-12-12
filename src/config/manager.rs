@@ -1234,8 +1234,22 @@ impl ConfigWorkspace {
         );
         push(
             &mut entries,
+            "models.acp_coder.enabled_backends",
+            serde_json::to_value(eff.models.acp_coder.enabled_backends())?,
+            false,
+            &[],
+        );
+        push(
+            &mut entries,
             "models.acp_coder.codex_bin",
             json!(eff.models.acp_coder.codex_bin),
+            false,
+            &[],
+        );
+        push(
+            &mut entries,
+            "models.acp_coder.codex_acp_bin",
+            json!(eff.models.acp_coder.codex_acp_bin),
             false,
             &[],
         );
@@ -3374,6 +3388,7 @@ impl ConfigWorkspace {
             | "models.research.model"
             | "models.research.api_base_url"
             | "models.acp_coder.codex_bin"
+            | "models.acp_coder.codex_acp_bin"
             | "models.acp_coder.agy_bin"
             | "models.acp_coder.model"
             | "models.acp_coder.default_workspace"
@@ -3428,6 +3443,14 @@ impl ConfigWorkspace {
                 let v = parse_enum_str(key, raw_val, &["codex", "agy"])?;
                 let _: AcpCoderBackend = serde_json::from_value(json!(v))?;
                 ValSpec::Set(TomlValue::from(v), false)
+            }
+            "models.acp_coder.enabled_backends" => {
+                let items = parse_string_list(raw_val)?
+                    .iter()
+                    .map(|value| parse_enum_str(key, value, &["codex", "agy"]).map(str::to_owned))
+                    .collect::<Result<Vec<_>>>()?;
+                ensure!(!items.is_empty(), "至少启用一个编码后端");
+                ValSpec::Set(strings_to_toml_array(&items), false)
             }
             "models.acp_coder.sandbox_mode" => {
                 let v = parse_enum_str(
@@ -3949,7 +3972,9 @@ fn validate_known_agent_toml_key(key: &str) -> Result<()> {
             | "models.research.reasoning_effort"
             | "models.research.max_tool_turns"
             | "models.acp_coder.backend"
+            | "models.acp_coder.enabled_backends"
             | "models.acp_coder.codex_bin"
+            | "models.acp_coder.codex_acp_bin"
             | "models.acp_coder.agy_bin"
             | "models.acp_coder.model"
             | "models.acp_coder.service_tier"

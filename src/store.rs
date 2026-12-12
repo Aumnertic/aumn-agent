@@ -59,7 +59,7 @@ const MIGRATION_0010: &str = include_str!("../migrations/0010_v03_bugfixes.sql")
 const MIGRATION_0011: &str = include_str!("../migrations/0011_chat_history_compactions.sql");
 const MIGRATION_0016: &str = include_str!("../migrations/0016_v04_schedule.sql");
 const MIGRATION_0017: &str = include_str!("../migrations/0017_v04_proactive_research.sql");
-const SCHEMA_VERSION: i64 = 18;
+const SCHEMA_VERSION: i64 = 19;
 
 #[derive(Clone)]
 pub struct Store {
@@ -83,6 +83,8 @@ impl std::fmt::Debug for Store {
 pub struct SubagentTaskRecord {
     pub task_id: String,
     pub role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
     pub title: String,
     pub spec_prompt: String,
     pub status: String,
@@ -458,6 +460,9 @@ impl Store {
                     "../migrations/0018_tracking_research_updates.sql"
                 ))?;
             }
+            if version < 19 {
+                tx.execute_batch(include_str!("../migrations/0019_subagent_backend.sql"))?;
+            }
             if version < SCHEMA_VERSION {
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             }
@@ -741,8 +746,8 @@ impl Store {
         let inserted = conn.execute(
             "INSERT INTO subagent_tasks (
                 task_id, role, title, spec_prompt, status, origin_chat_id,
-                result_json, error_msg, started_at_ms, finished_at_ms
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) ON CONFLICT(task_id) DO NOTHING",
+                result_json, error_msg, started_at_ms, finished_at_ms, backend
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) ON CONFLICT(task_id) DO NOTHING",
             params![
                 task.task_id,
                 task.role,
@@ -754,6 +759,7 @@ impl Store {
                 task.error_msg,
                 task.started_at_ms,
                 task.finished_at_ms,
+                task.backend,
             ],
         )?;
         Ok(inserted != 0)
@@ -780,7 +786,7 @@ impl Store {
         let conn = self.lock();
         conn.query_row(
             "SELECT task_id, role, title, spec_prompt, status, origin_chat_id,
-                    result_json, error_msg, started_at_ms, finished_at_ms
+                    result_json, error_msg, started_at_ms, finished_at_ms, backend
              FROM subagent_tasks WHERE task_id = ?1",
             params![task_id],
             |row| {
@@ -795,6 +801,7 @@ impl Store {
                     error_msg: row.get(7)?,
                     started_at_ms: row.get(8)?,
                     finished_at_ms: row.get(9)?,
+                    backend: row.get(10)?,
                 })
             },
         )
@@ -810,13 +817,13 @@ impl Store {
         let conn = self.lock();
         let sql = if only_running {
             "SELECT task_id, role, title, spec_prompt, status, origin_chat_id,
-                    result_json, error_msg, started_at_ms, finished_at_ms
+                    result_json, error_msg, started_at_ms, finished_at_ms, backend
              FROM subagent_tasks
              WHERE status = 'running'
              ORDER BY started_at_ms DESC LIMIT ?1"
         } else {
             "SELECT task_id, role, title, spec_prompt, status, origin_chat_id,
-                    result_json, error_msg, started_at_ms, finished_at_ms
+                    result_json, error_msg, started_at_ms, finished_at_ms, backend
              FROM subagent_tasks
              ORDER BY started_at_ms DESC LIMIT ?1"
         };
@@ -833,6 +840,7 @@ impl Store {
                 error_msg: row.get(7)?,
                 started_at_ms: row.get(8)?,
                 finished_at_ms: row.get(9)?,
+                backend: row.get(10)?,
             })
         })?;
         iter.collect::<rusqlite::Result<Vec<_>>>()
@@ -3336,6 +3344,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn v19_keeps_historical_coder_tasks_without_guessing_the_backend() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("agent.db");
+        let store = Store::open(&path)?;
+        store.lock().execute_batch(
+            "ALTER TABLE subagent_tasks DROP COLUMN backend;
+             INSERT INTO subagent_tasks
+                 (task_id, role, title, spec_prompt, status, started_at_ms, result_json)
+                 VALUES ('old', 'acp_coder', 'history', '', 'completed', 1, 'original');
+             PRAGMA user_version = 18;",
+        )?;
+        drop(store);
+
+        let migrated = Store::open(&path)?;
+        let task = migrated.get_subagent_task("old")?.unwrap();
+        assert_eq!(task.backend, None);
+        assert_eq!(task.result_json.as_deref(), Some("original"));
+        assert_eq!(migrated.list_subagent_tasks(false, 1)?[0].backend, None);
+        Ok(())
+    }
+
+    #[test]
     fn memory_archive_reads_only_authored_text_from_attachment_turns() -> Result<()> {
         let store = Store::open_in_memory()?;
         for (id, author) in [("captioned", "本人说明"), ("captionless", "")] {
@@ -3397,6 +3427,7 @@ mod tests {
         store.lock().execute_batch(
             "UPDATE hooks SET builtin=1;
              ALTER TABLE inbound_updates DROP COLUMN telegram_private_command;
+             ALTER TABLE subagent_tasks DROP COLUMN backend;
              DROP TABLE chat_session_closures;
              PRAGMA user_version = 12;",
         )?;

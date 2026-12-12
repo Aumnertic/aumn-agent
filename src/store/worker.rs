@@ -117,7 +117,8 @@ impl Store {
         let conn = self.lock();
         let mut stmt = conn.prepare(
             "WITH scoped AS (
-                 SELECT task_id, role, title, status, COALESCE(finished_at_ms, started_at_ms) AS at_ms,
+                 SELECT task_id, role || COALESCE('/' || backend, '') AS role,
+                        title, status, COALESCE(finished_at_ms, started_at_ms) AS at_ms,
                         status='running' AS running
                  FROM subagent_tasks WHERE origin_chat_id=?1 OR (?2 AND origin_chat_id=?3)
                    OR (?4 AND origin_chat_id IS NULL)
@@ -309,6 +310,7 @@ mod tests {
         let store = Store::open(&path)?;
         let task = "sub_fixture";
         store.insert_subagent_task(&SubagentTaskRecord {
+            backend: None,
             task_id: task.into(),
             role: "worker".into(),
             title: "fixture".into(),

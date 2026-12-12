@@ -636,6 +636,7 @@ mod verification {
 
         let store = Store::open_in_memory()?;
         store.insert_subagent_task(&SubagentTaskRecord {
+            backend: None,
             task_id: "fixture".into(),
             role: "acp_coder".into(),
             title: "修复".into(),

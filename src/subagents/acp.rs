@@ -11,7 +11,8 @@ use tokio::process::{ChildStdin, ChildStdout, Command};
 use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 
-use crate::tools::workspace::ProcessGroupKillGuard;
+use crate::config::AcpCoderBackend;
+use crate::tools::workspace::{ProcessGroupKillGuard, canonicalize_best_effort};
 
 const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 const MAX_REPLY_BYTES: usize = 64 * 1024;
@@ -104,32 +105,124 @@ pub(crate) enum InteractiveCommand {
 
 pub(crate) type AsyncPauseHook = Arc<dyn Fn(InteractiveSessionSnapshot) + Send + Sync>;
 
+pub(super) fn check_permission_paths(
+    protected: &[PathBuf],
+    params: &Value,
+    workspace: Option<&Path>,
+) -> Result<()> {
+    fn collect_strings<'a>(val: &'a serde_json::Value, out: &mut Vec<&'a str>) {
+        match val {
+            serde_json::Value::String(s) => out.push(s.as_str()),
+            serde_json::Value::Array(arr) => {
+                for item in arr {
+                    collect_strings(item, out);
+                }
+            }
+            serde_json::Value::Object(map) => {
+                for (k, v) in map {
+                    if k == "optionId" || k == "kind" || k == "sessionId" {
+                        continue;
+                    }
+                    collect_strings(v, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut strings = Vec::new();
+    collect_strings(params, &mut strings);
+    for raw in strings {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        for prot in protected {
+            let prot_str = prot.to_string_lossy();
+            if !prot_str.is_empty() && trimmed.contains(prot_str.as_ref()) {
+                bail!(
+                    "cannot approve ACP permission referencing protected agent runtime path `{}`",
+                    prot.display()
+                );
+            }
+        }
+        // Also resolve workspace-relative paths (including plain relative names without `/`,
+        // `~/`, or `..` that could be symlinks inside `workspace`) against `protected`.
+        let looks_like_path = trimmed.starts_with('/')
+            || trimmed.starts_with("~/")
+            || trimmed.contains("..")
+            || (workspace.is_some()
+                && trimmed.len() <= 1024
+                && !trimmed.contains('\n')
+                && !trimmed.contains('\0'));
+        if looks_like_path {
+            let candidate = crate::config::expand_tilde(std::path::Path::new(trimmed));
+            let resolved = match (candidate.is_absolute(), workspace) {
+                (true, _) => canonicalize_best_effort(&candidate),
+                (false, Some(ws)) => canonicalize_best_effort(&ws.join(&candidate)),
+                (false, None) => canonicalize_best_effort(&candidate),
+            };
+            for prot in protected {
+                if resolved == *prot || resolved.starts_with(prot) {
+                    bail!(
+                        "cannot approve ACP permission targeting protected agent runtime path `{}`",
+                        prot.display()
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A single ACP process owns the session for the task, including permission decisions.
+pub(super) struct Launch {
+    pub command: Command,
+    pub backend: AcpCoderBackend,
+    pub protected: Vec<PathBuf>,
+    pub full_access: bool,
+    pub read_only: bool,
+    pub _temporary_home: Option<tempfile::TempDir>,
+}
+
+impl Launch {
+    fn spawn(
+        mut self,
+        workspace: &Path,
+    ) -> Result<(tokio::process::Child, ProcessGroupKillGuard, Client)> {
+        let mut child = self
+            .command
+            .current_dir(workspace)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()
+            .with_context(|| format!("could not start {} ACP", self.backend.as_str()))?;
+        let group = ProcessGroupKillGuard::new(child.id());
+        let client = Client {
+            stdin: child.stdin.take().context("missing ACP stdin")?,
+            stdout: BufReader::new(child.stdout.take().context("missing ACP stdout")?),
+            frame: Vec::new(),
+            session: None,
+            reply: String::new(),
+            next_rpc_id: 1,
+            launch: self,
+            workspace: workspace.to_path_buf(),
+        };
+        Ok((child, group, client))
+    }
+}
+
 pub(super) async fn run(
-    cmd: &mut Command,
+    launch: Launch,
     workspace: &Path,
     prompt: &str,
     timeout: Duration,
     cancel: &CancellationToken,
 ) -> Result<String> {
-    let mut child = cmd
-        .args(["acp", "--sandbox"])
-        .current_dir(workspace)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .kill_on_drop(true)
-        .spawn()
-        .context("could not start agy acp")?;
-    let mut group = ProcessGroupKillGuard::new(child.id());
-    let mut client = Client {
-        stdin: child.stdin.take().context("missing ACP stdin")?,
-        stdout: BufReader::new(child.stdout.take().context("missing ACP stdout")?),
-        frame: Vec::new(),
-        session: None,
-        reply: String::new(),
-        next_rpc_id: 1,
-    };
+    let (mut child, mut group, mut client) = launch.spawn(workspace)?;
 
     let result = tokio::select! {
         biased;
@@ -140,7 +233,7 @@ pub(super) async fn run(
         let _ = tokio::time::timeout(CANCEL_GRACE, client.cancel_turn(3)).await;
     }
     group.kill_now();
-    child.wait().await.context("could not reap agy acp")?;
+    child.wait().await.context("could not reap ACP process")?;
     match result {
         None => bail!("acp_coder task cancelled by user"),
         Some(Err(_)) => bail!("acp_coder timed out after {}s", timeout.as_secs()),
@@ -148,12 +241,12 @@ pub(super) async fn run(
     }
 }
 
-/// Runs a persistent multi-turn interactive ACP session over `agy acp --sandbox`, keeping the
+/// Runs a persistent multi-turn interactive ACP session over stdio, keeping the
 /// ACP session alive across follow-up `session/prompt` turns and routing `session/request_permission`
 /// interactively through `cmd_rx`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn run_interactive(
-    mut cmd: Command,
+pub(super) async fn run_interactive(
+    launch: Launch,
     workspace: PathBuf,
     initial_prompt: String,
     turn_timeout: Duration,
@@ -163,32 +256,14 @@ pub(crate) async fn run_interactive(
     on_pause: AsyncPauseHook,
     cancel: CancellationToken,
 ) -> Result<String> {
-    let mut child = cmd
-        .args(["acp", "--sandbox"])
-        .current_dir(&workspace)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .kill_on_drop(true)
-        .spawn()
-        .context("could not start interactive agy acp")?;
-    let mut group = ProcessGroupKillGuard::new(child.id());
-    let mut client = Client {
-        stdin: child.stdin.take().context("missing ACP stdin")?,
-        stdout: BufReader::new(child.stdout.take().context("missing ACP stdout")?),
-        frame: Vec::new(),
-        session: None,
-        reply: String::new(),
-        next_rpc_id: 1,
-    };
+    let (mut child, mut group, mut client) = launch.spawn(&workspace)?;
 
     let outcome: Result<String> = async {
         tokio::select! {
             biased;
             () = cancel.cancelled() => bail!("acp_coder task cancelled by user"),
             init_res = tokio::time::timeout(turn_timeout, client.init_session(&workspace)) => {
-                let session_id = init_res.context("agy ACP session initialization timed out")??;
+                let session_id = init_res.context("ACP session initialization timed out")??;
                 {
                     let mut snap = snapshot.lock().unwrap_or_else(|e| e.into_inner());
                     snap.acp_session_id = Some(session_id);
@@ -243,19 +318,15 @@ pub(crate) async fn run_interactive(
                     Ok(Some(reply)) => reply,
                     Ok(None) => {
                         // Session closed cleanly by user while in-turn
-                        let _ = tokio::time::timeout(
-                            CANCEL_GRACE,
-                            client.cancel_turn(prompt_rpc_id),
-                        )
-                        .await;
+                        let _ =
+                            tokio::time::timeout(CANCEL_GRACE, client.cancel_turn(prompt_rpc_id))
+                                .await;
                         break;
                     }
                     Err(err) => {
-                        let _ = tokio::time::timeout(
-                            CANCEL_GRACE,
-                            client.cancel_turn(prompt_rpc_id),
-                        )
-                        .await;
+                        let _ =
+                            tokio::time::timeout(CANCEL_GRACE, client.cancel_turn(prompt_rpc_id))
+                                .await;
                         return Err(err);
                     }
                 };
@@ -384,6 +455,8 @@ fn select_permission_outcome(
 }
 
 struct Client {
+    launch: Launch,
+    workspace: PathBuf,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     frame: Vec<u8>,
@@ -393,10 +466,88 @@ struct Client {
 }
 
 impl Client {
+    /// Only answer routine, scoped requests. Do not turn a single task into a
+    /// persistent permission grant or guess at a request with no target.
+    fn automatic_permission(&self, params: &Value) -> Option<Value> {
+        if self.launch.read_only {
+            return Some(json!({"outcome": "cancelled"}));
+        }
+        if !self.launch.full_access
+            || self.session.is_none()
+            || params["sessionId"].as_str() != self.session.as_deref()
+        {
+            return None;
+        }
+        let tool = &params["toolCall"];
+        let kind = tool["kind"].as_str().or_else(|| params["tool"].as_str())?;
+        if !matches!(
+            kind,
+            "read"
+                | "edit"
+                | "search"
+                | "read_file"
+                | "write_file"
+                | "edit_file"
+                | "list_directory"
+        ) {
+            return None;
+        }
+        let mut paths = Vec::new();
+        if let Some(locations) = tool["locations"].as_array() {
+            for location in locations {
+                paths.push(location["path"].as_str()?);
+            }
+        }
+        for path in [
+            &params["path"],
+            &tool["rawInput"]["path"],
+            &tool["rawInput"]["file_path"],
+        ] {
+            if let Some(path) = path.as_str() {
+                paths.push(path);
+            }
+        }
+        if paths.is_empty()
+            || paths.iter().any(|path| {
+                let resolved = canonicalize_best_effort(&self.workspace.join(path));
+                path.trim().is_empty()
+                    || !resolved.starts_with(&self.workspace)
+                    || self
+                        .launch
+                        .protected
+                        .iter()
+                        .any(|p| p.starts_with(&resolved))
+            })
+        {
+            return None;
+        }
+        check_permission_paths(&self.launch.protected, params, Some(&self.workspace)).ok()?;
+        let options = parse_permission_options(params);
+        let option = options.iter().find(|o| o.kind == "allow_once")?;
+        Some(json!({"outcome": "selected", "optionId": option.option_id}))
+    }
+
     fn alloc_id(&mut self) -> u64 {
         let id = self.next_rpc_id;
         self.next_rpc_id += 1;
         id
+    }
+
+    fn rpc_error(&self, method: &str, error: &Value) -> anyhow::Error {
+        let code = error["code"].as_i64();
+        if code == Some(-32000) {
+            let cmd = match self.launch.backend {
+                AcpCoderBackend::Agy => "agy acp --login",
+                AcpCoderBackend::Codex => "aumn-agent auth login",
+            };
+            return anyhow::anyhow!(
+                "ACP authentication required; run {cmd} as the service account"
+            );
+        }
+        anyhow::anyhow!(
+            "{} ACP {method} failed (code {code:?})",
+            self.launch.backend.as_str()
+        )
     }
 
     async fn init_session(&mut self, workspace: &Path) -> Result<String> {
@@ -414,7 +565,7 @@ impl Client {
             .await?;
         ensure!(
             initialized["protocolVersion"] == 1,
-            "agy requires an unsupported ACP version"
+            "agent requires an unsupported ACP version"
         );
         let new_id = self.alloc_id();
         let session = self
@@ -430,8 +581,16 @@ impl Client {
         let id = session["sessionId"]
             .as_str()
             .filter(|id| !id.is_empty())
-            .context("agy did not return an ACP session ID")?
+            .context("agent did not return an ACP session ID")?
             .to_owned();
+        // An older adapter may silently select a built-in mode instead. Never
+        // submit the prompt unless Codex accepted our protected profile.
+        if self.launch.backend == AcpCoderBackend::Codex {
+            ensure!(
+                session["modes"]["currentModeId"] == "permission-profile:aumn_worker",
+                "codex-acp did not activate the aumn_worker permission profile"
+            );
+        }
         self.session = Some(id.clone());
         Ok(id)
     }
@@ -455,10 +614,10 @@ impl Client {
     fn finish_prompt_result(&mut self, result: &Value) -> Result<String> {
         match result["stopReason"].as_str() {
             Some("end_turn") => Ok(std::mem::take(&mut self.reply)),
-            Some("cancelled") => bail!("agy cancelled the ACP turn"),
-            Some("refusal") => bail!("agy refused the ACP task"),
-            Some("max_tokens" | "max_turn_requests") => bail!("agy reached its ACP turn limit"),
-            _ => bail!("agy returned an unknown ACP stop reason"),
+            Some("cancelled") => bail!("agent cancelled the ACP turn"),
+            Some("refusal") => bail!("agent refused the ACP task"),
+            Some("max_tokens" | "max_turn_requests") => bail!("agent reached its ACP turn limit"),
+            _ => bail!("agent returned an unknown ACP stop reason"),
         }
     }
 
@@ -495,6 +654,12 @@ impl Client {
             if let Some(request_method) = message["method"].as_str() {
                 if let Some(request_id) = message.get("id").cloned() {
                     if request_method == "session/request_permission" {
+                        if let Some(outcome) = self.automatic_permission(&message["params"]) {
+                            self.send(json!({"jsonrpc": "2.0", "id": request_id,
+                                "result": { "outcome": outcome }}))
+                                .await?;
+                            continue;
+                        }
                         let options = parse_permission_options(&message["params"]);
                         let perm = PendingAcpPermission {
                             request_id: request_id.clone(),
@@ -569,13 +734,7 @@ impl Client {
                 }
             } else if message["id"] == prompt_id {
                 if let Some(error) = message.get("error").filter(|error| !error.is_null()) {
-                    let code = error["code"].as_i64();
-                    if code == Some(-32000) {
-                        bail!(
-                            "agy ACP authentication required; run agy acp --login as the service account"
-                        );
-                    }
-                    bail!("agy ACP session/prompt failed (code {code:?})");
+                    return Err(self.rpc_error("session/prompt", error));
                 }
                 let result = message
                     .get("result")
@@ -586,6 +745,8 @@ impl Client {
     }
 
     async fn cancel_turn(&mut self, prompt_id: u64) -> Result<()> {
+        // Drain pending replies without authorizing new work after cancellation.
+        self.launch.full_access = false;
         if let Some(session_id) = &self.session {
             self.send(json!({
                 "jsonrpc": "2.0",
@@ -616,13 +777,7 @@ impl Client {
                 }
             } else if message["id"] == id {
                 if let Some(error) = message.get("error").filter(|error| !error.is_null()) {
-                    let code = error["code"].as_i64();
-                    if code == Some(-32000) {
-                        bail!(
-                            "agy ACP authentication required; run agy acp --login as the service account"
-                        );
-                    }
-                    bail!("agy ACP {method} failed (code {code:?})");
+                    return Err(self.rpc_error(method, error));
                 }
                 return message
                     .get("result")
@@ -642,10 +797,12 @@ impl Client {
                         .find(|option| option["kind"] == "reject_once")
                 })
                 .and_then(|option| option["optionId"].as_str());
-            let outcome = match rejected {
-                Some(option_id) => json!({ "outcome": "selected", "optionId": option_id }),
-                None => json!({ "outcome": "cancelled" }),
-            };
+            let outcome = self
+                .automatic_permission(params)
+                .unwrap_or_else(|| match rejected {
+                    Some(option_id) => json!({ "outcome": "selected", "optionId": option_id }),
+                    None => json!({ "outcome": "cancelled" }),
+                });
             json!({ "jsonrpc": "2.0", "id": id, "result": { "outcome": outcome } })
         } else {
             json!({ "jsonrpc": "2.0", "id": id,
@@ -685,16 +842,16 @@ impl Client {
             .context("could not read ACP message")?;
         ensure!(
             self.frame.len() <= MAX_FRAME_BYTES,
-            "agy ACP message exceeded its size limit"
+            "ACP message exceeded its size limit"
         );
         ensure!(
             self.frame.ends_with(b"\n"),
-            "agy ACP closed the output stream"
+            "ACP agent closed the output stream"
         );
         let value: Value = serde_json::from_slice(&self.frame)
-            .map_err(|_| anyhow::anyhow!("agy emitted an invalid ACP message"))?;
+            .map_err(|_| anyhow::anyhow!("agent emitted an invalid ACP message"))?;
         self.frame.clear();
-        ensure!(value["jsonrpc"] == "2.0", "agy emitted a non-ACP message");
+        ensure!(value["jsonrpc"] == "2.0", "agent emitted a non-ACP message");
         Ok(value)
     }
 }

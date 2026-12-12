@@ -39,6 +39,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::cal_client::{CalClient, ProposalCalendarRequest};
+use crate::config::AcpCoderBackend;
 use crate::inbox_client::InboxClient;
 use crate::store::{Store, now_ms};
 use crate::subagents::SubagentRuntime;
@@ -125,6 +126,9 @@ pub struct DispatchSubagentArgs {
     /// Subagent role: "assistant_worker" (multi-step inbox search and calendar scheduling)
     /// or "acp_coder" (sandbox repository coding/UI changes via ACP / Codex worktree).
     pub role: String,
+    /// Optional coder backend for this task only. Omit to use the configured default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<AcpCoderBackend>,
     /// Short human-readable title of the background job.
     pub title: String,
     /// Detailed specification compiled by MainAgent (explicit constraints, time window, acceptance criteria).
@@ -159,14 +163,30 @@ impl Tool for DispatchSubagentTool {
     type Error = AgentToolError;
 
     fn description(&self) -> String {
-        "Dispatch a background or interactive subagent (`assistant_worker` for inbox search and calendar scheduling, \
+        let cfg = self.runtime.coder_config();
+        let enabled = cfg
+            .enabled_backends()
+            .iter()
+            .map(|b| b.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "Dispatch a background or interactive subagent (`assistant_worker` for inbox search and calendar scheduling, \
          or `acp_coder` for git repository coding). Set `interactive: true` to keep an ACP / multi-turn session alive \
-         for follow-up prompts and permission handling via `manage_subagents`."
-            .to_string()
+         via `manage_subagents`. Only acp_coder accepts backend. Enabled: {enabled}. Default: {}. \
+         Choose one per task. Use separate calls for independent tasks.",
+            cfg.backend.as_str()
+        )
     }
 
     fn parameters(&self) -> serde_json::Value {
-        args_schema::<Self::Args>()
+        let mut schema = args_schema::<Self::Args>();
+        schema["properties"]["backend"] = serde_json::json!({
+            "type": "string",
+            "enum": self.runtime.coder_config().enabled_backends(),
+            "description": "Optional for acp_coder only. Each task keeps its backend for its entire session."
+        });
+        schema
     }
 
     async fn call(
@@ -188,6 +208,7 @@ impl Tool for DispatchSubagentTool {
                 .dispatch_interactive_once(
                     &task_id,
                     &args.role,
+                    args.backend,
                     &args.title,
                     &args.spec,
                     &args.tags,
@@ -198,19 +219,25 @@ impl Tool for DispatchSubagentTool {
                 .await
                 .map_err(AgentToolError::from)?;
             let status = match snap.state {
-                crate::subagents::agy_acp::InteractiveSubagentState::Completed => "completed",
-                crate::subagents::agy_acp::InteractiveSubagentState::Failed => "failed",
-                crate::subagents::agy_acp::InteractiveSubagentState::Cancelled => "cancelled",
+                crate::subagents::acp::InteractiveSubagentState::Completed => "completed",
+                crate::subagents::acp::InteractiveSubagentState::Failed => "failed",
+                crate::subagents::acp::InteractiveSubagentState::Cancelled => "cancelled",
                 _ => "running",
+            };
+            let note = if status == "running" && snap.interactive {
+                "Use manage_subagents with the same task_id to read_output, send_input, respond_permission or close."
+            } else {
+                "No active interactive session. Inspect the recorded task status before taking further action."
             };
             return Ok(serde_json::json!({
                 "task_id": task_id,
                 "role": args.role,
+                "backend": self.runtime.inspect_task(&task_id)?.task.backend,
                 "title": args.title,
                 "interactive": true,
                 "status": status,
                 "session": snap,
-                "note": "Interactive subagent session is active. Use `manage_subagents` with `send_input`, `respond_permission`, `read_output`, or `close`."
+                "note": note,
             }));
         }
         let task_id = self
@@ -218,6 +245,7 @@ impl Tool for DispatchSubagentTool {
             .dispatch_once(
                 &task_id,
                 &args.role,
+                args.backend,
                 &args.title,
                 &args.spec,
                 &args.tags,
@@ -226,13 +254,15 @@ impl Tool for DispatchSubagentTool {
             )
             .map_err(AgentToolError::from)?;
 
+        let task = self.runtime.inspect_task(&task_id)?.task;
         Ok(serde_json::json!({
             "task_id": task_id,
             "role": args.role,
+            "backend": task.backend,
             "title": args.title,
             "interactive": false,
-            "status": "running",
-            "note": "Subagent is running asynchronously in background; its result will arrive in MainMailbox when done."
+            "status": task.status,
+            "note": "Use manage_subagents to inspect the task. Background results arrive in MainMailbox."
         }))
     }
 }

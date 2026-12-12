@@ -1568,8 +1568,12 @@ case "$2" in
   never)
     ;;
   on-request)
-    [ "$4" = "-s" ] && [ "$5" = "danger-full-access" ] &&
-    [ "$6" = "-c" ] && [ "$7" = 'approvals_reviewer="auto_review"' ] || exit 2
+    [ "$4" = "-c" ] && [ "$5" = 'approvals_reviewer="auto_review"' ] &&
+    [ "$6" = "-c" ] && [ "$7" = 'default_permissions="aumn_worker"' ] || exit 2
+    case "$9" in
+      *'":root"="write"'*'"deny"'*) ;;
+      *) exit 2 ;;
+    esac
     ;;
   *)
     exit 2
@@ -1603,6 +1607,7 @@ echo "已完成 Worktree 沙箱代码修改并通过单测" > "$out"
 
     let restricted = AcpCoderConfig {
         codex_bin: strict_fake_codex.to_string_lossy().to_string(),
+        codex_acp_bin: String::new(),
         default_workspace: tmp.path().to_path_buf(),
         allowed_roots: Vec::new(),
         sandbox_mode: "workspace-write".to_string(),

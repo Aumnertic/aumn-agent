@@ -278,6 +278,7 @@ fn schema_16_upgrade_preserves_pending_reminder_and_its_report() -> Result<()> {
     let db = rusqlite::Connection::open(&path)?;
     db.execute_batch(
         "DROP TABLE tracking_research_updates;
+         ALTER TABLE subagent_tasks DROP COLUMN backend;
          DROP TABLE proactive_research_state;
          DROP TABLE proactivity_reports;
          PRAGMA user_version = 16;",

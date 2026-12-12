@@ -791,6 +791,7 @@ while IFS= read -r _extra; do :; done
 
     let mut cfg = base_v04_config(&tmp, "http://127.0.0.1:9");
     cfg.models.acp_coder.backend = AcpCoderBackend::Agy;
+    cfg.models.acp_coder.sandbox_mode = "workspace-write".into();
     cfg.models.acp_coder.agy_bin = agy_bin.to_string_lossy().into_owned();
     cfg.models.acp_coder.allow_outside_workspace = true;
 
@@ -819,6 +820,7 @@ while IFS= read -r _extra; do :; done
         .call(
             &mut ctx,
             DispatchSubagentArgs {
+                backend: None,
                 role: "acp_coder".into(),
                 title: "交互式实现 feature.txt".into(),
                 spec: "先创建 feature.txt".into(),
@@ -2082,6 +2084,7 @@ async fn v04_interactive_subagent_timeout_pause_race_option_validation_and_prote
         .call(
             &mut ctx,
             DispatchSubagentArgs {
+                backend: None,
                 role: "acp_coder".into(),
                 title: "后台权限唤醒竞态测试".into(),
                 spec: "尝试读取文件".into(),
@@ -2192,6 +2195,7 @@ async fn v04_interactive_subagent_timeout_pause_race_option_validation_and_prote
         .call(
             &mut ctx,
             DispatchSubagentArgs {
+                backend: None,
                 role: "acp_coder".into(),
                 title: "失效二进制".into(),
                 spec: "test".into(),
@@ -3545,6 +3549,7 @@ async fn v04_acp_relative_symlink_and_prompts_dir_guard_plus_telegram_empty_bubb
         .call(
             &mut ctx,
             DispatchSubagentArgs {
+                backend: None,
                 role: "acp_coder".into(),
                 title: "Symlink guard check".into(),
                 spec: "Inspect workspace".into(),

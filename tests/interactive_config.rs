@@ -1661,3 +1661,65 @@ QUOTED_COMMENT=\"val1\"#tight_comment
 
     Ok(())
 }
+
+#[test]
+fn acp_backend_multiselect_roundtrips_and_preserves_the_legacy_default() -> Result<()> {
+    use aumn_agent::config::AcpCoderBackend::{Agy, Codex};
+    let tmp = TempDir::new()?;
+    let path = tmp.path().join("agent.toml");
+    fs::write(&path, "[models.acp_coder]\nbackend = \"agy\"\n")?;
+    let mut ws = ConfigWorkspace::open_with_process_env(&path, BTreeMap::new())?;
+    let key = "models.acp_coder.enabled_backends";
+    assert_eq!(ws.format_get_text(key, false)?, r#"["agy"]"#);
+    let mut term = ScriptedTermBackend::new(96, 28);
+    term.push_key(KeyEvent::Char('/'));
+    term.type_str(key);
+    term.push_keys([
+        KeyEvent::Enter,
+        KeyEvent::Down,
+        KeyEvent::Char(' '),
+        KeyEvent::Enter,
+        KeyEvent::Esc,
+        KeyEvent::Char('s'),
+        KeyEvent::Enter,
+        KeyEvent::Char('q'),
+    ]);
+    assert_eq!(run_tui(&mut ws, &mut term)?, TuiOutcome::Saved);
+    let cfg = AgentConfig::load(Some(&path))?.models.acp_coder;
+    assert_eq!(cfg.backend, Agy);
+    assert_eq!(cfg.enabled_backends(), &[Codex, Agy]);
+
+    let cli = |args: &[&str]| {
+        let mut command = agent(tmp.path(), tmp.path());
+        command.arg("--config").arg(&path).arg("config").args(args);
+        command
+    };
+    run_ok(&mut cli(&["set", key, "agy,codex"]))?;
+    assert_eq!(
+        run_ok(&mut cli(&["get", key]))?.trim(),
+        r#"["agy","codex"]"#
+    );
+    run_ok(&mut cli(&["set", "models.acp_coder.backend", "codex"]))?;
+    let adapter = "models.acp_coder.codex_acp_bin";
+    assert_eq!(run_ok(&mut cli(&["get", adapter]))?.trim(), "codex-acp");
+    run_ok(&mut cli(&["set", adapter, "/my/codex-acp"]))?;
+    assert_eq!(run_ok(&mut cli(&["get", adapter]))?.trim(), "/my/codex-acp");
+    run_ok(&mut cli(&["unset", adapter]))?;
+    let before = fs::read(&path)?;
+    for (k, value) in [
+        (key, "[]"),
+        (key, "codex,codex"),
+        (key, "agy"),
+        (key, "unknown"),
+        ("models.acp_coder.sandbox_mode", "read-only"),
+    ] {
+        assert!(
+            !cli(&["set", k, value]).output()?.status.success(),
+            "{k} {value}"
+        );
+        assert_eq!(fs::read(&path)?, before);
+    }
+    run_ok(&mut cli(&["unset", key]))?;
+    assert_eq!(run_ok(&mut cli(&["get", key]))?.trim(), r#"["codex"]"#);
+    Ok(())
+}

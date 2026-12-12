@@ -1,5 +1,7 @@
+pub mod acp;
 pub mod acp_coder;
-pub mod agy_acp;
+// Preserve the original public path for clients built against 0.4.
+pub use acp as agy_acp;
 mod gemini_live;
 pub mod providers;
 pub mod spec;
@@ -19,7 +21,7 @@ use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use crate::cal_client::CalClient;
-use crate::config::{AcpCoderBackend, AgentConfig};
+use crate::config::{AcpCoderBackend, AcpCoderConfig, AgentConfig};
 use crate::inbox_client::InboxClient;
 use crate::mailbox::{MailboxSender, MainEvent, SubagentOutcome};
 use crate::mcp::McpManager;
@@ -32,11 +34,11 @@ use crate::tools::{
     MemorySearchTool, ReadTool, WorkspacePolicy,
 };
 
-use self::acp_coder::AcpCoderRunner;
-use self::agy_acp::{
+use self::acp::{
     AsyncPauseHook, InteractiveCommand, InteractiveSessionSnapshot, InteractiveSubagentState,
     InteractiveTurnEntry,
 };
+use self::acp_coder::AcpCoderRunner;
 use self::providers::ModelRegistry;
 use self::spec::SpecEnricher;
 
@@ -169,15 +171,16 @@ impl SubagentRuntime {
         let skills = Arc::new(SkillRegistry::scan(&cfg.skills));
         let enricher = SpecEnricher::new(cfg.style_guide_path.clone(), cfg.timezone.clone())
             .with_skills(Arc::clone(&skills));
+        let workspace = Arc::new(WorkspacePolicy::background(&cfg));
         let acp_coder = AcpCoderRunner::with_protected_paths(
             cfg.models.acp_coder.clone(),
             cfg.memory.repo_path.clone(),
             cfg.models.worker.codex_auth_path.clone(),
             cfg.db_path.clone(),
-        );
+        )
+        .with_private_paths(workspace.protected_paths());
         let mcp = McpManager::new(&cfg.mcp, models.clone());
         let memory = Arc::new(MemorySystem::new(cfg.memory.clone(), store.clone()));
-        let workspace = Arc::new(WorkspacePolicy::background(&cfg));
         Arc::new(Self {
             cfg,
             store,
@@ -208,6 +211,28 @@ impl SubagentRuntime {
         &self.memory
     }
 
+    pub(crate) fn coder_config(&self) -> &AcpCoderConfig {
+        &self.cfg.models.acp_coder
+    }
+
+    fn coder_for_task(
+        &self,
+        role: &str,
+        requested: Option<AcpCoderBackend>,
+    ) -> Result<Option<AcpCoderRunner>> {
+        match role {
+            "acp_coder" | "coder" => {
+                let backend = requested.unwrap_or(self.coder_config().backend);
+                Ok(Some(self.acp_coder.for_backend(backend)?))
+            }
+            "assistant_worker" | "worker" => {
+                ensure!(requested.is_none(), "backend is only valid for acp_coder");
+                Ok(None)
+            }
+            _ => bail!("unsupported subagent role: {role}"),
+        }
+    }
+
     pub fn dispatch(
         self: &Arc<Self>,
         role: &str,
@@ -221,6 +246,7 @@ impl SubagentRuntime {
         self.dispatch_once(
             &task_id,
             role,
+            None,
             title,
             raw_spec,
             tags,
@@ -234,22 +260,21 @@ impl SubagentRuntime {
         self: &Arc<Self>,
         task_id: &str,
         role: &str,
+        backend: Option<AcpCoderBackend>,
         title: &str,
         raw_spec: &str,
         tags: &[String],
         repo_path: Option<&str>,
         origin_chat_id: Option<String>,
     ) -> Result<String> {
-        ensure!(
-            matches!(role, "assistant_worker" | "worker" | "acp_coder" | "coder"),
-            "unsupported subagent role: {role}"
-        );
+        let coder = self.coder_for_task(role, backend)?;
         let task_id = task_id.to_owned();
         let enriched_spec = self.enricher.enrich(role, title, raw_spec, tags);
 
         let record = SubagentTaskRecord {
             task_id: task_id.clone(),
             role: role.to_string(),
+            backend: coder.as_ref().map(|c| c.backend().as_str().to_owned()),
             title: title.to_string(),
             spec_prompt: enriched_spec.clone(),
             status: "running".to_string(),
@@ -278,10 +303,11 @@ impl SubagentRuntime {
         tokio::spawn(async move {
             info!(task_id = %task_id_bg, role = %role_bg, title = %title_bg, "subagent started");
 
-            let result = match role_bg.as_str() {
-                "acp_coder" | "coder" => {
+            let result = match coder {
+                Some(runner) => {
                     runtime
                         .run_acp_coder(
+                            &runner,
                             &task_id_bg,
                             &enriched_spec,
                             repo_bg.as_deref(),
@@ -289,7 +315,7 @@ impl SubagentRuntime {
                         )
                         .await
                 }
-                _ => {
+                None => {
                     runtime
                         .run_assistant_worker(&task_id_bg, &enriched_spec, token.clone())
                         .await
@@ -357,6 +383,7 @@ impl SubagentRuntime {
         self: &Arc<Self>,
         task_id: &str,
         role: &str,
+        backend: Option<AcpCoderBackend>,
         title: &str,
         raw_spec: &str,
         tags: &[String],
@@ -364,10 +391,7 @@ impl SubagentRuntime {
         origin_chat_id: Option<String>,
         wait_ms: u64,
     ) -> Result<(String, InteractiveSessionSnapshot)> {
-        ensure!(
-            matches!(role, "assistant_worker" | "worker" | "acp_coder" | "coder"),
-            "unsupported subagent role: {role}"
-        );
+        let coder = self.coder_for_task(role, backend)?;
         let task_id = task_id.to_owned();
         if let Some(existing) = self.interactive_snapshot(&task_id) {
             return Ok((task_id, existing));
@@ -376,6 +400,7 @@ impl SubagentRuntime {
         let record = SubagentTaskRecord {
             task_id: task_id.clone(),
             role: role.to_string(),
+            backend: coder.as_ref().map(|c| c.backend().as_str().to_owned()),
             title: title.to_string(),
             spec_prompt: enriched_spec.clone(),
             status: "running".to_string(),
@@ -386,20 +411,13 @@ impl SubagentRuntime {
             finished_at_ms: None,
         };
         if !self.store.insert_subagent_task_once(&record)? {
-            let snap = self.interactive_snapshot(&task_id).unwrap_or_else(|| {
-                let mut s = InteractiveSessionSnapshot::new("completed", None, None);
-                s.state = InteractiveSubagentState::Completed;
-                s
-            });
+            let snap = self.read_interactive_output(&task_id, 0).await?;
             return Ok((task_id, snap));
         }
 
-        let backend_label = match role {
-            "acp_coder" | "coder" => match self.cfg.models.acp_coder.backend {
-                AcpCoderBackend::Agy => "agy_acp",
-                AcpCoderBackend::Codex => "codex_interactive",
-            },
-            _ => "assistant_worker_interactive",
+        let backend_label = match &coder {
+            Some(runner) => runner.interactive_label(),
+            None => "assistant_worker_interactive",
         };
         let snapshot = Arc::new(Mutex::new(InteractiveSessionSnapshot::new(
             backend_label,
@@ -492,10 +510,11 @@ impl SubagentRuntime {
 
         tokio::spawn(async move {
             info!(task_id = %task_id_bg, role = %role_bg, title = %title_bg, "interactive subagent started");
-            let result = match role_bg.as_str() {
-                "acp_coder" | "coder" => {
+            let result = match coder {
+                Some(runner) => {
                     runtime
                         .run_interactive_acp_coder(
+                            &runner,
                             &task_id_bg,
                             &enriched_spec,
                             repo_bg.as_deref(),
@@ -507,7 +526,7 @@ impl SubagentRuntime {
                         )
                         .await
                 }
-                _ => {
+                None => {
                     runtime
                         .run_interactive_assistant_worker(
                             &task_id_bg,
@@ -645,7 +664,11 @@ impl SubagentRuntime {
             .store
             .get_subagent_task(task_id)?
             .ok_or_else(|| anyhow!("subagent task `{task_id}` not found"))?;
-        let mut snap = InteractiveSessionSnapshot::new(&task.role, None, None);
+        let mut snap = InteractiveSessionSnapshot::new(
+            task.backend.as_deref().unwrap_or(&task.role),
+            None,
+            None,
+        );
         snap.interactive = false;
         snap.state = match task.status.as_str() {
             "completed" => InteractiveSubagentState::Completed,
@@ -760,7 +783,8 @@ impl SubagentRuntime {
                                 .any(|o| o.option_id == oid && o.kind.starts_with("allow"))
                         });
                 if is_approving {
-                    self.ensure_permission_params_exclude_protected_paths(
+                    acp::check_permission_paths(
+                        &self.acp_coder.protected_paths(None)?,
                         &perm.params,
                         snap.workspace.as_deref(),
                     )?;
@@ -1054,26 +1078,25 @@ impl SubagentRuntime {
 
     async fn run_acp_coder(
         &self,
+        runner: &AcpCoderRunner,
         task_id: &str,
         enriched_spec: &str,
         repo_path: Option<&str>,
         cancel: CancellationToken,
     ) -> Result<String> {
-        if self.cfg.models.acp_coder.backend == AcpCoderBackend::Agy {
-            return self
-                .acp_coder
+        if runner.backend() == AcpCoderBackend::Agy {
+            return runner
                 .execute(task_id, enriched_spec, repo_path, None, cancel)
                 .await;
         }
         let temporary_home = tempfile::Builder::new().prefix("aumn-acp-").tempdir()?;
-        self.acp_coder
-            .check_auxiliary_directory(temporary_home.path())?;
+        runner.check_auxiliary_directory(temporary_home.path())?;
         let isolated_home = self
             .models
             .codex_auth()
             .prepare_ephemeral_codex_home(temporary_home.path())
             .await?;
-        self.acp_coder
+        runner
             .execute(
                 task_id,
                 enriched_spec,
@@ -1087,6 +1110,7 @@ impl SubagentRuntime {
     #[allow(clippy::too_many_arguments)]
     async fn run_interactive_acp_coder(
         &self,
+        runner: &AcpCoderRunner,
         task_id: &str,
         enriched_spec: &str,
         repo_path: Option<&str>,
@@ -1096,9 +1120,8 @@ impl SubagentRuntime {
         on_pause: AsyncPauseHook,
         cancel: CancellationToken,
     ) -> Result<String> {
-        if self.cfg.models.acp_coder.backend == AcpCoderBackend::Agy {
-            return self
-                .acp_coder
+        if runner.backend() == AcpCoderBackend::Agy {
+            return runner
                 .execute_interactive(
                     task_id,
                     enriched_spec,
@@ -1113,14 +1136,13 @@ impl SubagentRuntime {
                 .await;
         }
         let temporary_home = tempfile::Builder::new().prefix("aumn-acp-").tempdir()?;
-        self.acp_coder
-            .check_auxiliary_directory(temporary_home.path())?;
+        runner.check_auxiliary_directory(temporary_home.path())?;
         let isolated_home = self
             .models
             .codex_auth()
             .prepare_ephemeral_codex_home(temporary_home.path())
             .await?;
-        self.acp_coder
+        runner
             .execute_interactive(
                 task_id,
                 enriched_spec,
@@ -1133,96 +1155,6 @@ impl SubagentRuntime {
                 cancel,
             )
             .await
-    }
-    fn ensure_permission_params_exclude_protected_paths(
-        &self,
-        params: &serde_json::Value,
-        workspace: Option<&std::path::Path>,
-    ) -> Result<()> {
-        use crate::tools::workspace::canonicalize_best_effort;
-        let mut protected = vec![
-            canonicalize_best_effort(&crate::config::expand_tilde(&self.cfg.memory.repo_path)),
-            canonicalize_best_effort(&crate::config::expand_tilde(&self.cfg.db_path)),
-            canonicalize_best_effort(&crate::config::expand_tilde(
-                &self.cfg.models.worker.codex_auth_path,
-            )),
-            canonicalize_best_effort(&crate::config::expand_tilde(std::path::Path::new(
-                "~/.codex/auth.json",
-            ))),
-        ];
-        for p in crate::config::home::private_config_files() {
-            protected.push(canonicalize_best_effort(&p));
-        }
-        for p in self.workspace.protected_paths() {
-            let canon = canonicalize_best_effort(p);
-            if !protected.contains(&canon) {
-                protected.push(canon);
-            }
-        }
-
-        fn collect_strings<'a>(val: &'a serde_json::Value, out: &mut Vec<&'a str>) {
-            match val {
-                serde_json::Value::String(s) => out.push(s.as_str()),
-                serde_json::Value::Array(arr) => {
-                    for item in arr {
-                        collect_strings(item, out);
-                    }
-                }
-                serde_json::Value::Object(map) => {
-                    for (k, v) in map {
-                        if k == "optionId" || k == "kind" || k == "sessionId" {
-                            continue;
-                        }
-                        collect_strings(v, out);
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        let mut strings = Vec::new();
-        collect_strings(params, &mut strings);
-        for raw in strings {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            for prot in &protected {
-                let prot_str = prot.to_string_lossy();
-                if !prot_str.is_empty() && trimmed.contains(prot_str.as_ref()) {
-                    bail!(
-                        "cannot approve ACP permission referencing protected agent runtime path `{}`",
-                        prot.display()
-                    );
-                }
-            }
-            // Also resolve workspace-relative paths (including plain relative names without `/`,
-            // `~/`, or `..` that could be symlinks inside `workspace`) against `protected`.
-            let looks_like_path = trimmed.starts_with('/')
-                || trimmed.starts_with("~/")
-                || trimmed.contains("..")
-                || (workspace.is_some()
-                    && trimmed.len() <= 1024
-                    && !trimmed.contains('\n')
-                    && !trimmed.contains('\0'));
-            if looks_like_path {
-                let candidate = crate::config::expand_tilde(std::path::Path::new(trimmed));
-                let resolved = match (candidate.is_absolute(), workspace) {
-                    (true, _) => canonicalize_best_effort(&candidate),
-                    (false, Some(ws)) => canonicalize_best_effort(&ws.join(&candidate)),
-                    (false, None) => canonicalize_best_effort(&candidate),
-                };
-                for prot in &protected {
-                    if resolved == *prot || resolved.starts_with(prot) {
-                        bail!(
-                            "cannot approve ACP permission targeting protected agent runtime path `{}`",
-                            prot.display()
-                        );
-                    }
-                }
-            }
-        }
-        Ok(())
     }
 }
 

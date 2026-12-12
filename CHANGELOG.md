@@ -5,10 +5,12 @@ All notable changes to `aumn-agent` are documented in this file.
 ## [Unreleased]
 
 ### Added
+- 编码子代理可同时启用 Codex 和 Agy，每个任务通过 `backend` 独立选择。支持交互会话、并行派单、配置面板多选和依赖预检。迁移 0019 记录任务使用的后端，旧记录保留为空。
 - 后台主动研究支持独立模型、冷却退避、每日预算、准备工作区草稿和预约复查。主动研究、跟踪复查与常规 Hook 报告经过主 Agent 选发，可延后并入简报。
 - 新增 SQLite 迁移 0017 和 0018。前者保存主动研究状态和候选报告，后者记录每次研究对应的时间线更新 ID。旧报告只保留原始计数，不推测历史更新归属。
 
 ### Changed
+- Codex 优先通过 `codex-acp` 维护同一会话，找不到适配器或显式留空 `codex_acp_bin` 时沿用 `exec`。Full Access 保留自动审查和私有路径保护，工作区常规文件操作可按次自动授权。
 - 跟踪事项及时间线由 Agent 单向投影至 aumn-cal。前台和 MCP 调整自动审批范围，内置提示词增加主动代办规则。
 - 调用方构造 `TrackingTool` 时需传入 `default_bind_tracking`。关闭后新建事项不再自动加入主动研究或订阅 `hub-digest`，显式指定的 cron 仍可创建。
 

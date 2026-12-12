@@ -811,8 +811,14 @@ impl ResearchModelConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AcpCoderConfig {
+    /// Default for a dispatch that omits `backend`.
     pub backend: AcpCoderBackend,
+    /// Legacy profiles only enable the configured default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled_backends: Option<Vec<AcpCoderBackend>>,
     pub codex_bin: String,
+    /// Prefer this ACP adapter if installed. An empty string explicitly selects exec.
+    pub codex_acp_bin: String,
     pub agy_bin: String,
     pub model: String,
     pub service_tier: Option<String>,
@@ -829,7 +835,9 @@ impl Default for AcpCoderConfig {
     fn default() -> Self {
         Self {
             backend: AcpCoderBackend::Codex,
+            enabled_backends: None,
             codex_bin: "codex".to_string(),
+            codex_acp_bin: "codex-acp".to_string(),
             agy_bin: "agy".to_string(),
             model: "gpt-6.2-sol".to_string(),
             service_tier: None,
@@ -845,6 +853,42 @@ impl Default for AcpCoderConfig {
 }
 
 impl AcpCoderConfig {
+    pub(crate) fn codex_adapter(&self) -> Option<PathBuf> {
+        let name = self.codex_acp_bin.trim();
+        if name.is_empty() {
+            return None;
+        }
+        // Resolve before switching to the task's working directory. Only absence
+        // selects exec. An installed but broken adapter must surface its error.
+        if name.contains('/') {
+            let path = std::path::absolute(expand_tilde(Path::new(name))).ok()?;
+            return path.try_exists().unwrap_or(true).then_some(path);
+        }
+        std::env::split_paths(&std::env::var_os("PATH")?)
+            .filter(|dir| dir.is_absolute())
+            .map(|dir| dir.join(name))
+            .find(|path| path.try_exists().unwrap_or(true))
+    }
+
+    pub fn enabled_backends(&self) -> &[AcpCoderBackend] {
+        self.enabled_backends
+            .as_deref()
+            .unwrap_or_else(|| std::slice::from_ref(&self.backend))
+    }
+
+    pub(crate) fn for_backend(&self, backend: AcpCoderBackend) -> Result<Self> {
+        self.validate_backend()?;
+        anyhow::ensure!(
+            self.enabled_backends().contains(&backend),
+            "acp_coder backend `{}` is not enabled in models.acp_coder.enabled_backends",
+            backend.as_str()
+        );
+        Ok(Self {
+            backend,
+            ..self.clone()
+        })
+    }
+
     pub(crate) fn allows_workspace(&self, canonical: &Path) -> bool {
         let roots = if self.allowed_roots.is_empty() {
             std::slice::from_ref(&self.default_workspace)
@@ -870,7 +914,25 @@ impl AcpCoderConfig {
     }
 
     pub(crate) fn validate_backend(&self) -> Result<()> {
-        match (self.backend, self.sandbox_mode.as_str()) {
+        let enabled = self.enabled_backends();
+        anyhow::ensure!(
+            enabled.contains(&self.backend),
+            "models.acp_coder.enabled_backends must include default backend `{}`",
+            self.backend.as_str()
+        );
+        for (i, &backend) in enabled.iter().enumerate() {
+            anyhow::ensure!(
+                !enabled[..i].contains(&backend),
+                "duplicate backend `{}` in models.acp_coder.enabled_backends",
+                backend.as_str()
+            );
+            self.validate_one_backend(backend)?;
+        }
+        Ok(())
+    }
+
+    fn validate_one_backend(&self, backend: AcpCoderBackend) -> Result<()> {
+        match (backend, self.sandbox_mode.as_str()) {
             (AcpCoderBackend::Codex, "danger-full-access" | "workspace-write" | "read-only") => {
                 anyhow::ensure!(
                     !self.model.trim().is_empty()
@@ -894,12 +956,23 @@ impl AcpCoderConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum AcpCoderBackend {
     #[default]
     Codex,
     Agy,
+}
+
+impl AcpCoderBackend {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Codex => "codex",
+            Self::Agy => "agy",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

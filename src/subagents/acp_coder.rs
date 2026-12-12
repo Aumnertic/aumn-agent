@@ -1,3 +1,4 @@
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -7,6 +8,7 @@ use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 
+use super::acp;
 use super::providers::validate_auth_path_isolation;
 use crate::config::{
     AcpCoderBackend, AcpCoderConfig, AgentConfig, MemoryConfig, WorkerModelConfig, expand_tilde,
@@ -19,6 +21,8 @@ pub struct AcpCoderRunner {
     memory_root: PathBuf,
     service_auth: PathBuf,
     db_path: PathBuf,
+    private_paths: Vec<PathBuf>,
+    codex_adapter: Option<PathBuf>,
 }
 
 struct GitWorkspace {
@@ -27,6 +31,34 @@ struct GitWorkspace {
 }
 
 impl AcpCoderRunner {
+    pub(crate) fn for_backend(&self, backend: AcpCoderBackend) -> Result<Self> {
+        Ok(Self {
+            cfg: self.cfg.for_backend(backend)?,
+            memory_root: self.memory_root.clone(),
+            service_auth: self.service_auth.clone(),
+            db_path: self.db_path.clone(),
+            private_paths: self.private_paths.clone(),
+            codex_adapter: self.codex_adapter.clone(),
+        })
+    }
+
+    pub(crate) fn with_private_paths(mut self, paths: &[PathBuf]) -> Self {
+        self.private_paths = paths.to_vec();
+        self
+    }
+
+    pub(crate) fn interactive_label(&self) -> &'static str {
+        match self.cfg.backend {
+            AcpCoderBackend::Agy => "agy_acp",
+            AcpCoderBackend::Codex if self.codex_adapter.is_some() => "codex_acp",
+            AcpCoderBackend::Codex => "codex_interactive",
+        }
+    }
+
+    pub(crate) fn backend(&self) -> AcpCoderBackend {
+        self.cfg.backend
+    }
+
     pub fn new(cfg: AcpCoderConfig) -> Self {
         Self::with_memory_root(cfg, MemoryConfig::default().repo_path)
     }
@@ -47,6 +79,8 @@ impl AcpCoderRunner {
         db_path: PathBuf,
     ) -> Self {
         Self {
+            codex_adapter: cfg.codex_adapter(),
+            private_paths: Vec::new(),
             cfg,
             memory_root,
             service_auth,
@@ -154,7 +188,10 @@ impl AcpCoderRunner {
         let db = canonical_location(&self.db_path)?;
         let (selected, git) = self.checked_workspace(None, &memory).await?;
         let root = git.as_ref().map_or(selected.as_path(), |repo| &repo.root);
-        self.check_protected_workspace(root, &memory, &db)?;
+        for &backend in self.cfg.enabled_backends() {
+            self.for_backend(backend)?
+                .check_protected_workspace(root, &memory, &db)?;
+        }
         let common_dir = git
             .filter(|_| self.cfg.use_worktree)
             .map(|repo| repo.common_dir);
@@ -166,8 +203,7 @@ struct PreparedCoderWorkspace {
     workdir: PathBuf,
     worktree: Option<PathBuf>,
     git_root: Option<PathBuf>,
-    memory: PathBuf,
-    db: PathBuf,
+    protected: Vec<PathBuf>,
 }
 
 impl AcpCoderRunner {
@@ -204,17 +240,65 @@ impl AcpCoderRunner {
             }
             _ => selected,
         };
+        let protected = self.protected_paths(git_root.as_deref().zip(worktree.as_deref()))?;
         Ok(PreparedCoderWorkspace {
             workdir,
             worktree,
             git_root,
-            memory,
-            db,
+            protected,
         })
     }
 
-    fn build_agy_command(&self) -> Command {
-        let mut cmd = Command::new(&self.cfg.agy_bin);
+    fn acp_launch(
+        &self,
+        prepared: &PreparedCoderWorkspace,
+        isolated_home: Option<&Path>,
+    ) -> Result<Option<acp::Launch>> {
+        let mut temporary_home = None;
+        let mut cmd = match self.cfg.backend {
+            AcpCoderBackend::Agy => {
+                let mut cmd = Command::new(&self.cfg.agy_bin);
+                cmd.args(["acp", "--sandbox"]);
+                cmd
+            }
+            AcpCoderBackend::Codex => {
+                let Some(adapter) = &self.codex_adapter else {
+                    return Ok(None);
+                };
+                let home = match isolated_home {
+                    Some(path) => path,
+                    None => temporary_home.insert(tempfile::tempdir()?).path(),
+                };
+                self.check_auxiliary_directory(home)?;
+                validate_auth_path_isolation(&home.join("auth.json"))?;
+                let mut config = toml::Table::new();
+                config.insert("model".into(), self.cfg.model.clone().into());
+                config.insert(
+                    "model_reasoning_effort".into(),
+                    self.cfg.reasoning_effort.clone().into(),
+                );
+                if let Some(tier) = self.cfg.codex_service_tier() {
+                    config.insert("service_tier".into(), tier.into());
+                }
+                config.insert("cli_auth_credentials_store".into(), "file".into());
+                config.insert("default_permissions".into(), "aumn_worker".into());
+                if self.cfg.sandbox_mode == "danger-full-access" {
+                    config.insert("approval_policy".into(), "on-request".into());
+                    config.insert("approvals_reviewer".into(), "auto_review".into());
+                } else {
+                    config.insert("approval_policy".into(), "never".into());
+                }
+                let mut file = std::fs::File::create_new(home.join("config.toml"))
+                    .context("create isolated codex-acp config")?;
+                writeln!(file, "{}", toml::to_string(&config)?)?;
+                writeln!(
+                    file,
+                    "{}",
+                    permission_profile(&self.cfg.sandbox_mode, &prepared.protected)?
+                )?;
+                Command::new(adapter)
+            }
+        };
         cmd.env_clear();
         for key in [
             "PATH",
@@ -235,7 +319,22 @@ impl AcpCoderRunner {
                 cmd.env(key, value);
             }
         }
-        cmd
+        if self.cfg.backend == AcpCoderBackend::Codex {
+            let home = isolated_home
+                .or_else(|| temporary_home.as_ref().map(tempfile::TempDir::path))
+                .context("missing private Codex home")?;
+            cmd.env("CODEX_HOME", std::path::absolute(home)?)
+                .env("CODEX_PATH", &self.cfg.codex_bin)
+                .env("INITIAL_AGENT_MODE", "permission-profile:aumn_worker");
+        }
+        Ok(Some(acp::Launch {
+            command: cmd,
+            backend: self.cfg.backend,
+            full_access: self.cfg.sandbox_mode == "danger-full-access",
+            read_only: self.cfg.sandbox_mode == "read-only",
+            protected: prepared.protected.clone(),
+            _temporary_home: temporary_home,
+        }))
     }
 
     async fn run_codex_turn_in_workdir(
@@ -262,29 +361,17 @@ impl AcpCoderRunner {
                 "-a",
                 "on-request",
                 "exec",
-                "-s",
-                "danger-full-access",
                 "-c",
                 r#"approvals_reviewer="auto_review""#,
             ]);
         } else {
-            let cli_permissions = permission_profile(
-                &self.cfg.sandbox_mode,
-                &prepared.memory,
-                &self.service_auth,
-                &prepared.db,
-                prepared.git_root.as_deref().zip(prepared.worktree.as_deref()),
-            )?;
-            cmd.args([
-                "-a",
-                "never",
-                "exec",
-                "-c",
-                r#"default_permissions="aumn_worker""#,
-                "-c",
-            ])
-            .arg(cli_permissions);
+            cmd.args(["-a", "never", "exec"]);
         }
+        cmd.args(["-c", r#"default_permissions="aumn_worker""#, "-c"])
+            .arg(permission_profile(
+                &self.cfg.sandbox_mode,
+                &prepared.protected,
+            )?);
         cmd.arg("--model")
             .arg(&self.cfg.model)
             .arg("-c")
@@ -382,13 +469,17 @@ impl AcpCoderRunner {
         ensure!(!cancel.is_cancelled(), "acp_coder task cancelled by user");
         let prepared = self.prepare_validated_workdir(task_id, repo_path).await?;
         let timeout_dur = Duration::from_secs(self.cfg.timeout_secs.max(30));
-        if self.cfg.backend == AcpCoderBackend::Agy {
+        if let Some(launch) = self.acp_launch(&prepared, isolated_codex_home)? {
             ensure!(!cancel.is_cancelled(), "acp_coder task cancelled by user");
-            let mut cmd = self.build_agy_command();
-            info!(task_id, workspace = %prepared.workdir.display(), "launching acp_coder via agy acp");
-            let result =
-                super::agy_acp::run(&mut cmd, &prepared.workdir, enriched_spec, timeout_dur, &cancel)
-                    .await;
+            info!(task_id, workspace = %prepared.workdir.display(), backend = self.cfg.backend.as_str(), "launching ACP coder");
+            let result = acp::run(
+                launch,
+                &prepared.workdir,
+                enriched_spec,
+                timeout_dur,
+                &cancel,
+            )
+            .await;
             let summary = match &prepared.worktree {
                 Some(path) => result.with_context(|| format!("工作树保存在 {}", path.display()))?,
                 None => result?,
@@ -416,13 +507,13 @@ impl AcpCoderRunner {
         enriched_spec: &str,
         repo_path: Option<&str>,
         isolated_codex_home: Option<&Path>,
-        snapshot: std::sync::Arc<std::sync::Mutex<super::agy_acp::InteractiveSessionSnapshot>>,
+        snapshot: std::sync::Arc<std::sync::Mutex<acp::InteractiveSessionSnapshot>>,
         notify: std::sync::Arc<tokio::sync::Notify>,
-        mut cmd_rx: tokio::sync::mpsc::Receiver<super::agy_acp::InteractiveCommand>,
-        on_pause: super::agy_acp::AsyncPauseHook,
+        mut cmd_rx: tokio::sync::mpsc::Receiver<acp::InteractiveCommand>,
+        on_pause: acp::AsyncPauseHook,
         cancel: CancellationToken,
     ) -> Result<String> {
-        use super::agy_acp::{InteractiveCommand, InteractiveSubagentState, InteractiveTurnEntry};
+        use acp::{InteractiveCommand, InteractiveSubagentState, InteractiveTurnEntry};
 
         ensure!(!cancel.is_cancelled(), "acp_coder task cancelled by user");
         let prepared = self.prepare_validated_workdir(task_id, repo_path).await?;
@@ -434,11 +525,10 @@ impl AcpCoderRunner {
         notify.notify_waiters();
 
         let timeout_dur = Duration::from_secs(self.cfg.timeout_secs.max(30));
-        if self.cfg.backend == AcpCoderBackend::Agy {
-            let cmd = self.build_agy_command();
-            info!(task_id, workspace = %prepared.workdir.display(), "launching interactive acp_coder via agy acp");
-            let result = super::agy_acp::run_interactive(
-                cmd,
+        if let Some(launch) = self.acp_launch(&prepared, isolated_codex_home)? {
+            info!(task_id, workspace = %prepared.workdir.display(), backend = self.cfg.backend.as_str(), "launching interactive ACP coder");
+            let result = acp::run_interactive(
+                launch,
                 prepared.workdir,
                 enriched_spec.to_owned(),
                 timeout_dur,
@@ -638,57 +728,64 @@ fn reject_overlap(path: &Path, protected: &Path) -> Result<()> {
     Ok(())
 }
 
-fn permission_profile(
-    mode: &str,
-    memory: &Path,
-    service_auth: &Path,
-    db: &Path,
-    worktree: Option<(&Path, &Path)>,
-) -> Result<String> {
-    let base = match mode {
-        "workspace-write" => ":workspace",
-        "read-only" => ":read-only",
-        _ => bail!("acp_coder sandbox_mode must be workspace-write or read-only"),
+impl AcpCoderRunner {
+    pub(super) fn protected_paths(&self, worktree: Option<(&Path, &Path)>) -> Result<Vec<PathBuf>> {
+        let mut paths = vec![
+            canonical_location(&self.memory_root)?,
+            canonical_location(&self.service_auth)?,
+            canonical_location(Path::new("~/.codex/auth.json"))?,
+        ];
+        for path in crate::config::home::private_config_files() {
+            paths.push(canonical_location(&path)?);
+        }
+        if let Some(home) = std::env::var_os("CODEX_HOME").filter(|value| !value.is_empty()) {
+            paths.push(canonical_location(&PathBuf::from(home).join("auth.json"))?);
+        }
+        let db = canonical_location(&self.db_path)?;
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let mut name = db.as_os_str().to_owned();
+            name.push(suffix);
+            paths.push(canonical_location(Path::new(&name))?);
+        }
+        for path in &self.private_paths {
+            paths.push(canonical_location(path)?);
+        }
+        if let Some((root, checkout)) = worktree {
+            let copies = paths
+                .iter()
+                .filter_map(|path| path.strip_prefix(root).ok())
+                .map(|path| checkout.join(path))
+                .collect::<Vec<_>>();
+            paths.extend(copies);
+        }
+        paths.sort();
+        paths.dedup();
+        Ok(paths)
+    }
+}
+
+// Codex cannot extend :danger-full-access with denials. A named profile
+// preserves broad file and network access while excluding private AA state.
+fn permission_profile(mode: &str, protected: &[PathBuf]) -> Result<String> {
+    let mut entries = Vec::new();
+    let settings = match mode {
+        "workspace-write" => r#"extends=":workspace""#,
+        "read-only" => r#"extends=":read-only""#,
+        "danger-full-access" => {
+            entries.push(r#"":root"="write""#.to_owned());
+            "network={enabled=true}"
+        }
+        _ => bail!("unsupported acp_coder sandbox_mode"),
     };
-    let mut paths = vec![
-        memory.to_path_buf(),
-        canonical_location(service_auth)?,
-        canonical_location(Path::new("~/.codex/auth.json"))?,
-    ];
-    for path in crate::config::home::private_config_files() {
-        paths.push(canonical_location(&path)?);
+    for path in protected {
+        let path = path.to_str().context("protected path is not UTF-8")?;
+        entries.push(format!(
+            "{} = \"deny\"",
+            toml::Value::String(path.to_owned())
+        ));
     }
-    if let Some(home) = std::env::var_os("CODEX_HOME").filter(|value| !value.is_empty()) {
-        paths.push(canonical_location(&PathBuf::from(home).join("auth.json"))?);
-    }
-    let db = canonical_location(db)?;
-    for suffix in ["", "-wal", "-shm", "-journal"] {
-        let mut name = db.as_os_str().to_owned();
-        name.push(suffix);
-        paths.push(canonical_location(Path::new(&name))?);
-    }
-    if let Some((root, checkout)) = worktree {
-        let copies = paths
-            .iter()
-            .filter_map(|path| path.strip_prefix(root).ok())
-            .map(|path| checkout.join(path))
-            .collect::<Vec<_>>();
-        paths.extend(copies);
-    }
-    paths.sort();
-    paths.dedup();
-    let entries = paths
-        .into_iter()
-        .map(|path| {
-            let path = path
-                .into_os_string()
-                .into_string()
-                .map_err(|_| anyhow::anyhow!("protected path is not UTF-8"))?;
-            Ok(format!("{} = \"deny\"", toml::Value::String(path)))
-        })
-        .collect::<Result<Vec<_>>>()?;
     Ok(format!(
-        "permissions.aumn_worker={{ extends={base:?}, filesystem={{ {} }} }}",
+        "permissions.aumn_worker={{ {settings}, filesystem={{ {} }} }}",
         entries.join(", ")
     ))
 }
@@ -853,16 +950,24 @@ mod tests {
         );
         let service_auth = safe.join("service-auth.json");
         let db = safe.join("agent.db");
-        assert!(
-            permission_profile("danger-full-access", &memory, &service_auth, &db, None).is_err()
+        let protected = AcpCoderRunner::with_protected_paths(
+            AcpCoderConfig::default(),
+            memory.clone(),
+            service_auth.clone(),
+            db.clone(),
+        )
+        .protected_paths(None)?;
+        let full: toml::Value =
+            toml::from_str(&permission_profile("danger-full-access", &protected)?)?;
+        let fs = &full["permissions"]["aumn_worker"]["filesystem"];
+        assert_eq!(fs[":root"].as_str(), Some("write"));
+        assert_eq!(fs[memory.to_str().unwrap()].as_str(), Some("deny"));
+        assert_eq!(
+            fs[canonical_location(&db)?.to_str().unwrap()].as_str(),
+            Some("deny")
         );
-        let profile: toml::Value = toml::from_str(&permission_profile(
-            "workspace-write",
-            &memory,
-            &service_auth,
-            &db,
-            None,
-        )?)?;
+        let profile: toml::Value =
+            toml::from_str(&permission_profile("workspace-write", &protected)?)?;
         assert_eq!(
             profile["permissions"]["aumn_worker"]["filesystem"]
                 [canonical_location(&service_auth)?.to_str().unwrap()]

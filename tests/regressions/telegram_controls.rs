@@ -692,14 +692,20 @@ async fn slash_reads_use_local_day_and_surface_service_failures_without_a_model(
             {"id":"todo-2","title":"Already done","status":"done"},
         ]}))),
     ]);
-    for (id, status, chat) in [
-        ("running-task", "running", "10001"),
-        ("finished-task", "completed", "10001"),
-        ("other-task", "running", "20002"),
+    for (id, status, chat, backend) in [
+        ("running-task", "running", "10001", Some("agy")),
+        ("finished-task", "completed", "10001", None),
+        ("other-task", "running", "20002", Some("codex")),
     ] {
         fixture.store.insert_subagent_task(&SubagentTaskRecord {
+            backend: backend.map(String::from),
             task_id: id.into(),
-            role: "assistant_worker".into(),
+            role: if backend.is_some() {
+                "acp_coder"
+            } else {
+                "assistant_worker"
+            }
+            .into(),
             title: format!("Title {id}"),
             spec_prompt: "fixture".into(),
             status: status.into(),
@@ -724,6 +730,8 @@ async fn slash_reads_use_local_day_and_surface_service_failures_without_a_model(
     let tasks = fixture.reply(4).await?;
     assert!(
         tasks.contains("running-task")
+            && tasks.contains("acp_coder/agy")
+            && !tasks.contains("acp_coder/codex")
             && tasks.contains("finished-task")
             && !tasks.contains("other-task")
     );

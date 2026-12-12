@@ -473,27 +473,36 @@ async fn check_coder(report: &mut Report, cfg: &AgentConfig) {
     } else {
         report.skip("Git", "当前配置未使用记忆 Git 或编码工作树");
     }
-    match coder.backend {
-        AcpCoderBackend::Codex => {
+    if coder.enabled_backends().contains(&AcpCoderBackend::Codex) {
+        report.check(
+            "Codex CLI（编码子代理）",
+            run_command(Command::new(&coder.codex_bin).arg("--version")).await,
+            "检查 models.acp_coder.codex_bin 与 PATH",
+        );
+        if let Some(adapter) = coder.codex_adapter() {
             report.check(
-                "Codex CLI（编码子代理）",
-                run_command(Command::new(&coder.codex_bin).arg("--version")).await,
-                "检查 models.acp_coder.codex_bin 与 PATH",
+                "Codex ACP 适配器",
+                run_command(Command::new(&adapter).arg("--version")).await,
+                "检查 models.acp_coder.codex_acp_bin 和 PATH，或留空使用 codex exec",
             );
-            report.skip("Antigravity ACP", "当前使用 Codex");
+        } else {
+            report.skip("Codex ACP 适配器", "未启用或未安装，将使用 codex exec");
         }
-        AcpCoderBackend::Agy => {
-            report.skip("Codex CLI", "当前使用 Antigravity");
-            report.check(
-                "Antigravity ACP（编码子代理）",
-                run_command(Command::new(&coder.agy_bin).args(["acp", "--help"])).await,
-                "安装支持 ACP 的 agy，或设置 models.acp_coder.agy_bin",
-            );
-            report.skip(
-                "Antigravity 登录状态",
-                "由 agy 管理。首次使用请以服务账号运行 agy acp --login",
-            );
-        }
+    } else {
+        report.skip("Codex CLI", "当前使用 Antigravity");
+    }
+    if coder.enabled_backends().contains(&AcpCoderBackend::Agy) {
+        report.check(
+            "Antigravity ACP（编码子代理）",
+            run_command(Command::new(&coder.agy_bin).args(["acp", "--help"])).await,
+            "安装支持 ACP 的 agy，或设置 models.acp_coder.agy_bin",
+        );
+        report.skip(
+            "Antigravity 登录状态",
+            "由 agy 管理。首次使用请以服务账号运行 agy acp --login",
+        );
+    } else {
+        report.skip("Antigravity ACP", "当前使用 Codex");
     }
 }
 
@@ -768,7 +777,11 @@ fn check_credentials(report: &mut Report, cfg: &AgentConfig) {
         );
     }
     let uses_codex = |provider: &str| classify_provider(provider) == ProviderKind::CodexOAuth;
-    if cfg.models.acp_coder.backend == AcpCoderBackend::Codex
+    if cfg
+        .models
+        .acp_coder
+        .enabled_backends()
+        .contains(&AcpCoderBackend::Codex)
         || uses_codex(&cfg.models.worker.provider)
         || (cfg.patrol.enabled && uses_codex(&cfg.models.patrol.provider))
         || (cfg.research.enabled

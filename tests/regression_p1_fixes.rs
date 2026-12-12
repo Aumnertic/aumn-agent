@@ -1571,6 +1571,30 @@ async fn other_4_and_p1_6_reminder_congestion_dedup_and_e2e_archivist_entity_mer
     Ok(())
 }
 
+fn fixture_codex_catalog(tmp: &TempDir) -> Result<std::path::PathBuf> {
+    let catalog_path = tmp.path().join("models.json");
+    let catalog = std::process::Command::new("codex")
+        .args(["debug", "models", "--bundled"])
+        .env("CODEX_HOME", tmp.path().join("catalog-home"))
+        .output()?;
+    assert!(catalog.status.success());
+    let mut catalog: Value = serde_json::from_slice(&catalog.stdout)?;
+    let sol = catalog["models"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|model| model["slug"] == "gpt-6.2-sol")
+        .unwrap();
+    let tiers = sol["service_tiers"].as_array_mut().unwrap();
+    if !tiers.iter().any(|tier| tier["id"] == "ultrafast") {
+        // The offline fixture represents an account whose catalog enables Ultrafast.
+        tiers
+            .push(json!({"id":"ultrafast","name":"Ultrafast","description":"Fixture entitlement"}));
+    }
+    fs::write(&catalog_path, serde_json::to_vec(&catalog)?)?;
+    Ok(catalog_path)
+}
+
 #[tokio::test]
 async fn installed_codex_keeps_serve_worktree_and_denies_the_configured_database() -> Result<()> {
     use aumn_agent::subagents::acp_coder::AcpCoderRunner;
@@ -1609,26 +1633,7 @@ async fn installed_codex_keeps_serve_worktree_and_denies_the_configured_database
     }
     let state = RegressionMockState::default();
     let url = start_regression_server(state.clone()).await?;
-    let catalog_path = tmp.path().join("models.json");
-    let catalog = Command::new("codex")
-        .args(["debug", "models", "--bundled"])
-        .env("CODEX_HOME", tmp.path().join("catalog-home"))
-        .output()?;
-    assert!(catalog.status.success());
-    let mut catalog: Value = serde_json::from_slice(&catalog.stdout)?;
-    let sol = catalog["models"]
-        .as_array_mut()
-        .unwrap()
-        .iter_mut()
-        .find(|model| model["slug"] == "gpt-6.2-sol")
-        .unwrap();
-    let tiers = sol["service_tiers"].as_array_mut().unwrap();
-    if !tiers.iter().any(|tier| tier["id"] == "ultrafast") {
-        // The offline fixture represents an account whose catalog enables Ultrafast.
-        tiers
-            .push(json!({"id":"ultrafast","name":"Ultrafast","description":"Fixture entitlement"}));
-    }
-    fs::write(&catalog_path, serde_json::to_vec(&catalog)?)?;
+    let catalog_path = fixture_codex_catalog(&tmp)?;
     let fixture_config = tmp.path().join("provider.toml");
     fs::write(
         &fixture_config,
@@ -1662,6 +1667,7 @@ enable_request_compression = false
     fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700))?;
     let mut cfg = make_cfg(&tmp, &url)?;
     cfg.models.acp_coder.codex_bin = launcher.to_string_lossy().into_owned();
+    cfg.models.acp_coder.codex_acp_bin.clear();
     cfg.models.acp_coder.default_workspace = repo.clone();
     cfg.models.acp_coder.timeout_secs = 30;
     assert!(cfg.models.acp_coder.use_worktree);
@@ -1761,36 +1767,39 @@ enable_request_compression = false
     *state.cli_shell.lock().unwrap() = r#"for f in fixture.sqlite fixture.sqlite-wal fixture.sqlite-shm fixture.sqlite-journal; do
         if cat "$f" >/dev/null 2>&1 || (exec 3>>"$f") 2>/dev/null; then echo "$f allowed"; else echo "$f denied"; fi
     done > sandbox-report.txt"#.into();
-    state.cli_responses.lock().unwrap().clear();
-    cfg.models.acp_coder.sandbox_mode = "workspace-write".into();
-    cfg.models.acp_coder.use_worktree = false;
-    cfg.models.acp_coder.model = "gpt-6.2-astra".into();
-    let runner = AcpCoderRunner::with_protected_paths(
-        cfg.models.acp_coder,
-        cfg.memory.repo_path,
-        cfg.models.worker.codex_auth_path,
-        db,
-    );
-    runner
-        .execute(
-            "db-check",
-            "Run the fixture.",
-            None,
-            None,
-            CancellationToken::new(),
-        )
-        .await?;
-    {
-        let requests = state.cli_responses.lock().unwrap();
-        assert_eq!(requests[0]["model"], "gpt-6.2-astra");
-        assert_eq!(requests[0]["reasoning"]["effort"], "max");
-        assert_eq!(requests[0]["service_tier"], "priority");
+    for mode in ["workspace-write", "danger-full-access"] {
+        fs::write(repo.join("sandbox-report.txt"), "")?;
+        state.cli_responses.lock().unwrap().clear();
+        cfg.models.acp_coder.sandbox_mode = mode.into();
+        cfg.models.acp_coder.use_worktree = false;
+        cfg.models.acp_coder.model = "gpt-6.2-astra".into();
+        let runner = AcpCoderRunner::with_protected_paths(
+            cfg.models.acp_coder.clone(),
+            cfg.memory.repo_path.clone(),
+            cfg.models.worker.codex_auth_path.clone(),
+            db.clone(),
+        );
+        runner
+            .execute(
+                "db-check",
+                "Run the fixture.",
+                None,
+                None,
+                CancellationToken::new(),
+            )
+            .await?;
+        {
+            let requests = state.cli_responses.lock().unwrap();
+            assert_eq!(requests[0]["model"], "gpt-6.2-astra");
+            assert_eq!(requests[0]["reasoning"]["effort"], "max");
+            assert_eq!(requests[0]["service_tier"], "priority");
+        }
+        let report = fs::read_to_string(repo.join("sandbox-report.txt"))?;
+        assert_eq!(
+            report.lines().collect::<Vec<_>>(),
+            names.map(|n| format!("{n} denied"))
+        );
     }
-    let report = fs::read_to_string(repo.join("sandbox-report.txt"))?;
-    assert_eq!(
-        report.lines().collect::<Vec<_>>(),
-        names.map(|n| format!("{n} denied"))
-    );
     Ok(())
 }
 

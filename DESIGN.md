@@ -313,19 +313,30 @@ GitHub Actions 构建与 GitHub Release 发布流程见 [Linux x86_64 发布](RE
 - 主模型和各个别名可分别给 Gemini、DeepSeek 或 OpenAI 兼容服务指定 `api_base_url`。默认主模型要留意对应的 `GEMINI_BASE_URL`、`DEEPSEEK_BASE_URL` 或 `OPENAI_BASE_URL` 环境变量覆盖。使用 `codex_oauth` 时走 `models.worker.codex_endpoint`。
 - 达到 `models.main.max_history_messages` 时，会话将较早消息合并为一条摘要并保留近期原文。摘要和覆盖位置保存在 `agent.db`，原始消息仍供检索和归档。
 - `[models.acp_coder]` 默认使用 Codex。默认 `model = "gpt-6.2-sol"`、`reasoning_effort = "max"`。省略 `service_tier` 时，6.2 Sol 用 `ultrafast`，6.2 Astra 用 `fast`。可显式配置 `service_tier` 和 `reasoning_effort`，档位由 Codex 按登录账号的可用权限处理。[Codex 配置参考](https://learn.chatgpt.com/docs/config-file/config-reference)
+- `models.acp_coder.backend` 指定默认编码后端。旧配置只启用该后端。在 `aumn-agent config` 的“启用编码后端”中用空格多选，或设置 `enabled_backends = ["codex", "agy"]`。列表必须包含默认后端。保存并重启 `serve` 后生效。
+- `dispatch_subagent(role="acp_coder", backend="agy", interactive=true)` 为该任务选择 Agy，省略 `backend` 使用默认值。可并行派发独立任务，每个任务使用自己的后端。用 `manage_subagents` 和原 `task_id` 读取输出、等待输入时追问或关闭会话。交互会话空闲等待 `max(timeout_secs, 900)` 秒。服务重启后只能查看记录。迁移 0019 保存实际选用的后端，`/tasks` 可见，历史任务保留原有角色。
 - `models.acp_coder.allow_outside_workspace` 默认关闭。启用后，派单可指定默认工作目录或 `allowed_roots` 之外的仓库，仍会检查保护路径、Git 工作区和后端权限模式。
-- `models.acp_coder.backend = "agy"` 使用 `agy acp --sandbox`。可用 `agy_bin` 指定可执行文件，并以服务账号运行 `agy acp --login`。工作区内的操作按 Antigravity 自身的权限规则执行，发给宿主的授权请求会自动拒绝。需使用 `workspace-write` 或沿用现有的 `danger-full-access` 配置值，两种情况均启用 Antigravity 的终端沙箱。[Antigravity ACP](https://antigravity.google/docs/ide/extensions/acp/)
+- Codex 任务优先使用 [`@agentclientprotocol/codex-acp`](https://github.com/agentclientprotocol/codex-acp)。服务账号需能启动 Codex CLI，默认从 PATH 查找 `codex-acp`，也可以用 `codex_acp_bin` 指定路径。适配器用 `codex_bin` 启动 App Server，使用任务专属的临时 `CODEX_HOME`。同一交互任务复用 ACP 会话，支持流式输出。已验证的适配器版本为 2.14.0。
+- 找不到适配器或 `codex_acp_bin = ""` 时沿用 `codex exec --ephemeral`，每轮使用已有工作目录和对话记录。适配器可用但启动失败、未接受 `aumn_worker` 权限配置或任务报错时直接返回失败，防止重复执行。可用 `aumn-agent doctor` 查看当前选择。活跃会话的 `session.backend` 分别标为 `codex_acp`、`codex_interactive`（exec）和 `agy_acp`。
+- Agy 使用 `agy acp --sandbox`。可用 `agy_bin` 指定可执行文件，并以服务账号运行 `agy acp --login`。Agy 支持 `workspace-write` 和 `danger-full-access`，两种模式均保留 Antigravity 终端沙箱。需要 `read-only` 时只启用 Codex。[Antigravity ACP](https://antigravity.google/docs/ide/extensions/acp/)
+- `danger-full-access` 下 Codex 可联网、跨目录操作，使用自动审查并排除 AA 的私有文件。对明确指向工作区内普通文件读写、检索的 ACP 授权请求，AA 只选 `allow_once`。其他请求在交互会话中由主 Agent 通过 `respond_permission` 处理，非交互会话拒绝。受保护路径不能手动放行，显式只读模式拒绝提权。
 - 从旧安装迁移时，先退出旧进程，将 SQLite 库连同尚存的 WAL、记忆仓的 `.git`、OAuth 文件及其锁一并迁入对应位置。旧主配置中的路径按新目录调整。运行 `aumn-agent init` 可从已有主配置提取内联 MCP 设置，再用 `aumn-agent stats` 验证数据库。
 - `aumn-agent.service` 设置 `After=aumn-hub.service` 与 `Wants=aumn-hub.service`。收件箱通过本机 UDS REST 按需调用。
 
-Codex 使用 6.2 Astra，且允许派单到工作区外时的配置如下。
+下例让 Codex 默认使用 6.2 Astra，允许单个任务指定 Agy，并给主 Agent 增加一个 OpenAI 兼容的 Chat Completions 别名。将别名的 URL 和模型替换为实际值，使用 `OPENAI_API_KEY` 提供密钥。Telegram 发送 `/model local` 切换当前聊天，发送 `/model default` 恢复默认路由。
 
 ```toml
 [models.acp_coder]
+backend = "codex"
+enabled_backends = ["codex", "agy"]
 model = "gpt-6.2-astra"
 service_tier = "fast"
 reasoning_effort = "max"
-allow_outside_workspace = true
+
+[models.aliases.local]
+provider = "openai"
+model = "my-model"
+api_base_url = "https://gateway.example.com/v1"
 ```
 
 ## 7. 主 Agent 定时核查
