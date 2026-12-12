@@ -501,7 +501,7 @@ pub async fn execute_proactive_research_wakeup(
     let mut active_goals: Vec<Value> = Vec::new();
     let mut open_todos: Vec<Value> = Vec::new();
     let mut upcoming_events: Vec<CalendarEvent> = Vec::new();
-    if cfg.research.include_cal_goals {
+    if cfg.cal.enabled && cfg.research.include_cal_goals {
         if let Ok(goals_val) = cal.list_goals(Some("active"), None, None).await {
             if let Some(arr) = goals_val
                 .get("goals")
@@ -536,10 +536,14 @@ pub async fn execute_proactive_research_wakeup(
         }
     }
 
-    let recent_inbox = inbox
-        .search_inbox(None, None, None, None, None, None, 25)
-        .await
-        .unwrap_or_default();
+    let recent_inbox = if cfg.hub.enabled {
+        inbox
+            .search_inbox(None, None, None, None, None, None, 25)
+            .await
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let latest_inbox_marker = recent_inbox
         .iter()
         .map(|e| e.id)
@@ -655,13 +659,17 @@ pub async fn execute_proactive_research_wakeup(
         .preamble(&preamble)
         .temperature(cfg.models.research.temperature)
         .on_unsupported(OnUnsupported::Ignore)
-        .default_max_turns(max_turns)
-        .tool(InboxSearchTool {
-            inbox: inbox.clone(),
-        })
-        .tool(InboxContextTool {
-            inbox: inbox.clone(),
-        })
+        .default_max_turns(max_turns);
+    if cfg.hub.enabled {
+        builder = builder
+            .tool(InboxSearchTool {
+                inbox: inbox.clone(),
+            })
+            .tool(InboxContextTool {
+                inbox: inbox.clone(),
+            });
+    }
+    builder = builder
         .tool(MemorySearchTool {
             memory: Arc::clone(main_agent.memory_ref()),
         })
@@ -678,13 +686,14 @@ pub async fn execute_proactive_research_wakeup(
         .tool(EditTool {
             policy: Arc::clone(&workspace_policy),
             store: None,
-        })
-        .tool(CalProactiveTool {
+        });
+    if cfg.cal.enabled {
+        builder = builder.tool(CalProactiveTool {
             cal: cal.clone(),
             timezone: cfg.timezone.clone(),
             created_proposals: Arc::clone(&created_proposals),
         });
-
+    }
     if let Some(effort) = models.research_reasoning() {
         builder = builder.reasoning(effort);
     }
@@ -697,7 +706,7 @@ pub async fn execute_proactive_research_wakeup(
             scheduler_enabled: cfg.scheduler.enabled,
             static_cron_tasks: cfg.scheduler.cron_tasks.clone(),
             hooks_enabled: cfg.hooks.enabled,
-            patrol_enabled: cfg.patrol.enabled,
+            patrol_enabled: cfg.hub.enabled && cfg.patrol.enabled,
             hooks_seed_builtins: cfg.hooks.seed_builtins,
             default_bind_tracking: cfg.research.default_bind_tracking,
         });

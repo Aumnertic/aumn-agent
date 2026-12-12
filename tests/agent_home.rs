@@ -37,7 +37,7 @@ fn update_parses_and_errors_without_accessing_the_profile() -> Result<()> {
         target_arch = "x86_64",
         target_pointer_width = "64"
     ))]
-    let expected_check_error = "set AUMN_AGENT_UPDATE_TOKEN in the environment";
+    let expected_check_error = "invalid AUMN_AGENT_UPDATE_TOKEN";
     #[cfg(not(all(
         target_os = "linux",
         target_arch = "x86_64",
@@ -53,7 +53,10 @@ fn update_parses_and_errors_without_accessing_the_profile() -> Result<()> {
         output(agent(&home, cwd).arg("--version"))?.trim(),
         concat!("aumn-agent ", env!("CARGO_PKG_VERSION"))
     );
-    let check = agent(&home, cwd).args(["update", "--check"]).output()?;
+    let check = agent(&home, cwd)
+        .env("AUMN_AGENT_UPDATE_TOKEN", "invalid explicit token")
+        .args(["update", "--check"])
+        .output()?;
     assert_eq!(check.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&check.stderr);
     assert!(stderr.contains(expected_check_error), "{stderr}");
@@ -93,7 +96,10 @@ fn update_parses_and_errors_without_accessing_the_profile() -> Result<()> {
         before.push(attributes(&path)?);
     }
 
-    let check = agent(&home, cwd).args(["update", "--check"]).output()?;
+    let check = agent(&home, cwd)
+        .env("AUMN_AGENT_UPDATE_TOKEN", "invalid explicit token")
+        .args(["update", "--check"])
+        .output()?;
     assert_eq!(check.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&check.stderr);
     assert!(stderr.contains(expected_check_error), "{stderr}");
@@ -687,7 +693,7 @@ fn migrate_rejects_legacy_at_load_and_atomically_preserves_other_settings() -> R
     let path = root.join("agent.toml");
     let fresh = fs::read_to_string(&path)?;
     assert!(
-        fresh.contains("main_mode = \"full-access\"")
+        fresh.contains("main_mode = \"workspace-write\"")
             && !fresh.contains("allow_unrestricted_shell")
     );
     let legacy = "# keep this comment\n[workspace]\nallow_unrestricted_shell = false\nshell_timeout_secs = 19\n[cal]\ntoken = 'migration-fixture-secret'\n";

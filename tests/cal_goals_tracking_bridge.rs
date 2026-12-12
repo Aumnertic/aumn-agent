@@ -367,6 +367,7 @@ async fn in_process_cal_goal_todo_and_bidirectional_tracking_coordination() -> R
     });
 
     let cal = CalClient::new(&CalConfig {
+        enabled: true,
         http_base_url: format!("http://{addr}"),
         uds_path: None,
         token: Some("agent-test".into()),
@@ -557,12 +558,14 @@ async fn real_aumn_cal_uds_daemon_bidirectional_roundtrip() -> Result<()> {
     }
 
     let agent_cal = CalClient::new(&CalConfig {
+        enabled: true,
         http_base_url: "http://127.0.0.1:18082".into(),
         uds_path: Some(socket.clone()),
         token: Some("agent-secret".into()),
         reminder_hook: None,
     })?;
     let human_cal = CalClient::new(&CalConfig {
+        enabled: true,
         http_base_url: "http://127.0.0.1:18082".into(),
         uds_path: Some(socket.clone()),
         token: Some("human-secret".into()),

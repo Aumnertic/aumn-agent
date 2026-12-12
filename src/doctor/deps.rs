@@ -56,7 +56,9 @@ pub async fn run(cfg: &AgentConfig, action: Action) -> Result<()> {
         plan.hint();
         return finish(report);
     };
-    cfg.models.acp_coder.validate_backend()?;
+    if cfg.models.acp_coder.enabled {
+        cfg.models.acp_coder.validate_backend()?;
+    }
     if plan.tools.is_empty() && plan.system.is_empty() {
         println!("[INFO] 无可自动补齐的依赖");
         return finish(report);
@@ -103,14 +105,17 @@ pub(super) async fn inspect(
     let path = std::env::var_os("PATH");
     let path = path.as_deref();
     let coder = &cfg.models.acp_coder;
-    report.check(
-        "编码子代理配置",
-        coder
-            .validate_backend()
-            .map(|()| coder.sandbox_mode.as_str()),
-        "检查 models.acp_coder 下的后端、权限模式和模型配置",
-    );
-
+    if coder.enabled {
+        report.check(
+            "编码子代理配置",
+            coder
+                .validate_backend()
+                .map(|()| coder.sandbox_mode.as_str()),
+            "检查 models.acp_coder 下的后端、权限模式和模型配置",
+        );
+    } else {
+        report.skip("编码子代理", "models.acp_coder.enabled 已关闭");
+    }
     let bash =
         run_command(clean_command("bash").args(["--noprofile", "--norc", "-c", "true"])).await;
     plan.bash_ready = bash.is_ok();
@@ -146,11 +151,12 @@ pub(super) async fn inspect(
     );
     check_builtin_hooks(report, cfg, hooks, &mut plan).await;
     if cfg.memory.enabled
-        || coder.use_worktree
-        || coder
-            .default_workspace
-            .canonicalize()
-            .is_ok_and(|dir| dir.ancestors().any(|dir| dir.join(".git").exists()))
+        || (coder.enabled
+            && (coder.use_worktree
+                || coder
+                    .default_workspace
+                    .canonicalize()
+                    .is_ok_and(|dir| dir.ancestors().any(|dir| dir.join(".git").exists()))))
     {
         report.check(
             "Git（记忆或编码工作树）",
@@ -164,16 +170,18 @@ pub(super) async fn inspect(
         report.skip("Git", "当前配置未使用记忆 Git 或编码工作树");
     }
 
-    if coder.enabled_backends().contains(&AcpCoderBackend::Codex) {
-        check_tool(report, cfg, &mut plan, CoderTool::Codex).await;
-        check_tool(report, cfg, &mut plan, CoderTool::CodexAcp).await;
-    } else {
-        report.skip("Codex CLI", "当前使用 Antigravity");
-    }
-    if coder.enabled_backends().contains(&AcpCoderBackend::Agy) {
-        check_tool(report, cfg, &mut plan, CoderTool::Agy).await;
-    } else {
-        report.skip("Antigravity ACP", "当前使用 Codex");
+    if coder.enabled {
+        if coder.enabled_backends().contains(&AcpCoderBackend::Codex) {
+            check_tool(report, cfg, &mut plan, CoderTool::Codex).await;
+            check_tool(report, cfg, &mut plan, CoderTool::CodexAcp).await;
+        } else {
+            report.skip("Codex CLI", "当前使用 Antigravity");
+        }
+        if coder.enabled_backends().contains(&AcpCoderBackend::Agy) {
+            check_tool(report, cfg, &mut plan, CoderTool::Agy).await;
+        } else {
+            report.skip("Antigravity ACP", "当前使用 Codex");
+        }
     }
     check_mcp(report, cfg, path);
     check_browser(report, cfg, path);
@@ -192,7 +200,10 @@ async fn check_builtin_hooks(
     plan: &mut Plan,
 ) {
     let label = "python3（内置 Hook 探针）";
-    if !cfg.hooks.enabled || (!cfg.patrol.enabled && !cfg.scheduler.enabled) {
+    if SERVICE_HOOK_NAMES
+        .iter()
+        .all(|name| hook_schedule_disabled(cfg, name).is_some())
+    {
         report.skip(label, "未启用内置 Hook 探针");
         return;
     }

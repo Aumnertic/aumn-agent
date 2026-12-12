@@ -883,6 +883,10 @@ pub struct ModelRegistry {
     live_sessions: LiveSessions,
 }
 
+pub(crate) fn uses_main_route(provider: &str) -> bool {
+    provider.trim().eq_ignore_ascii_case("main")
+}
+
 impl ModelRegistry {
     pub fn new(cfg: AgentConfig) -> Self {
         let codex_auth = CodexAuthManager::new(
@@ -1255,6 +1259,9 @@ impl ModelRegistry {
     }
 
     pub fn worker_model(&self) -> Result<DynModel<Completion>> {
+        if uses_main_route(&self.cfg.models.worker.provider) {
+            return self.main_model();
+        }
         let (gemini_key, gemini_base) = self.inherited_gemini_main_route();
         match classify_provider(&self.cfg.models.worker.provider) {
             ProviderKind::Gemini => {
@@ -1270,6 +1277,9 @@ impl ModelRegistry {
     }
 
     pub fn patrol_model(&self) -> Result<DynModel<Completion>> {
+        if uses_main_route(&self.cfg.models.patrol.provider) {
+            return self.main_model();
+        }
         let (gemini_key, gemini_base) = self.inherited_gemini_main_route();
         match classify_provider(&self.cfg.models.patrol.provider) {
             ProviderKind::Gemini => {
@@ -1302,6 +1312,14 @@ impl ModelRegistry {
     pub fn research_route_label(&self) -> String {
         let res = &self.cfg.models.research;
         if res.is_inherit() {
+            if uses_main_route(&self.cfg.models.worker.provider) {
+                let model = if res.model.trim().is_empty() {
+                    &self.cfg.models.main.model
+                } else {
+                    &res.model
+                };
+                return format!("inherit(main: {} / {model})", self.cfg.models.main.provider);
+            }
             let worker_kind = classify_provider(&self.cfg.models.worker.provider);
             let worker_ready = (worker_kind != ProviderKind::CodexOAuth
                 || self.codex_auth.credentials_configured())
@@ -1354,6 +1372,13 @@ impl ModelRegistry {
         if res.is_inherit() {
             let worker_kind = classify_provider(&self.cfg.models.worker.provider);
             let custom_model = res.model.trim();
+            if uses_main_route(&self.cfg.models.worker.provider)
+                && !custom_model.is_empty()
+            {
+                let mut route = self.cfg.models.main.clone();
+                route.model = custom_model.into();
+                return self.route_model(&route);
+            }
             if worker_kind != ProviderKind::CodexOAuth || self.codex_auth.credentials_configured() {
                 let candidate = if custom_model.is_empty() {
                     self.worker_model()

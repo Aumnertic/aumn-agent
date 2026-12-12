@@ -30,8 +30,7 @@ use crate::skills::{LoadSkillTool, SkillRegistry};
 use crate::store::{NewWakeupEvent, PRIORITY_WORKER_HANDOFF, Store, SubagentTaskRecord, now_ms};
 use crate::tools::inspect::InspectedSubagentRun;
 use crate::tools::{
-    CalendarProposeTool, CalendarQueryTool, InboxContextTool, InboxSearchTool, MemoryReadTool,
-    MemorySearchTool, ReadTool, WorkspacePolicy,
+    CalendarProposeTool, MemoryReadTool, MemorySearchTool, ReadTool, WorkspacePolicy,
 };
 
 use self::acp::{
@@ -951,23 +950,25 @@ impl SubagentRuntime {
             .name(format!("worker-{task_id}"))
             .preamble(preamble)
             .on_unsupported(OnUnsupported::Ignore)
-            .default_max_turns(max_turns)
-            .tool(InboxSearchTool {
-                inbox: self.inbox.clone(),
-            })
-            .tool(InboxContextTool {
-                inbox: self.inbox.clone(),
-            })
-            .tool(CalendarQueryTool {
-                cal: self.cal.clone(),
-                timezone: self.cfg.timezone.clone(),
-            })
-            .tool(CalendarProposeTool {
+            .default_max_turns(max_turns);
+        let agent = crate::tools::with_service_queries(
+            agent,
+            &self.cfg,
+            &self.inbox,
+            &self.cal,
+            &self.cfg.timezone,
+        );
+        let agent = if self.cfg.cal.enabled {
+            agent.tool(CalendarProposeTool {
                 cal: self.cal.clone(),
                 timezone: self.cfg.timezone.clone(),
                 store: self.store.clone(),
                 task_id: task_id.to_owned(),
             })
+        } else {
+            agent
+        };
+        let agent = agent
             .tool(ReadTool {
                 policy: Arc::clone(&self.workspace),
             })

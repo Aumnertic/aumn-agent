@@ -219,6 +219,7 @@ impl AcpCoderRunner {
         task_id: &str,
         repo_path: Option<&str>,
     ) -> Result<PreparedCoderWorkspace> {
+        anyhow::ensure!(self.cfg.enabled, "models.acp_coder.enabled is false");
         self.cfg.validate_backend()?;
         let memory = canonical_location(&self.memory_root)?;
         let (selected, git) = self.checked_workspace(repo_path, &memory).await?;

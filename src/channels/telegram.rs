@@ -535,6 +535,25 @@ impl TelegramChannel {
         }
     }
 
+    /// A read-only identity check. Does not register commands or consume updates.
+    pub(crate) async fn bot_username(&self) -> Result<&str> {
+        let username = self
+            .bot_username
+            .get_or_try_init(|| async {
+                let env = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    self.post_tg_api::<TgBot>("getMe", &serde_json::json!({})),
+                )
+                .await??;
+                env.result
+                    .filter(|_| env.ok)
+                    .map(|bot| bot.username)
+                    .ok_or_else(|| anyhow!("Telegram getMe omitted bot username"))
+            })
+            .await?;
+        Ok(username)
+    }
+
     async fn normalize_command(&self, text: String) -> Result<Option<String>> {
         let (command, args) = split_command(&text);
         let Some((name, target)) = command.split_once('@').filter(|(name, _)| {
@@ -550,20 +569,7 @@ impl TelegramChannel {
         if target.is_empty() {
             return Ok(None);
         }
-        let username = self
-            .bot_username
-            .get_or_try_init(|| async {
-                let env = tokio::time::timeout(
-                    Duration::from_secs(3),
-                    self.post_tg_api::<TgBot>("getMe", &serde_json::json!({})),
-                )
-                .await??;
-                env.result
-                    .filter(|_| env.ok)
-                    .map(|bot| bot.username)
-                    .ok_or_else(|| anyhow!("Telegram getMe omitted bot username"))
-            })
-            .await?;
+        let username = self.bot_username().await?;
         if !target.eq_ignore_ascii_case(username) {
             return Ok(None);
         }

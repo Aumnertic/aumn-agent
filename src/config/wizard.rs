@@ -19,6 +19,11 @@ pub enum WizardOutcome {
 
 #[derive(Debug, Clone)]
 struct WizardDraft {
+    quick: bool,
+    hub_enabled: bool,
+    cal_enabled: bool,
+    coder_enabled: bool,
+    main_base_url: String,
     timezone: String,
     owner_name: String,
     mention_keywords: String,
@@ -77,6 +82,14 @@ impl WizardDraft {
             .or_else(|| cfg.models.advisor.clone());
 
         Self {
+            quick: !raw_cfg.hub.enabled
+                && !raw_cfg.cal.enabled
+                && !raw_cfg.models.acp_coder.enabled
+                && raw_cfg.channels.telegram.enabled,
+            hub_enabled: raw_cfg.hub.enabled,
+            cal_enabled: raw_cfg.cal.enabled,
+            coder_enabled: raw_cfg.models.acp_coder.enabled,
+            main_base_url: raw_cfg.models.main.api_base_url.clone(),
             timezone: raw_cfg.timezone.clone(),
             owner_name: raw_cfg.identity.owner_name.clone(),
             mention_keywords: format_string_list_lossless(&raw_cfg.identity.mention_keywords),
@@ -151,8 +164,16 @@ impl WizardDraft {
 
         ws.set_key("timezone", &self.timezone)?;
         ws.set_key("identity.owner_name", &self.owner_name)?;
-        ws.set_key("identity.mention_keywords", &self.mention_keywords)?;
+        if !self.quick {
+            ws.set_key("identity.mention_keywords", &self.mention_keywords)?;
+        }
 
+        let changed_provider = classify_provider(&prior_raw.models.main.provider)
+            != classify_provider(&self.main_provider);
+        if changed_provider && !ws.is_profile_mode() {
+            // An explicit config has one inline key slot for all providers.
+            ws.unset_key("models.main.api_key")?;
+        }
         ws.set_key("models.main.provider", &self.main_provider)?;
         ws.set_key("models.main.model", &self.main_model)?;
         let current_base = prior_raw.models.main.api_base_url.trim();
@@ -162,7 +183,9 @@ impl WizardDraft {
             || (self.main_provider != "deepseek" && current_base == "https://api.deepseek.com")
             || ((self.main_provider == "gemini" || self.main_provider == "deepseek")
                 && current_base.is_empty());
-        if stale_stock_base {
+        if self.main_provider == "openai" {
+            ws.set_key("models.main.api_base_url", &self.main_base_url)?;
+        } else if stale_stock_base || changed_provider {
             ws.set_key("models.main.api_base_url", suggested_base)?;
         }
         if let Some(key) = &self.main_api_key
@@ -174,6 +197,29 @@ impl WizardDraft {
                 "models.main.api_key"
             };
             ws.set_key(target_key, key)?;
+        }
+
+        if self.quick || self.telegram_enabled {
+            ws.set_key("channels.telegram.enabled", "true")?;
+            if let Some(tok) = &self.telegram_bot_token {
+                ws.set_key("channels.telegram.bot_token", tok)?;
+            }
+        } else {
+            ws.set_key("channels.telegram.enabled", "false")?;
+        }
+        if self.quick {
+            return Ok(());
+        }
+
+        if self.telegram_enabled {
+            ws.set_key(
+                "channels.telegram.default_chat_id",
+                &self.telegram_default_chat_id,
+            )?;
+            ws.set_key(
+                "channels.telegram.allowed_user_ids",
+                &self.telegram_allowed_user_ids,
+            )?;
         }
 
         if self.fallback_enabled {
@@ -211,26 +257,6 @@ impl WizardDraft {
         }
 
         ws.set_key(
-            "channels.telegram.enabled",
-            if self.telegram_enabled { "true" } else { "false" },
-        )?;
-        if self.telegram_enabled {
-            if let Some(tok) = &self.telegram_bot_token
-                && !tok.is_empty()
-            {
-                ws.set_key("channels.telegram.bot_token", tok)?;
-            }
-            ws.set_key(
-                "channels.telegram.default_chat_id",
-                &self.telegram_default_chat_id,
-            )?;
-            ws.set_key(
-                "channels.telegram.allowed_user_ids",
-                &self.telegram_allowed_user_ids,
-            )?;
-        }
-
-        ws.set_key(
             "channels.onebot.enabled",
             if self.onebot_enabled { "true" } else { "false" },
         )?;
@@ -243,20 +269,25 @@ impl WizardDraft {
             }
         }
 
-        ws.set_key("hub.http_base_url", &self.hub_http_base_url)?;
-        if let Some(tok) = &self.hub_token
-            && !tok.is_empty()
-        {
-            ws.set_key("hub.token", tok)?;
+        ws.set_key("models.acp_coder.enabled", &self.coder_enabled.to_string())?;
+        ws.set_key("hub.enabled", &self.hub_enabled.to_string())?;
+        ws.set_key("cal.enabled", &self.cal_enabled.to_string())?;
+        if self.hub_enabled {
+            ws.set_key("hub.http_base_url", &self.hub_http_base_url)?;
+            if let Some(tok) = &self.hub_token
+                && !tok.is_empty()
+            {
+                ws.set_key("hub.token", tok)?;
+            }
         }
-
-        ws.set_key("cal.http_base_url", &self.cal_http_base_url)?;
-        if let Some(tok) = &self.cal_token
-            && !tok.is_empty()
-        {
-            ws.set_key("cal.token", tok)?;
+        if self.cal_enabled {
+            ws.set_key("cal.http_base_url", &self.cal_http_base_url)?;
+            if let Some(tok) = &self.cal_token
+                && !tok.is_empty()
+            {
+                ws.set_key("cal.token", tok)?;
+            }
         }
-
         ws.set_key(
             "tavily.enabled",
             if self.tavily_enabled { "true" } else { "false" },
@@ -282,6 +313,11 @@ impl WizardDraft {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PromptId {
+    SetupMode,
+    HubEnable,
+    CalEnable,
+    CoderEnable,
+    MainBaseUrl,
     Timezone,
     OwnerName,
     MentionKeywords,
@@ -316,15 +352,21 @@ enum PromptId {
 
 impl WizardDraft {
     fn active_prompts(&self) -> Vec<PromptId> {
-        let mut list = vec![
-            PromptId::Timezone,
-            PromptId::OwnerName,
-            PromptId::MentionKeywords,
-            PromptId::MainProvider,
-            PromptId::MainModel,
-            PromptId::MainCredential,
-            PromptId::FallbackEnable,
-        ];
+        use PromptId::*;
+        let mut list = vec![SetupMode, Timezone, OwnerName];
+        if !self.quick {
+            list.push(MentionKeywords);
+        }
+        list.extend([MainProvider, MainModel]);
+        if self.main_provider == "openai" {
+            list.push(MainBaseUrl);
+        }
+        list.push(MainCredential);
+        if self.quick {
+            list.extend([TelegramToken, PreviewAndSave]);
+            return list;
+        }
+        list.push(FallbackEnable);
         if self.fallback_enabled {
             list.push(PromptId::FallbackProvider);
             list.push(PromptId::FallbackModel);
@@ -349,10 +391,15 @@ impl WizardDraft {
             list.push(PromptId::OneBotWsUrl);
             list.push(PromptId::OneBotToken);
         }
-        list.push(PromptId::HubUrl);
-        list.push(PromptId::HubToken);
-        list.push(PromptId::CalUrl);
-        list.push(PromptId::CalToken);
+        list.push(HubEnable);
+        if self.hub_enabled {
+            list.extend([HubUrl, HubToken]);
+        }
+        list.push(CalEnable);
+        if self.cal_enabled {
+            list.extend([CalUrl, CalToken]);
+        }
+        list.push(CoderEnable);
         list.push(PromptId::TavilyEnable);
         if self.tavily_enabled {
             list.push(PromptId::TavilyKey);
@@ -392,7 +439,7 @@ impl<T> PromptResult<T> {
     }
 }
 
-/// Run the 6-step Quick Configuration Wizard on `ws` over `term`.
+/// Walk the selected setup path without committing changes before confirmation.
 pub fn run_wizard(ws: &mut ConfigWorkspace, term: &mut dyn TermBackend) -> Result<WizardOutcome> {
     let mut draft = WizardDraft::from_workspace(ws);
     let mut cursor_idx: usize = 0;
@@ -430,10 +477,12 @@ pub fn run_wizard(ws: &mut ConfigWorkspace, term: &mut dyn TermBackend) -> Resul
 
 fn step_banner_for(p: PromptId) -> (usize, &'static str) {
     match p {
+        PromptId::SetupMode => (1, "选择配置方式"),
         PromptId::Timezone | PromptId::OwnerName | PromptId::MentionKeywords => (1, "基础与身份"),
-        PromptId::MainProvider | PromptId::MainModel | PromptId::MainCredential => {
-            (2, "主模型与凭据")
-        }
+        PromptId::MainBaseUrl
+        | PromptId::MainProvider
+        | PromptId::MainModel
+        | PromptId::MainCredential => (2, "主模型与凭据"),
         PromptId::FallbackEnable
         | PromptId::FallbackProvider
         | PromptId::FallbackModel
@@ -449,7 +498,10 @@ fn step_banner_for(p: PromptId) -> (usize, &'static str) {
         | PromptId::OneBotEnable
         | PromptId::OneBotWsUrl
         | PromptId::OneBotToken => (4, "消息通道"),
-        PromptId::HubUrl
+        PromptId::HubEnable
+        | PromptId::CalEnable
+        | PromptId::CoderEnable
+        | PromptId::HubUrl
         | PromptId::HubToken
         | PromptId::CalUrl
         | PromptId::CalToken
@@ -467,9 +519,72 @@ fn run_single_prompt(
     prompt_id: PromptId,
     term: &mut dyn TermBackend,
 ) -> Result<StepAction> {
-    let (step_no, step_name) = step_banner_for(prompt_id);
+    let (mut step_no, step_name) = step_banner_for(prompt_id);
+    if draft.quick && step_no == 4 {
+        step_no = 3;
+    }
 
     Ok(match prompt_id {
+        PromptId::SetupMode => prompt_choice(
+            term,
+            step_no,
+            step_name,
+            "你想配置哪些功能？",
+            "快捷设置保留其他服务的当前状态。可随时在配置中心单独开关。",
+            &[
+                ("quick", "快捷设置 · 主模型 + Telegram 私聊"),
+                ("full", "逐项设置 · 所有通道、服务和编码工具"),
+            ],
+            if draft.quick { "quick" } else { "full" },
+        )?
+        .apply(|choice| {
+            draft.quick = choice == "quick";
+        }),
+        PromptId::HubEnable => prompt_bool(
+            term,
+            step_no,
+            step_name,
+            "启用 aumn-hub 收件箱与巡检？",
+            "需要运行 aumn-hub。关闭后不访问收件箱，也不轮询 Hub Hook。",
+            draft.hub_enabled,
+        )?
+        .apply(|v| draft.hub_enabled = v),
+        PromptId::CalEnable => prompt_bool(
+            term,
+            step_no,
+            step_name,
+            "启用 aumn-cal 日历和待办？",
+            "需要运行 aumn-cal。内置定时任务可独立使用。",
+            draft.cal_enabled,
+        )?
+        .apply(|v| draft.cal_enabled = v),
+        PromptId::CoderEnable => prompt_bool(
+            term,
+            step_no,
+            step_name,
+            "启用编码子代理？",
+            "需另装并登录 Codex 或 Agy。普通后台任务无需这些工具。",
+            draft.coder_enabled,
+        )?
+        .apply(|v| draft.coder_enabled = v),
+        PromptId::MainBaseUrl => prompt_text(
+            term,
+            step_no,
+            step_name,
+            "OpenAI 兼容接口地址 (models.main.api_base_url)",
+            "留空使用默认端点，或填写服务商的 API 根地址，例如 http://127.0.0.1:8080/v1",
+            &draft.main_base_url,
+            false,
+            None,
+            |val| {
+                if val.trim().is_empty() {
+                    Ok(String::new())
+                } else {
+                    validate_wizard_service_url("models.main.api_base_url", val)
+                }
+            },
+        )?
+        .apply(|v| draft.main_base_url = v),
         PromptId::Timezone => prompt_text(
             term,
             step_no,
@@ -544,6 +659,8 @@ fn run_single_prompt(
             .apply(|chosen| {
                 if chosen != prev {
                     draft.main_model = default_model_for_provider(&chosen, false).to_string();
+                    draft.main_api_key = None;
+                    draft.main_base_url = default_base_url_for_provider(&chosen).into();
                 }
                 draft.main_provider = chosen;
             })
@@ -639,6 +756,7 @@ fn run_single_prompt(
             )?
             .apply(|chosen| {
                 if chosen != prev {
+                    draft.fallback_api_key = None;
                     draft.fallback_model = default_model_for_provider(&chosen, false).to_string();
                 }
                 draft.fallback_provider = chosen;
@@ -716,6 +834,7 @@ fn run_single_prompt(
             )?
             .apply(|chosen| {
                 if chosen != prev {
+                    draft.advisor_api_key = None;
                     draft.advisor_model = default_model_for_provider(&chosen, true).to_string();
                 }
                 draft.advisor_provider = chosen;
@@ -1025,6 +1144,89 @@ fn run_single_prompt(
     })
 }
 
+/// Offline checks only. Visiting a wizard page must not make requests or start a poller.
+pub fn setup_hints(ws: &ConfigWorkspace, cfg: &AgentConfig) -> Vec<&'static str> {
+    let mut hints = Vec::new();
+    if classify_provider(&cfg.models.main.provider) == ProviderKind::CodexOAuth {
+        if !ws.is_codex_oauth_configured().0 {
+            hints.push("主模型需要授权。请运行 aumn-agent auth login。");
+        }
+    } else if cfg
+        .models
+        .main
+        .api_key
+        .as_deref()
+        .is_none_or(|v| v.trim().is_empty())
+    {
+        hints.push("尚未配置主模型密钥。可回到主模型设置，或在运行环境中提供。");
+    }
+    if cfg.channels.telegram.enabled {
+        if cfg
+            .channels
+            .telegram
+            .bot_token
+            .as_deref()
+            .is_none_or(|v| v.trim().is_empty())
+        {
+            hints.push("缺少 Telegram Bot Token，机器人还不能接收消息。");
+        } else if cfg.channels.telegram.allowed_user_ids.is_empty() {
+            hints.push("启动 serve 后私聊机器人发送 /pair，再运行 aumn-agent telegram pair。");
+        }
+    } else if !cfg.channels.onebot.enabled {
+        hints.push("尚未启用消息通道。请在配置中心启用 Telegram 或 OneBot。");
+    }
+    hints
+}
+
+/// Use only a fixed prompt and getMe. Provider responses (including errors)
+/// can contain credentials or arbitrary terminal characters, so never render them.
+fn test_connections(ws: &ConfigWorkspace) -> Result<String> {
+    use crate::{
+        channels::telegram::TelegramChannel, store::Store, subagents::providers::ModelRegistry,
+    };
+    use rig_core::completion::{CompletionRequest, OnUnsupported};
+    use std::time::Duration;
+
+    let mut cfg = ws.effective_config()?;
+    cfg.models.worker.codex_auth_path = ws.resolve_codex_auth_path(&cfg);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        let model = async {
+            let model = ModelRegistry::new(cfg.clone()).main_model()?;
+            let ping = CompletionRequest::new("Reply OK.")
+                .max_tokens(32)
+                .on_unsupported(OnUnsupported::Ignore);
+            model.call(ping).await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let telegram = async {
+            if !cfg.channels.telegram.enabled {
+                return Ok::<_, anyhow::Error>("已关闭");
+            }
+            let bot = TelegramChannel::new(cfg.channels.telegram.clone(), Store::open_in_memory()?);
+            bot.bot_username().await?;
+            Ok("可用")
+        };
+        let (model, telegram) = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(15), model),
+            tokio::time::timeout(Duration::from_secs(5), telegram),
+        );
+        let model = match model {
+            Ok(Ok(())) => "可用",
+            Ok(Err(_)) => "失败，请检查模型名、地址与凭据",
+            Err(_) => "超时",
+        };
+        let telegram = match telegram {
+            Ok(Ok(status)) => status,
+            Ok(Err(_)) => "失败，请检查 Bot Token 和网络",
+            Err(_) => "超时",
+        };
+        Ok(format!("主模型 {model} · Telegram {telegram}"))
+    })
+}
+
 fn run_preview_step(
     ws: &mut ConfigWorkspace,
     draft: &WizardDraft,
@@ -1038,8 +1240,10 @@ fn run_preview_step(
         None
     };
     let diffs = preview.masked_diff_groups().unwrap_or_default();
+    let invalid = apply_err.is_some() || validation_err.is_some();
     let mut save_err: Option<String> = apply_err.or(validation_err).map(|e| e.to_string());
     let mut scroll: usize = 0;
+    let mut probe: Option<String> = None;
 
     loop {
         let (cols, rows) = term.size();
@@ -1048,11 +1252,30 @@ fn run_preview_step(
         let mut lines = Vec::new();
         lines.push(styled_trunc(
             "\x1b[1;36m",
-            "⚡ aumn-agent 快速配置向导 · 第 6/6 步：脱敏变更预览与保存",
+            "⚡ aumn-agent · 脱敏变更预览与保存",
             cols,
         ));
         lines.push(truncate_to_width(&"─".repeat(cols), cols));
 
+        if let Some(status) = &probe {
+            lines.push(styled_trunc("\x1b[1;36m", status, cols));
+        }
+        if let Ok(cfg) = preview.effective_config() {
+            let status = |on| if on { "开" } else { "关" };
+            lines.push(truncate_to_width(
+                &format!(
+                    "收件箱 {}   日历 {}   编码子代理 {}   工作区 {}",
+                    status(cfg.hub.enabled),
+                    status(cfg.cal.enabled),
+                    status(cfg.models.acp_coder.enabled),
+                    cfg.workspace.main_mode.as_str(),
+                ),
+                cols,
+            ));
+            for hint in setup_hints(&preview, &cfg) {
+                lines.push(styled_trunc("\x1b[33m", hint, cols));
+            }
+        }
         if diffs.is_empty() {
             lines.push(truncate_to_width(
                 "当前未产生任何文件变更（与磁盘现有配置一致）。",
@@ -1088,31 +1311,39 @@ fn run_preview_step(
                 &format!("✗ 完整性校验未通过: {}", sanitize_single_line(err)),
                 cols,
             ));
-            lines.push(truncate_to_width(
-                "请按 b / Backspace 返回上一步修正，或按 Esc / q 取消向导。",
-                cols,
-            ));
         } else {
             lines.push(styled_trunc(
                 "\x1b[1;32m",
-                "✓ 完整性校验通过（所有密钥均已脱敏并以 0600 权限原子写入）",
-                cols,
-            ));
-            lines.push(truncate_to_width(
-                "按 Enter / y / s 确认保存 | 按 b / Backspace 返回修改 | 按 Esc / q 取消",
+                "✓ 配置格式有效。保存后可用 doctor 检查运行环境和连接。",
                 cols,
             ));
         }
 
-        let body_budget = rows.max(1);
+        let footer = if save_err.is_none() {
+            "t 试连(可能计费) · Enter 保存 · b 返回 · Esc 取消"
+        } else {
+            "↑↓ 查看问题 · b 返回 · Esc 取消"
+        };
+        let body_budget = rows.saturating_sub(1);
         let max_scroll = lines.len().saturating_sub(body_budget);
         if scroll > max_scroll {
             scroll = max_scroll;
         }
-        let visible: Vec<String> = lines.into_iter().skip(scroll).take(body_budget).collect();
+        let mut visible: Vec<String> = lines.into_iter().skip(scroll).take(body_budget).collect();
+        visible.push(truncate_to_width(footer, cols));
         term.render_frame(&visible.join("\n"))?;
 
         match term.read_key()? {
+            KeyEvent::Char('t') if save_err.is_none() => {
+                term.render_frame(&truncate_to_width(
+                    "正在试连主模型和 Telegram，最长 15 秒…",
+                    cols,
+                ))?;
+                probe = Some(test_connections(&preview).unwrap_or_else(|_| {
+                    "无法执行试连，请运行 aumn-agent doctor 进一步检查。".into()
+                }));
+                scroll = 0;
+            }
             KeyEvent::Up | KeyEvent::Char('k') => {
                 scroll = scroll.saturating_sub(1);
             }
@@ -1122,7 +1353,10 @@ fn run_preview_step(
                 }
             }
             KeyEvent::Enter | KeyEvent::Char('y') | KeyEvent::Char('Y') | KeyEvent::Char('s') => {
-                match draft.apply_to(&mut preview).and_then(|()| preview.save()) {
+                if invalid {
+                    continue;
+                }
+                match preview.save() {
                     Ok(()) => {
                         *ws = preview;
                         return Ok(StepAction::Saved);
@@ -1169,7 +1403,7 @@ fn prompt_text(
         let mut lines = Vec::new();
         lines.push(styled_trunc(
             "\x1b[1;36m",
-            &format!("⚡ aumn-agent 快速配置向导 · 第 {step_no}/6 步：{step_name}"),
+            &format!("⚡ aumn-agent 配置向导 · {step_no} {step_name}"),
             cols,
         ));
         lines.push(truncate_to_width(&"─".repeat(cols), cols));
@@ -1280,7 +1514,7 @@ fn prompt_choice(
         let mut lines = Vec::new();
         lines.push(styled_trunc(
             "\x1b[1;36m",
-            &format!("⚡ aumn-agent 快速配置向导 · 第 {step_no}/6 步：{step_name}"),
+            &format!("⚡ aumn-agent 配置向导 · {step_no} {step_name}"),
             cols,
         ));
         lines.push(truncate_to_width(&"─".repeat(cols), cols));
@@ -1362,7 +1596,7 @@ fn prompt_info(
         let mut lines = Vec::new();
         lines.push(styled_trunc(
             "\x1b[1;36m",
-            &format!("⚡ aumn-agent 快速配置向导 · 第 {step_no}/6 步：{step_name}"),
+            &format!("⚡ aumn-agent 配置向导 · {step_no} {step_name}"),
             cols,
         ));
         lines.push(truncate_to_width(&"─".repeat(cols), cols));

@@ -515,15 +515,18 @@ impl PatrolEngine {
     ) -> Result<PatrolModelReport> {
         let now = now_ms();
         let lookahead_ms = now + self.cfg.patrol.lookahead_days.max(1) * 86_400_000;
-        let upcoming_cal = self
-            .cal
-            .list_events(
-                now - 12 * 3_600_000,
-                lookahead_ms,
-                Some(&["confirmed", "tentative"]),
-            )
-            .await
-            .context("could not read calendar for patrol")?;
+        let upcoming_cal = if self.cfg.cal.enabled {
+            self.cal
+                .list_events(
+                    now - 12 * 3_600_000,
+                    lookahead_ms,
+                    Some(&["confirmed", "tentative"]),
+                )
+                .await
+                .context("could not read calendar for patrol")?
+        } else {
+            Vec::new()
+        };
         let dismissed = self
             .store
             .list_recent_dismissed_clues(25)

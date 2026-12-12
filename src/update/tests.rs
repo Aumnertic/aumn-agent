@@ -299,6 +299,24 @@ fn assert_error<T>(result: Result<T>, expected: &str) -> String {
 }
 
 #[tokio::test]
+async fn public_update_checks_metadata_and_assets_without_authorization() -> Result<()> {
+    let candidate = candidate_header();
+    let sum = checksum(&candidate);
+    let metadata = release("v0.4.2", &candidate, &sum);
+    let server = Server::start([repository(), Reply::json(&metadata), Reply::bytes(&sum)]).await;
+    let github = server.client().without_authorization();
+    let release = github.latest().await?;
+    github.verify_checksum(&release).await?;
+    assert_eq!(server.count(), 3);
+    for request in server.requests.lock().unwrap().iter() {
+        let headers = request.to_ascii_lowercase();
+        assert!(!headers.contains("\r\nauthorization:"));
+        assert!(headers.contains("\r\nx-github-api-version:"));
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn compares_stable_semver_and_uses_only_metadata_for_check_equal_and_older() -> Result<()> {
     let fixture = Layout::new()?;
     let installation = fixture.installation()?;

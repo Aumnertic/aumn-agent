@@ -24,7 +24,7 @@ pub enum TuiOutcome {
 }
 
 const CATEGORIES: &[(&str, &str)] = &[
-    ("⚡ 快速配置向导", "6 步引导完成身份、主备/顾问模型、通道与外部服务配置"),
+    ("⚡ 快速配置向导", "快捷设置主模型和 Telegram，或逐项配置外部服务"),
     ("基础与身份", "时区、数据库/提示词路径、主人称呼、提及与紧急唤醒词"),
     ("主模型、备用与顾问", "models.main、故障备用 main_fallback、顾问 advisor 与模型别名"),
     ("后台与编码子代理", "models.worker、巡检 patrol、主动研究 research 模型与 acp_coder"),
@@ -1134,7 +1134,26 @@ fn render_screen(
     } else {
         "独立配置 (--config)"
     };
-    let top_plain = format!("⚙ aumn-agent 配置中心 · {mode_tag}{dirty_tag}");
+    let services = ws
+        .effective_config()
+        .ok()
+        .map(|cfg| {
+            let enabled = [
+                cfg.hub.enabled.then_some("Hub"),
+                cfg.cal.enabled.then_some("Cal"),
+                cfg.models.acp_coder.enabled.then_some("编码"),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+            if enabled.is_empty() {
+                "独立运行".to_string()
+            } else {
+                enabled.join(" + ")
+            }
+        })
+        .unwrap_or_default();
+    let top_plain = format!("⚙ aumn-agent 配置中心 · {services}{dirty_tag} · {mode_tag}");
     lines.push(format!(
         "\x1b[1;36m{}\x1b[0m",
         truncate_to_width(&top_plain, cols)
@@ -1534,6 +1553,23 @@ const PROVIDER_OPTIONS: &[(&str, &str)] = &[
 ];
 
 const PROVIDER_OPTIONS_WITH_DISABLED: &[(&str, &str)] = &[
+    ("gemini", "Google AI Studio Gemini"),
+    ("codex_oauth", "ChatGPT / Codex 订阅 OAuth"),
+    ("deepseek", "DeepSeek 官方接口"),
+    ("openai", "OpenAI 或兼容接口"),
+    ("disabled", "禁用此路由"),
+];
+
+const WORKER_PROVIDER_OPTIONS: &[(&str, &str)] = &[
+    ("main", "复用主模型及其密钥、接口地址，无需另配模型"),
+    ("gemini", "Google AI Studio Gemini"),
+    ("codex_oauth", "ChatGPT / Codex 订阅 OAuth"),
+    ("deepseek", "DeepSeek 官方接口"),
+    ("openai", "OpenAI 或兼容接口"),
+];
+
+const PATROL_PROVIDER_OPTIONS: &[(&str, &str)] = &[
+    ("main", "复用主模型及其密钥、接口地址，无需另配模型"),
     ("gemini", "Google AI Studio Gemini"),
     ("codex_oauth", "ChatGPT / Codex 订阅 OAuth"),
     ("deepseek", "DeepSeek 官方接口"),
@@ -2149,14 +2185,14 @@ fn build_all_items(ws: &ConfigWorkspace) -> Vec<TuiItem> {
         3,
         "后台 Worker 服务商 (models.worker.provider)",
         "models.worker.provider",
-        ItemKind::Enum(PROVIDER_OPTIONS),
+        ItemKind::Enum(WORKER_PROVIDER_OPTIONS),
     ));
     items.push(mk_entry(
         3,
         "后台 Worker 模型 (models.worker.model)",
         "models.worker.model",
         ItemKind::Text {
-            hint: "例如 gpt-6.2-sol",
+            hint: "服务商选 main 时跟随主模型，此处的独立模型名不生效",
         },
     ));
     items.push(mk_entry(
@@ -2207,14 +2243,14 @@ fn build_all_items(ws: &ConfigWorkspace) -> Vec<TuiItem> {
         3,
         "巡检 Patrol 服务商 (models.patrol.provider)",
         "models.patrol.provider",
-        ItemKind::Enum(PROVIDER_OPTIONS_WITH_DISABLED),
+        ItemKind::Enum(PATROL_PROVIDER_OPTIONS),
     ));
     items.push(mk_entry(
         3,
         "巡检 Patrol 模型 (models.patrol.model)",
         "models.patrol.model",
         ItemKind::Text {
-            hint: "例如 gpt-6.2-sol",
+            hint: "服务商选 main 时跟随主模型，此处的独立模型名不生效",
         },
     ));
     items.push(mk_entry(
@@ -2273,6 +2309,12 @@ fn build_all_items(ws: &ConfigWorkspace) -> Vec<TuiItem> {
         "主动研究工具步数上限 (research.max_tool_turns)",
         "models.research.max_tool_turns",
         ItemKind::Text { hint: "正整数（默认 12）" },
+    ));
+    items.push(mk_entry(
+        3,
+        "启用编码子代理（Codex / Agy） (models.acp_coder.enabled)",
+        "models.acp_coder.enabled",
+        ItemKind::Bool,
     ));
     items.push(mk_entry(
         3,
@@ -2489,6 +2531,12 @@ fn build_all_items(ws: &ConfigWorkspace) -> Vec<TuiItem> {
     // Category 7 (idx 6): 外部服务与检索浏览器
     items.push(mk_entry(
         6,
+        "启用 aumn-hub 收件箱和巡检 (hub.enabled)",
+        "hub.enabled",
+        ItemKind::Bool,
+    ));
+    items.push(mk_entry(
+        6,
         "aumn-hub UDS 套接字 (hub.uds_path)",
         "hub.uds_path",
         ItemKind::Text {
@@ -2527,6 +2575,12 @@ fn build_all_items(ws: &ConfigWorkspace) -> Vec<TuiItem> {
             env_key: "AUMN_HUB_TOKEN".into(),
             hint: "掩码输入，安全保存至 secrets.env",
         },
+    ));
+    items.push(mk_entry(
+        6,
+        "启用 aumn-cal 日历和待办 (cal.enabled)",
+        "cal.enabled",
+        ItemKind::Bool,
     ));
     items.push(mk_entry(
         6,

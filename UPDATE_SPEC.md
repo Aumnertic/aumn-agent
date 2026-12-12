@@ -1,6 +1,6 @@
 # `aumn-agent update` 规格
 
-基线为 `main` 的 `8bee82d4082c0e94fc222883459768ecd91d0374`。本文供后续实现与独立审查。GitHub Release 工作流由并行 CI 任务交付。
+基线为 `main` 的 `8bee82d4082c0e94fc222883459768ecd91d0374`。第 1 节保留历史基线。仓库已于 2026-12-12 公开，第 4 节描述当前分支的匿名访问和可选认证。
 
 ## 1. 已核对的基线
 
@@ -8,7 +8,7 @@
 - `publish.sh` 用 `cargo build --locked --release --target x86_64-unknown-linux-musl` 和 Zig 构建，检查静态 x86-64 ELF，压缩快照并通过 Rex 传输，另行向安装脚本传递解压后字节的 SHA-256。基线树中没有 `.github/` 工作流。 [publish.sh](publish.sh)
 - `install-release.sh` 用发布账号 home 下的 `~/releases/aumn-agent/.publish.lock` 锁定归档流程。比对传入摘要后试跑 `--help`，按摘要前 16 位归档，再通过 `sudo -n` 生成同目录临时文件并原子替换 `/usr/local/bin/aumn-agent`。最终校验摘要并执行 `--version`。归档锁与发布账号绑定。 [install-release.sh](deploy/install-release.sh)
 - systemd 单元以服务账号运行 `ExecStart=/usr/local/bin/aumn-agent serve`，声明 `NoNewPrivileges=true`。发布脚本与服务重启是两个操作。`tests/agent_home.rs` 已演示用临时 home 和工作目录启动 CLI 并断言 profile 副作用。 [systemd 单元](deploy/aumn-agent.service) · [CLI 测试](tests/agent_home.rs)
-- 用 GitHub 仓库元数据确认 `Aumnertic/aumn-agent` 为私有仓库，ID 为 `1488098128`，默认分支 `main`。 [仓库](https://github.com/Aumnertic/aumn-agent)
+- 基线记录中 `Aumnertic/aumn-agent` 仍为私有仓库，ID 为 `1488098128`，默认分支 `main`。 [仓库](https://github.com/Aumnertic/aumn-agent)
 
 ## 2. CLI 与版本判定
 
@@ -34,7 +34,7 @@ aumn-agent update --check
 
 ## 3. 并行 CI 的产物契约
 
-1. 切稳定 tag 前，同一提交的 `Cargo.toml`、`Cargo.lock` 中包版本和构建出的 `aumn-agent --version` 必须一致，tag 为该版本加 `v`。首个带 updater 的目标版本为 `0.3.0`（`v0.3.0`）。若该版本已占用或渠道已有更高稳定版本，采用更高且未使用的稳定版本。基线的 `0.2.0` 无更新入口，首次安装见第 6 节。
+1. 切稳定 tag 前，同一提交的 `Cargo.toml`、`Cargo.lock` 中包版本和构建出的 `aumn-agent --version` 必须一致，tag 为该版本加 `v`。自更新命令随 `v0.4.1` 首次发布。首次安装见第 6 节。
 2. 从该 tag 用锁定依赖构建静态 Linux x86-64 musl。CI 检查实际待上传字节的 ELF 结构和 `--version`。Release 同时提供两个资产，裸二进制 `aumn-agent-x86_64-unknown-linux-musl` 和 `aumn-agent-x86_64-unknown-linux-musl.sha256`。校验文件依次包含 64 个小写十六进制字符、两个 ASCII 空格、二进制资产名和一个 `LF`，对应在资产目录执行 `sha256sum -- aumn-agent-x86_64-unknown-linux-musl` 的输出。
 3. 在 draft 中传完两件资产并校验后再发布。每个资产的 `state` 为 `uploaded`，REST 元数据包含有效的 `size`、资产 ID 与 `digest`。`digest` 为 `sha256:` 后接 64 个小写十六进制字符。字节数符合第 4 节上限。新版稳定 Release 显式设为 latest，补发旧版设为 `make_latest=false`。已发布稳定 tag 与资产视为不可变，同版修复另发更高版本。 [GitHub Release 发布参数](https://docs.github.com/en/rest/releases/releases#create-a-release) · [资产元数据](https://docs.github.com/en/rest/releases/assets#get-a-release-asset)
 
@@ -43,7 +43,7 @@ aumn-agent update --check
 ## 4. 固定来源、认证与网络边界
 
 1. 固定 `https://api.github.com/repos/Aumnertic/aumn-agent`。先读取该仓库元数据并匹配 `id = 1488098128` 和 `full_name`（大小写不敏感），再 GET 同仓的 `/releases/latest`。两处只接受 `200`，拒绝重定向。GitHub API 请求设 `User-Agent`、`X-GitHub-Api-Version: 2026-03-10`，元数据请求用 `Accept: application/vnd.github+json`。Release 的 ID 为正整数，`published_at` 有值，`draft` 和 `prerelease` 均为 `false`，tag 符合稳定版本格式。两个指定资产各需恰好一个上传完成的条目，ID 为互异正整数，`size` 和 `digest` 符合契约。仅读取固定资产名，其他附件不参与选择。 [GitHub 仓库 API](https://docs.github.com/en/rest/repos/repos#get-a-repository) · [API 版本](https://docs.github.com/en/rest/about-the-rest-api/api-versions)
-2. 两个模式都从进程环境读取 `AUMN_AGENT_UPDATE_TOKEN`。提供仅授权此仓库的 fine-grained PAT 或 GitHub App 安装令牌。仓库身份查询需要 `Metadata: read`，Release 查询和资产下载需要 `Contents: read`。仅在固定 `api.github.com` 请求上发 `Authorization: Bearer …`。缺失或语法无效的值在本地报错，GitHub 的 `401`、`403`、`404` 和 `429` 均以失败返回。凭据由操作者供应给当次调用，无命令行参数、磁盘持久化、`gh` 或通用令牌回退。 [仓库认证权限](https://docs.github.com/en/rest/repos/repos#get-a-repository) · [GitHub Release 认证权限](https://docs.github.com/en/rest/releases/releases#get-the-latest-release) · [资产下载认证权限](https://docs.github.com/en/rest/releases/assets#get-a-release-asset)
+2. 检查和安装默认匿名访问公开仓库。可通过进程环境变量 `AUMN_AGENT_UPDATE_TOKEN` 提供仅授权此仓库的 fine-grained PAT 或 GitHub App 安装令牌。仓库身份查询需要 `Metadata: read`，Release 查询和资产下载需要 `Contents: read`。仅在固定 `api.github.com` 请求上发 `Authorization: Bearer …`。显式提供的空值和语法无效的值在本地报错，GitHub 的 `401`、`403`、`404` 和 `429` 均以失败返回。凭据由操作者供应给当次调用，无命令行参数、磁盘持久化、`gh` 或通用令牌回退。 [仓库认证权限](https://docs.github.com/en/rest/repos/repos#get-a-repository) · [GitHub Release 认证权限](https://docs.github.com/en/rest/releases/releases#get-the-latest-release) · [资产下载认证权限](https://docs.github.com/en/rest/releases/assets#get-a-release-asset)
 3. 从选定 Release 的资产 ID 构造同仓 `/releases/assets/<id>` 请求，使用 `Accept: application/octet-stream`。接受 `200` 原始正文，或一次 `302` 到 `https://release-assets.githubusercontent.com` 的绝对 URL。只接受一个 `Location`，要求精确主机、有效端口 `443`、无用户信息和片段，目标返回 `200`。向 CDN 新建无认证、Cookie 和 Referer 的请求。忽略响应中的 `url`、`browser_download_url` 与 Release 文本。使用独立 reqwest 客户端，开启 HTTPS 证书和主机名校验，使用编译入的 WebPKI 根，禁用环境代理、自动重定向、压缩解码和自动重试。 [GitHub 资产 `200`/`302` 行为](https://docs.github.com/en/rest/releases/assets#get-a-release-asset) · [Release CDN 域名](https://docs.github.com/en/actions/reference/runners/self-hosted-runners#accessible-domains-by-function)
 4. 先下载 `.sha256`，比对其精确字节数与 API 提供的自身摘要，严格解析第 3 节的单行格式，再比对解析出的摘要与二进制资产 `digest`。一致才请求二进制。二进制流写入同目录私有暂存文件，验证实际字节数和 SHA-256 与两处摘要一致，并确认它至少有完整的 ELF64 小端标头，`e_machine = EM_X86_64`，类型为 `ET_EXEC` 或 `ET_DYN`。CI 负责静态 musl 检查。更新进程全程只读写字节。
 
@@ -81,7 +81,7 @@ aumn-agent update --check
 | --- | --- |
 | CLI 与 profile 隔离 | 用空 home、无效 profile、预置配置/SQLite/WAL 作为夹具。检查、成功、失败及 `--help` 路径均无 profile 读写，预置文件的字节、inode 和时间戳不变。`--config` 组合为用法错误，既有命令回归通过 |
 | 版本与稳定渠道 | 版本比较覆盖 `0.2.0` 到 `v0.3.0`、`0.3.9` 到 `v0.3.10`、同版、本地领先、坏 tag、预发布、构建元数据和 draft。非受支持平台在联网前失败。合法 `--check` 只查元数据，等版/旧版写入模式也无资产请求和目录写入 |
-| 固定源与私仓访问 | 仓库 ID 错误、缺令牌、`401/403/404/429`、超时和 TLS 失败均为退出 `1`。覆盖 API `200` 流和 `302` CDN 流，断言认证仅到固定 API。拒绝元数据跳转和资产跨域、降级协议、非标准端口、多跳。stderr 无令牌或签名 URL |
+| 固定源与公开访问 | 无令牌时匿名访问。仓库 ID 错误、显式令牌格式无效、`401/403/404/429`、超时和 TLS 失败均为退出 `1`。覆盖 API `200` 流和 `302` CDN 流，断言认证仅到固定 API。拒绝元数据跳转和资产跨域、降级协议、非标准端口、多跳。stderr 无令牌或签名 URL |
 | 产物与边界 | 覆盖缺失、重复、非 uploaded 资产，空或坏 API digest，错误文件名、伪造校验文件和摘要错配，压缩响应、错误长度、无 `Content-Length` 的合法与超限正文、断流、下载空闲或超过总时限、错误 ELF。拒绝用例均保留旧目标并清理暂存。可执行候选夹具带启动标记，验收成功和失败两条路径均未执行候选 |
 | 原子、权限与互斥 | 两个写进程与持相同锁的旧安装器争用时只有一个写方。模拟先拿到旧元数据、再拿锁时目标 inode 已变，要求退出并复跑。分别覆盖权限不足、目录/锁/目标/备份 symlink、硬链接、非普通文件、磁盘满、写入/同步/rename 失败。提交前旧 inode 与字节相同。成功时新 inode 为 `root:root 0755`，观察者只能读到完整旧版或新版 |
 | 崩溃、恢复与服务边界 | 注入 rename 前终止及 rename 后目录 `fsync` 失败，核对状态提示、旧备份字节和恢复路径。用同锁恢复已验证备份并比对摘要。模拟运行进程持续持旧 inode，验证无子进程启动、提权、服务信号或配置数据库变更 |
