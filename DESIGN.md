@@ -300,7 +300,7 @@ GitHub Actions 构建与 GitHub Release 发布流程见 [Linux x86_64 发布](RE
 
 - 在 Mac 上运行 `./publish.sh` 即可构建当前工作树并发布 CLI。本机需要 Cargo、`x86_64-unknown-linux-musl` Rust 目标、Zig、jq 和 Rex。首次可用 `rustup target add x86_64-unknown-linux-musl` 安装 Rust 目标。脚本可从 PATH 或 Rex.app 找到 Rex，也可用 `REX_BIN` 指定路径。
 - 发布通过 Rex 的 `gcp` 主机和 `tokyo` 会话传输。服务器校验 SHA-256，在 `~/releases/aumn-agent/<SHA-256 前 16 位>/aumn-agent` 归档，通过 `sudo -n` 原子安装到 `/usr/local/bin/aumn-agent`，然后验证已安装的命令。服务启停由 systemd 单独管理。
-- `aumn-agent init` 在当前账号的 `~/.aumn/agent/` 生成私有目录。首次使用默认配置的命令也会初始化。重复执行 init 会补齐缺失的内置 Skill 和提示词，并保留已编辑的文件。
+- `aumn-agent init` 在当前账号的 `~/.aumn/agent/` 生成私有目录。首次使用默认配置启动 `serve` 也会初始化。重复执行 init 会补齐缺失的内置 Skill 和提示词，并保留已编辑的文件。
 - `agent.toml` 保存主配置，里面的相对路径以该目录为基准。`secrets.env` 由 CLI 和 systemd 服务使用同一套加载逻辑读取，已导出的环境变量优先。可在此配置 `GEMINI_API_KEY`、`TELEGRAM_BOT_TOKEN`、`AUMN_CAL_AGENT_TOKEN`、`AUMN_HUB_TOKEN` 或 MCP 需要的密钥。带字面量美元符的值请用单引号。`aumn-agent auth login` 将此账号的独立订阅凭据写入 `codex_auth.json`，旁边的锁协调跨进程刷新。
 - `data/agent.db` 保存会话、配对、待发通知、任务与调度记录。`data/hooks/` 保存探针状态。`memory/` 是记忆 Git 仓，`workspace/` 是默认工作目录，持久化任务工作树位于 `data/coder-worktrees/`。
 - `skills/<名称>/SKILL.md` 和 `prompts/` 可直接编辑。`mcp/config.toml` 的顶层包含 `enabled`、`approval_mode`、`[[servers]]` 和 `[[rules]]`，其中 stdio 的相对工作目录以 `mcp/` 为基准。该文件存在时提供完整的 MCP 设置。旧的内联 `[mcp]` 可以通过 init 导出到单独的文件。
@@ -338,6 +338,23 @@ provider = "openai"
 model = "my-model"
 api_base_url = "https://gateway.example.com/v1"
 ```
+
+### 6.1 检测与补齐运行依赖
+
+用运行 `serve` 的账号、工作目录、PATH 和 `--config` 执行。默认配置尚未初始化时，`deps` 按默认值检查。显式指定的配置必须存在。
+
+| 命令 | 行为 |
+|---|---|
+| `aumn-agent deps check` 或 `aumn-agent deps` | 只检查本地程序。按配置检查 Bash、系统沙箱、Git、内置 Hook 的 Python 3、启用的编码后端、浏览器和 stdio MCP。必需项失败时返回非零 |
+| `aumn-agent deps install --dry-run` | 显示缺失的程序、版本、目标路径和系统安装命令，不下载或安装 |
+| `aumn-agent deps install` | 为启用的后端补齐缺失的 Codex CLI、codex-acp、Agy，安装后重新检查。可重复执行 |
+| `aumn-agent deps install --system` | 额外允许安装缺失的系统包，包括适配器所需的 Node.js、解包所需的 tar 和 gzip。支持 Homebrew、apt-get、dnf、pacman 和 apk。Linux 普通账号通过 sudo 执行固定的包管理命令，非交互模式使用 sudo -n |
+
+AA 优先使用配置指定的程序。默认命令名先查 PATH 中的绝对目录，再查当前账号的 `~/.aumn/agent/deps/bin/`。安装器使用[固定版本和 SHA-256](src/doctor/deps/releases.rs)，校验、解包、试运行通过后才写入最终路径。已有文件保留。运行中的 `serve` 需重启以重新选择编码工具。
+
+- [Codex CLI](https://github.com/openai/codex) 和 [Agy](https://antigravity.google/docs/cli/getting-started/) 支持 macOS 和 Linux 的 x86_64、arm64。安装后的 Agy 首次登录可用 `~/.aumn/agent/deps/bin/agy acp --login`。
+- [codex-acp](https://github.com/agentclientprotocol/codex-acp) 使用独立的 JS 文件和服务账号 PATH 中的 Node.js。缺失时 `deps check` 提示回退到 `codex exec`。若请求安装后仍缺失，`deps install` 返回非零。设 `codex_acp_bin = ""` 可明确只用 exec 并跳过安装。
+- 自定义命令、[ego-browser](https://lite.ego.app/download) 和 stdio MCP 只做检查。请自行完成应用设置与登录。检查时不会启动 MCP 服务、请求模型或访问 Hub、Cal。完整的沙箱、凭据和服务探测仍使用 `aumn-agent doctor`。
 
 ## 7. 主 Agent 定时核查
 

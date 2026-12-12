@@ -10,9 +10,7 @@ use tokio::process::Command;
 
 use crate::cal_client::CalClient;
 use crate::config::{AcpCoderBackend, AgentConfig, MainMode, McpTransport, ModelRouteConfig};
-use crate::hooks::{
-    BUILTIN_HOOK_PATH, SERVICE_HOOK_NAMES, SERVICE_HOOK_RECOVERY, hook_schedule_disabled,
-};
+use crate::hooks::{SERVICE_HOOK_NAMES, SERVICE_HOOK_RECOVERY, hook_schedule_disabled};
 use crate::inbox_client::InboxClient;
 use crate::mcp::expand_env;
 use crate::service_probe::{Failure, ProbeError, ProbeResult, Transport};
@@ -22,6 +20,8 @@ use crate::subagents::providers::{
     ModelRegistry, ProviderKind, classify_provider, valid_model_alias,
 };
 use crate::tools::workspace::WorkspacePolicy;
+
+pub mod deps;
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -150,7 +150,7 @@ async fn run_checks(
 
     let hooks = read_service_hook_statuses(&cfg.db_path);
     if !services_only {
-        check_runtime(&mut report, &cfg, path.as_deref(), hooks.as_deref().ok()).await;
+        check_runtime(&mut report, &cfg, hooks.as_deref().ok()).await;
     }
     check_services(&mut report, &cfg).await;
     check_service_hooks(&mut report, &cfg, hooks.as_deref());
@@ -160,7 +160,6 @@ async fn run_checks(
 async fn check_runtime(
     report: &mut Report,
     cfg: &AgentConfig,
-    path: Option<&OsStr>,
     hooks: Option<&[ServiceHookStatus]>,
 ) {
     report.check(
@@ -219,11 +218,10 @@ async fn check_runtime(
             .and_then(|dir| writable_dir(dir, false)),
         "检查 workspace.allowed_roots，或运行 aumn-agent init",
     );
-    check_shell(report, cfg, &policy, cwd.ok().as_deref()).await;
-    check_builtin_python(report, cfg, hooks).await;
-    check_coder(report, cfg).await;
-    check_mcp(report, cfg, path);
-    check_browser(report, cfg, path);
+    let plan = deps::inspect(report, cfg, hooks).await;
+    plan.hint();
+    check_shell(report, cfg, &policy, cwd.ok().as_deref(), plan.bash_ready).await;
+    check_coder_workspace(report, cfg).await;
     check_credentials(report, cfg);
     let models = ModelRegistry::new(cfg.clone());
     let worker_kind = classify_provider(&cfg.models.worker.provider);
@@ -314,19 +312,8 @@ async fn check_shell(
     cfg: &AgentConfig,
     policy: &WorkspacePolicy,
     cwd: Option<&Path>,
+    ready: bool,
 ) {
-    let bash = run_command(
-        Command::new("bash")
-            .args(["--noprofile", "--norc", "-c", "true"])
-            .env_remove("BASH_ENV"),
-    )
-    .await;
-    let ready = bash.is_ok();
-    report.check(
-        "bash（shell 和 Hook）",
-        bash,
-        "安装 bash 并加入服务账号的 PATH",
-    );
     let label = if cfg!(target_os = "linux") {
         "bwrap（Shell 沙箱）"
     } else {
@@ -374,56 +361,8 @@ async fn check_shell(
     }
 }
 
-async fn check_builtin_python(
-    report: &mut Report,
-    cfg: &AgentConfig,
-    hooks: Option<&[ServiceHookStatus]>,
-) {
-    let label = "python3（内置 Hook 探针）";
-    if !cfg.hooks.enabled || (!cfg.patrol.enabled && !cfg.scheduler.enabled) {
-        report.skip(label, "未启用内置 Hook 探针");
-        return;
-    }
-    let Some(hooks) = hooks else {
-        report.skip(label, "无法读取内置 Hook 状态");
-        return;
-    };
-    let needed = SERVICE_HOOK_NAMES.into_iter().any(|name| {
-        hook_schedule_disabled(cfg, name).is_none()
-            && hooks
-                .iter()
-                .find(|hook| hook.name == name)
-                .map_or(cfg.hooks.seed_builtins, |hook| {
-                    hook.recognized && hook.enabled && !hook.circuit_open
-                })
-    });
-    if !needed {
-        report.skip(label, "未启用内置 Hook 探针");
-        return;
-    }
-    let result = run_command(
-        Command::new("python3")
-            .env_clear()
-            .env("PATH", BUILTIN_HOOK_PATH)
-            .args([
-                "-IS",
-                "-c",
-                "import http.client, json, socket, urllib.parse",
-            ]),
-    )
-    .await;
-    report.check(label, result, "检查 Hook 配置并在系统路径中安装 Python 3");
-}
-
-async fn check_coder(report: &mut Report, cfg: &AgentConfig) {
+async fn check_coder_workspace(report: &mut Report, cfg: &AgentConfig) {
     let coder = &cfg.models.acp_coder;
-    report.check(
-        "编码子代理配置",
-        coder
-            .validate_backend()
-            .map(|()| coder.sandbox_mode.as_str()),
-        "检查 models.acp_coder 下的后端、权限模式和模型配置",
-    );
     let runner = AcpCoderRunner::with_protected_paths(
         coder.clone(),
         cfg.memory.repo_path.clone(),
@@ -457,53 +396,6 @@ async fn check_coder(report: &mut Report, cfg: &AgentConfig) {
         workspace,
         "检查 models.acp_coder.default_workspace、allowed_roots 和目录权限",
     );
-
-    if cfg.memory.enabled
-        || coder.use_worktree
-        || coder
-            .default_workspace
-            .canonicalize()
-            .is_ok_and(|dir| dir.ancestors().any(|dir| dir.join(".git").exists()))
-    {
-        report.check(
-            "Git（记忆或编码工作树）",
-            run_command(Command::new("git").arg("--version")).await,
-            "安装 git 并加入服务账号的 PATH",
-        );
-    } else {
-        report.skip("Git", "当前配置未使用记忆 Git 或编码工作树");
-    }
-    if coder.enabled_backends().contains(&AcpCoderBackend::Codex) {
-        report.check(
-            "Codex CLI（编码子代理）",
-            run_command(Command::new(&coder.codex_bin).arg("--version")).await,
-            "检查 models.acp_coder.codex_bin 与 PATH",
-        );
-        if let Some(adapter) = coder.codex_adapter() {
-            report.check(
-                "Codex ACP 适配器",
-                run_command(Command::new(&adapter).arg("--version")).await,
-                "检查 models.acp_coder.codex_acp_bin 和 PATH，或留空使用 codex exec",
-            );
-        } else {
-            report.skip("Codex ACP 适配器", "未启用或未安装，将使用 codex exec");
-        }
-    } else {
-        report.skip("Codex CLI", "当前使用 Antigravity");
-    }
-    if coder.enabled_backends().contains(&AcpCoderBackend::Agy) {
-        report.check(
-            "Antigravity ACP（编码子代理）",
-            run_command(Command::new(&coder.agy_bin).args(["acp", "--help"])).await,
-            "安装支持 ACP 的 agy，或设置 models.acp_coder.agy_bin",
-        );
-        report.skip(
-            "Antigravity 登录状态",
-            "由 agy 管理。首次使用请以服务账号运行 agy acp --login",
-        );
-    } else {
-        report.skip("Antigravity ACP", "当前使用 Codex");
-    }
 }
 
 async fn run_command(cmd: &mut Command) -> Result<&'static str> {
@@ -614,7 +506,7 @@ fn check_browser(report: &mut Report, cfg: &AgentConfig, path: Option<&OsStr>) {
     report.check(
         label,
         ready,
-        "检查 browser.ego_browser_bin（或 AUMN_BROWSER_BIN / EGO_BROWSER_BIN）与 PATH",
+        "安装 https://lite.ego.app/download 并完成首次设置，或检查 browser.ego_browser_bin、AUMN_BROWSER_BIN 与 PATH",
     );
 }
 

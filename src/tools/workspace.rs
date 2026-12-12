@@ -701,6 +701,13 @@ impl Tool for ShellTool {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn bubblewrap_path() -> Option<&'static str> {
+    ["/usr/bin/bwrap", "/bin/bwrap", "/usr/local/bin/bwrap"]
+        .into_iter()
+        .find(|path| Path::new(path).is_file())
+}
+
 fn build_sandboxed_bash_command(
     policy: &WorkspacePolicy,
     bash_args: &[&OsStr],
@@ -716,12 +723,9 @@ fn build_sandboxed_bash_command(
 
     #[cfg(target_os = "linux")]
     {
-        let bwrap = ["/usr/bin/bwrap", "/bin/bwrap", "/usr/local/bin/bwrap"]
-            .into_iter()
-            .find(|path| Path::new(path).is_file())
-            .context(
-                "protecting daemon-private files in the Linux shell requires bubblewrap (bwrap)",
-            )?;
+        let bwrap = bubblewrap_path().context(
+            "protecting daemon-private files in the Linux shell requires bubblewrap (bwrap)",
+        )?;
         let mut cmd = Command::new(bwrap);
         cmd.env_remove("LD_PRELOAD")
             .env_remove("LD_LIBRARY_PATH")

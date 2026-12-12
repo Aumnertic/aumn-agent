@@ -139,6 +139,11 @@ enum Commands {
         #[arg(long)]
         services_only: bool,
     },
+    /// Check or install runtime dependencies without contacting models, Hub or Cal
+    Deps {
+        #[command(subcommand)]
+        action: Option<aumn_agent::doctor::deps::Action>,
+    },
     /// Pair a Telegram user with this agent
     Telegram {
         #[command(subcommand)]
@@ -277,7 +282,10 @@ fn main() -> Result<()> {
         println!("{}", aumn_agent::config::home::initialize()?.display());
         return Ok(());
     }
-    let checking = matches!(cli.command, Some(Commands::Doctor { .. }));
+    let checking = matches!(
+        cli.command,
+        Some(Commands::Doctor { .. } | Commands::Deps { .. })
+    );
     let mut profile_environment = None;
     if standard {
         if checking {
@@ -481,12 +489,28 @@ async fn run(
         }
         return aumn_agent::doctor::run(&config_path, profile_environment).await;
     }
+    if let Some(Commands::Deps { action }) = cli.command {
+        if let Some(result) = profile_environment {
+            result?;
+        }
+        if !config_path.try_exists()? {
+            anyhow::ensure!(
+                cli.config.is_none(),
+                "找不到指定配置 {}",
+                config_path.display()
+            );
+            println!("[INFO] 尚未初始化，按默认配置检查依赖");
+        }
+        let cfg = AgentConfig::load(Some(&config_path))?;
+        return aumn_agent::doctor::deps::run(&cfg, action.unwrap_or_default()).await;
+    }
     let cfg = AgentConfig::load(Some(&config_path))?;
 
     match cli.command.unwrap_or(Commands::Serve) {
         Commands::Init
         | Commands::Update { .. }
         | Commands::Config { .. }
+        | Commands::Deps { .. }
         | Commands::Doctor { .. } => {
             unreachable!("handled before loading the service")
         }

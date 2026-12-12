@@ -6,12 +6,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::mcp::policy::{McpApprovalMode, McpApprovalRule};
 
+mod coder_tool;
 pub mod home;
 pub mod manager;
 pub mod secrets_env;
 pub mod term;
 pub mod tui;
 pub mod wizard;
+pub(crate) use coder_tool::CoderTool;
 use home::agent_home;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -853,23 +855,6 @@ impl Default for AcpCoderConfig {
 }
 
 impl AcpCoderConfig {
-    pub(crate) fn codex_adapter(&self) -> Option<PathBuf> {
-        let name = self.codex_acp_bin.trim();
-        if name.is_empty() {
-            return None;
-        }
-        // Resolve before switching to the task's working directory. Only absence
-        // selects exec. An installed but broken adapter must surface its error.
-        if name.contains('/') {
-            let path = std::path::absolute(expand_tilde(Path::new(name))).ok()?;
-            return path.try_exists().unwrap_or(true).then_some(path);
-        }
-        std::env::split_paths(&std::env::var_os("PATH")?)
-            .filter(|dir| dir.is_absolute())
-            .map(|dir| dir.join(name))
-            .find(|path| path.try_exists().unwrap_or(true))
-    }
-
     pub fn enabled_backends(&self) -> &[AcpCoderBackend] {
         self.enabled_backends
             .as_deref()

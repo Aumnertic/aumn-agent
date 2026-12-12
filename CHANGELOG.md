@@ -5,6 +5,7 @@ All notable changes to `aumn-agent` are documented in this file.
 ## [Unreleased]
 
 ### Added
+- 新增 `aumn-agent deps check` 和 `deps install`。按已启用的功能检测依赖，支持 `--dry-run` 预览、校验后安装缺失的编码工具和安装后复查。显式添加 `--system` 可补齐系统包。
 - 编码子代理可同时启用 Codex 和 Agy，每个任务通过 `backend` 独立选择。支持交互会话、并行派单、配置面板多选和依赖预检。迁移 0019 记录任务使用的后端，旧记录保留为空。
 - 后台主动研究支持独立模型、冷却退避、每日预算、准备工作区草稿和预约复查。主动研究、跟踪复查与常规 Hook 报告经过主 Agent 选发，可延后并入简报。
 - 新增 SQLite 迁移 0017 和 0018。前者保存主动研究状态和候选报告，后者记录每次研究对应的时间线更新 ID。旧报告只保留原始计数，不推测历史更新归属。

@@ -11,7 +11,8 @@ use tracing::info;
 use super::acp;
 use super::providers::validate_auth_path_isolation;
 use crate::config::{
-    AcpCoderBackend, AcpCoderConfig, AgentConfig, MemoryConfig, WorkerModelConfig, expand_tilde,
+    AcpCoderBackend, AcpCoderConfig, AgentConfig, CoderTool, MemoryConfig, WorkerModelConfig,
+    expand_tilde,
 };
 
 /// Runs an external coding agent in a validated workspace or a managed Git worktree.
@@ -73,13 +74,19 @@ impl AcpCoderRunner {
     }
 
     pub fn with_protected_paths(
-        cfg: AcpCoderConfig,
+        mut cfg: AcpCoderConfig,
         memory_root: PathBuf,
         service_auth: PathBuf,
         db_path: PathBuf,
     ) -> Self {
+        if let Some(path) = CoderTool::Codex.resolve(&cfg) {
+            cfg.codex_bin = path.to_string_lossy().into_owned();
+        }
+        if let Some(path) = CoderTool::Agy.resolve(&cfg) {
+            cfg.agy_bin = path.to_string_lossy().into_owned();
+        }
         Self {
-            codex_adapter: cfg.codex_adapter(),
+            codex_adapter: CoderTool::CodexAcp.resolve(&cfg),
             private_paths: Vec::new(),
             cfg,
             memory_root,
@@ -326,6 +333,8 @@ impl AcpCoderRunner {
             cmd.env("CODEX_HOME", std::path::absolute(home)?)
                 .env("CODEX_PATH", &self.cfg.codex_bin)
                 .env("INITIAL_AGENT_MODE", "permission-profile:aumn_worker");
+        } else if Path::new(&self.cfg.agy_bin) == CoderTool::Agy.managed_path() {
+            cmd.env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
         }
         Ok(Some(acp::Launch {
             command: cmd,
