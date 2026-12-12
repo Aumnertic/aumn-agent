@@ -11,7 +11,7 @@ allowed_roles: [main, assistant_worker, acp_coder]
 1. **本机 / 指定主机基础体检**：
    - 资源：`df -h`、`free -m`、`uptime`
    - 单元与日志：`systemctl status <service> --no-pager`、`journalctl -u <service> -n 100 --no-pager`
-   - 若涉及东京主力服务器（`gcp`），**默认一律优先走 Rex CLI（`-S gcp`）**，保持与本地 Rex 客户端同屏可见、会话持久化；仅在 Rex 服务本身异常需底层排障，或其他常规远端 SSH alias 主机时，才使用单条非交互只读命令 `ssh -o BatchMode=yes <host> "..."`，禁止尝试未授权提权或读取密钥文件。
+   - 若涉及远端 SSH alias 主机，使用单条非交互只读命令 `ssh -o BatchMode=yes <host> "..."`，禁止尝试未授权提权或读取密钥文件。
 2. **本地 Daemon（aumn-hub / aumn-cal / aumn-agent）核查**：
    - 通过 `curl --unix-socket ...` 检查 `/healthz`，核对 `/run/aumn/` socket 是否存在与权限是否正确。
 3. **写操作护栏**：

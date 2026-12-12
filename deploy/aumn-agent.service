@@ -5,10 +5,11 @@ Wants=network-online.target aumn-hub.service aumn-cal.service
 
 [Service]
 Type=simple
-User=hznuzc
-Group=hznuzc
+# Replace <your-user> with the actual non-privileged service account before enabling.
+User=<your-user>
+Group=<your-user>
 SupplementaryGroups=aumn-hub aumn-cal
-WorkingDirectory=/home/hznuzc/.aumn/agent/workspace
+WorkingDirectory=/home/<your-user>/.aumn/agent/workspace
 UMask=0077
 ExecStart=/usr/local/bin/aumn-agent serve
 Restart=always

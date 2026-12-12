@@ -1,7 +1,7 @@
 # Aumn Agent
 
-[![CI](https://github.com/Aumnertic/aumn-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/Aumnertic/aumn-agent/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/Aumnertic/aumn-agent)](https://github.com/Aumnertic/aumn-agent/releases)
+[![CI](https://github.com/bysunlits/aumn-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/bysunlits/aumn-agent/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/bysunlits/aumn-agent)](https://github.com/bysunlits/aumn-agent/releases)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 A self-hosted personal assistant in Rust. Chat on Telegram, delegate work, and schedule follow-ups that survive a restart.
@@ -19,7 +19,7 @@ AA 是一个常驻在你自己电脑或服务器上的个人助理。你可以�
 支持 macOS 和 Linux。准备 Rust stable、Git 和 Bash。Linux 还需要可用的 Bubblewrap，Debian 或 Ubuntu 上对应的软件包为 `bubblewrap`。
 
 ```sh
-git clone https://github.com/Aumnertic/aumn-agent.git
+git clone https://github.com/bysunlits/aumn-agent.git
 cd aumn-agent
 cargo install --locked --path .
 aumn-agent init

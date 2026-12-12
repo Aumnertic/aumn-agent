@@ -9,13 +9,13 @@
 ## Phase 0：独立仓库初始化与双通道模型探针（风险前置）
 
 - [x] **0.1 初始化 `aumn-agent` 工程**
-  - 建立 `~/projects/Self/aumn-agent` Git 仓库（`edition = "2024"`），引入 `rig-core`、`rig-agent`、`tokio`、`reqwest`、`rusqlite (bundled)`、`jiff`、`tracing`。
+  - 建立 `aumn-agent` Git 仓库（`edition = "2024"`），引入 `rig-core`、`rig-agent`、`tokio`、`reqwest`、`rusqlite (bundled)`、`jiff`、`tracing`。
 - [x] **0.2 接入 Google AI Studio Gemini 主脑通道**
   - 接通 `rig-core` 内置 `gemini` Provider（`GEMINI_API_KEY`），支持自定义 `.preamble()` 与强类型 `Tool` 工具回调。
 - [x] **0.3 实现并验证 GPT 订阅 OAuth 原生 `Rig` Provider**
   - 在 `src/subagents/providers.rs` 实现 `CodexAuthManager` + `CodexOAuthMiddleware`（复用并原子刷新 `~/.codex/auth.json` 单次 `refresh_token`，走 `chatgpt.com/backend-api/codex/responses` 流式接口完成多轮工具调用与零默认提示词污染）。
 
-**验收标准**：运行 `cargo run -- probe-llm` 能分别用 Gemini（扣 GCP 赠金）和 GPT（扣 Pro 20x 订阅，0 API 账单）各跑通一次带自定义提示词与工具执行的端到端测试。
+**验收标准**：运行 `cargo run -- probe-llm` 能分别用 Gemini（API Key）和 GPT（订阅 OAuth）各跑通一次带自定义提示词与工具执行的端到端测试。
 
 ---
 
@@ -54,11 +54,11 @@
 - [x] **3.1 早晚简报与临期提醒 `Scheduler`**
   - 实现 `08:30` 早报、`21:30` 晚间日结及日程临期幂等提醒。
 - [x] **3.2 `SpecEnricher` 与 `acp_coder` 编码沙箱挂件**
-  - 按任务类型自动附加 `~/projects/Self/AUMNERTIC_STYLE.md` 等规范，通过 ACP / Codex Worktree 沙箱异步执行改代码任务并经主脑洗去 AI 腔后汇报。
-- [ ] **3.3 东京 `tokyo` 部署 `aumn-agent.service` 并巡检 72 小时**
-  - 本地已用真实 Hub、Cal 进程和临时 UDS 跑通 `doctor`。东京服务模板为 `hznuzc` 显式加载 `aumn-hub` 和 `aumn-cal` 附加组，以便访问两个服务的 Unix 套接字。
-  - 2026-12-08 东京只读预检中，`hznuzc` 加载已有的 `aumn-hub` 组后，从 `/run/aumn-hub/hubd.sock` 读取游标返回 HTTP 200。旧版 `serve` 进程仍在运行，已安装的 CLI 缺少 `doctor`，系统及用户级均尚未安装目标 unit。
-  - 上线时通过 `rex -S gcp` 更新 CLI，在服务账号及上述附加组下运行 `aumn-agent doctor`，核对 Hub 与 Cal 均显示 UDS。交接旧进程后启动 `aumn-agent.service`，从新版接管时刻开始观察 72 小时的 `patrol_runs` 唤醒比和 GCP 赠金日均消耗。
+  - 按任务类型自动附加自定义风格规范文档，通过 ACP / Codex Worktree 沙箱异步执行改代码任务并经主脑洗去 AI 腔后汇报。
+- [ ] **3.3 生产服务器部署 `aumn-agent.service` 并巡检 72 小时**
+  - 本地已用真实 Hub、Cal 进程和临时 UDS 跑通 `doctor`。服务模板为运行账号显式加载 `aumn-hub` 和 `aumn-cal` 附加组，以便访问两个服务的 Unix 套接字。
+  - 上线前确认服务账号加载 `aumn-hub` 与 `aumn-cal` 附加组，验证能通过 `/run/aumn-hub/hubd.sock` 读取游标。
+  - 上线时更新 CLI，在服务账号及上述附加组下运行 `aumn-agent doctor`，核对 Hub 与 Cal 均显示 UDS。交接旧进程后启动 `aumn-agent.service`，从新版接管时刻开始观察 72 小时的 `patrol_runs` 唤醒比和日均模型消耗。
 
 ## 主 Agent 的 Full Access 与自动命令审批
 
@@ -74,7 +74,7 @@
 main_mode = "full-access"
 ```
 
-**本地访问范围**在本地开发与线上部署统一由运行服务的系统账号权限决定。`deploy/aumn-agent.service` 移除 `ProtectSystem=strict` 与 `ReadWritePaths` 挂载限制，保留非特权 `User=hznuzc` 与 `NoNewPrivileges=true`，使线上服务对系统账号可访问的所有仓库和目录同样可写。`read`、`write`、`edit` 和 `shell` 使用同一份前台访问范围，且工具描述随当前模式对齐，避免模型自我设限。工作目录只负责解析相对路径，绝对路径与 `~` 可以指向任意其他仓库；普通隐藏文件和记忆文件均允许直接访问（日常记忆归档仍走 Archivist），`read/write/edit` 保持纯免审核、零额外模型往返。**唯一硬性排除的是守护进程自身的敏感与运行时控制文件**（`agent.toml`、`secrets.env`、`mcp/config.toml`、`codex_auth.json` 与交互式 `~/.codex/auth.json`、`agent.db` 及其附属文件、热加载的 `prompts/`），在工具层硬拦截并在审查规则中列为禁区。子进程继续清理敏感环境变量，并限制运行时间和输出量。[当前工作区策略](src/tools/workspace.rs) · [服务账号配置](deploy/aumn-agent.service)
+**本地访问范围**在本地开发与线上部署统一由运行服务的系统账号权限决定。`deploy/aumn-agent.service` 移除 `ProtectSystem=strict` 与 `ReadWritePaths` 挂载限制，保留非特权服务账号与 `NoNewPrivileges=true`，使线上服务对系统账号可访问的所有仓库和目录同样可写。`read`、`write`、`edit` 和 `shell` 使用同一份前台访问范围，且工具描述随当前模式对齐，避免模型自我设限。工作目录只负责解析相对路径，绝对路径与 `~` 可以指向任意其他仓库；普通隐藏文件和记忆文件均允许直接访问（日常记忆归档仍走 Archivist），`read/write/edit` 保持纯免审核、零额外模型往返。**唯一硬性排除的是守护进程自身的敏感与运行时控制文件**（`agent.toml`、`secrets.env`、`mcp/config.toml`、`codex_auth.json` 与交互式 `~/.codex/auth.json`、`agent.db` 及其附属文件、热加载的 `prompts/`），在工具层硬拦截并在审查规则中列为禁区。子进程继续清理敏感环境变量，并限制运行时间和输出量。[当前工作区策略](src/tools/workspace.rs) · [服务账号配置](deploy/aumn-agent.service)
 
 **命令审批**决定本轮用户授权是否涵盖即将执行的进程或自动化脚本。Codex CLI 0.174.0 自带的 Full Access 预设组合了 `PermissionProfile::Disabled` 和 `AskForApproval::Never`。本项目采用同样的本地访问范围，并为前台命令启用独立自动审查。两项职责在代码里分开，对用户只暴露上面这一个设置。[Codex 预设源码](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/utils/approval-presets/src/lib.rs#L50-L59) · [Codex 自动审批说明](https://learn.chatgpt.com/docs/sandboxing/auto-review)
 
