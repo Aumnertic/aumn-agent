@@ -2,7 +2,9 @@
 name = "aumn-agent"
 version = "0.4.1"
 edition = "2024"
-description = "Personal asynchronous assistant daemon for aumn-hub"
+description = "Self-hosted personal assistant with Telegram, background tasks and persistent scheduling"
+repository = "https://github.com/Aumnertic/aumn-agent"
+readme = "README.md"
 license = "MIT"
 
 [dependencies]

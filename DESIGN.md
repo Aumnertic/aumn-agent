@@ -313,6 +313,11 @@ CREATE TABLE outbound_deliveries (
 
 ---
 
+### 新安装与兼容行为
+
+- 普通用户从[快速开始](README.md)初始化。首次生成标准档案时使用 `AgentConfig::standalone()`，前台为 `workspace-write`，后台和巡检的 `provider = "main"` 沿用默认主模型。晨晚简报和主动研究默认关闭。
+- `hub.enabled`、`cal.enabled` 和 `models.acp_coder.enabled` 可单独设置。关闭日历会停止提醒和日历同步，SQLite 定时任务仍可运行。已有档案和显式 TOML 缺少这些键时沿用旧版开启行为。下述部署使用带有外部服务的配置。
+
 ## 6. 东京 `tokyo` 独立部署约定
 
 GitHub Actions 构建与 GitHub Release 发布流程见 [Linux x86_64 发布](RELEASE.md)。
@@ -430,6 +435,6 @@ prompt = "核查今天已确认的日程，简要汇报时间安排和冲突。"
 - **跨通道 `---` 多气泡回复**：主 Agent 不暴露通道耦合的发消息工具（保持全通道统一的工具 Schema 前缀），而是在出箱与通道层通过 `split_reply_messages` 将 CommonMark 围栏代码块（```` ``` ```` / `~~~`）与缩进代码块之外**独立成行的 `---`** 解析为多条顺序气泡（单轮最多 5 条，超出自动合并至末条），经 `Channel::send_outbox_texts` 与 `mark_outbox_text_part` 持久化游标支持逐段断点续发与单段超长自动分块。
 - **交互式配置中心（`aumn-agent config`）**：
   - `aumn-agent config`（默认无子命令）启动基于原生 `termios` 的 10 大分类方向键交互面板（支持 `/` 中英文及键名实时检索、枚举单选、列表编辑、密钥隐藏输入与脱敏变更预览）；
-  - `aumn-agent config wizard` 提供 6 步核心配置快速引导向导；
+  - `aumn-agent config wizard` 提供快捷和逐项两种设置方式，预览页可按 `t` 试连当前主模型和 Telegram，按 Enter 才写入设置；
   - `aumn-agent config show`（别名 `list`）、`get`、`set`（支持 `--stdin` 与 `--prompt` 隐藏输入）、`unset`（别名 `reset`）与 `migrate` 支持命令行及脚本管理；
   - 标准 Profile 模式下自动将普通配置、`0600 secrets.env` 凭据与 `0600 mcp/config.toml` 无损分流落盘（保留 TOML 与 `.env` 原有注释，乐观并发防覆盖，保存前执行全量 Schema / 时区 / Cron / URL / Auth 隔离校验），显式 `--config` 则严格保持与 `~/.aumn/agent` 隔离。
