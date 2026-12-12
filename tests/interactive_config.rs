@@ -647,6 +647,7 @@ fn scripted_wizard_session_produces_valid_config_and_never_leaks_secrets() -> Re
     let hub_secret = "hub-wizard-secret-token";
     let cal_secret = "cal-wizard-secret-token";
 
+    term.push_key(KeyEvent::Enter); // Full setup for legacy configs
     // Step 1.1: Timezone — test invalid timezone rejection first, then valid "Asia/Shanghai"!
     term.push_key(KeyEvent::Ctrl('u'));
     term.type_str("Invalid/Zone");
@@ -701,16 +702,19 @@ fn scripted_wizard_session_produces_valid_config_and_never_leaks_secrets() -> Re
     // Step 4.2: OneBot enable -> default false -> Enter
     term.push_key(KeyEvent::Enter);
 
+    term.push_key(KeyEvent::Enter); // Hub enabled
     // Step 5.1: Hub URL -> Enter
     term.push_key(KeyEvent::Enter);
     // Step 5.2: Hub Token -> masked
     term.type_str(hub_secret);
     term.push_key(KeyEvent::Enter);
+    term.push_key(KeyEvent::Enter); // Cal enabled
     // Step 5.3: Cal URL -> Enter
     term.push_key(KeyEvent::Enter);
     // Step 5.4: Cal Token -> masked
     term.type_str(cal_secret);
     term.push_key(KeyEvent::Enter);
+    term.push_key(KeyEvent::Enter); // Coder enabled
     // Step 5.5: Tavily enable -> set false (Down, Enter)
     term.push_keys([KeyEvent::Down, KeyEvent::Enter]);
     // Step 5.6: Browser enable -> keep false -> Enter
@@ -1593,6 +1597,7 @@ QUOTED_COMMENT=\"val1\"#tight_comment
 
         // Now run Wizard on 28x9 terminal switching `models.main.provider` from `deepseek` back to `gemini`:
         let mut wiz_term = ScriptedTermBackend::new(28, 9);
+        wiz_term.push_key(KeyEvent::Enter); // Full setup
         // 1.1 timezone, 1.2 owner, 1.3 mention_keywords (contains `"hello, world"`!)
         wiz_term.push_keys([KeyEvent::Enter, KeyEvent::Enter, KeyEvent::Enter]);
         // 2.1 main provider: currently `deepseek` (idx 2) -> Up twice selects `gemini` (idx 0), Enter!
@@ -1610,6 +1615,7 @@ QUOTED_COMMENT=\"val1\"#tight_comment
         ]);
         // 4.2 onebot (false -> Enter)
         wiz_term.push_key(KeyEvent::Enter);
+        wiz_term.push_keys([KeyEvent::Enter, KeyEvent::Enter, KeyEvent::Enter]); // Hub, Cal, coder switches
         // 5.1 hub url -> Enter, 5.2 hub token -> Enter, 5.3 cal url -> Enter, 5.4 cal token -> Enter
         wiz_term.push_keys([
             KeyEvent::Enter,
@@ -1721,5 +1727,90 @@ fn acp_backend_multiselect_roundtrips_and_preserves_the_legacy_default() -> Resu
     }
     run_ok(&mut cli(&["unset", key]))?;
     assert_eq!(run_ok(&mut cli(&["get", key]))?.trim(), r#"["codex"]"#);
+    Ok(())
+}
+
+#[test]
+fn quick_setup_uses_one_model_preserves_advanced_settings_and_masks_secrets() -> Result<()> {
+    let dir = TempDir::new()?;
+    let path = dir.path().join("agent.toml");
+    let mut cfg = AgentConfig::standalone();
+    cfg.identity.owner_name = "Casey".to_owned();
+    cfg.channels.telegram.allowed_user_ids = vec![123];
+    cfg.hub.http_base_url = "https://hub.example.org".into();
+    cfg.models.main_fallback = Some(AgentConfig::default().models.main);
+    fs::write(&path, toml::to_string_pretty(&cfg)?)?;
+    let mut ws = ConfigWorkspace::open_with_process_env(&path, BTreeMap::new())?;
+    let mut term = ScriptedTermBackend::new(80, 18);
+    // Shortcut, timezone, owner, OpenAI-compatible provider, model, endpoint.
+    term.push_keys([KeyEvent::Enter, KeyEvent::Enter, KeyEvent::Enter]);
+    term.push_keys([
+        KeyEvent::Down,
+        KeyEvent::Down,
+        KeyEvent::Down,
+        KeyEvent::Enter,
+    ]);
+    term.push_key(KeyEvent::Ctrl('u'));
+    term.type_str("local-model");
+    term.push_key(KeyEvent::Enter);
+    term.type_str("http://127.0.0.1:8080/v1");
+    term.push_key(KeyEvent::Enter);
+    term.type_str("wizard-test-model-key");
+    term.push_key(KeyEvent::Enter);
+    term.type_str("wizard-test-bot-key");
+    term.push_keys([KeyEvent::Enter, KeyEvent::Enter]);
+    assert_eq!(run_wizard(&mut ws, &mut term)?, WizardOutcome::Saved);
+    let frames = term.plain_frames().join("\n");
+    assert!(frames.contains("快捷设置") && frames.contains("脱敏变更预览"));
+    for hidden in [
+        "wizard-test-model-key",
+        "wizard-test-bot-key",
+        "aumn-hub 收件箱 HTTP 地址",
+    ] {
+        assert!(!frames.contains(hidden));
+    }
+    let saved: AgentConfig = toml::from_str(&fs::read_to_string(&path)?)?;
+    assert_eq!(saved.models.main.provider, "openai");
+    assert_eq!(saved.models.main.api_base_url, "http://127.0.0.1:8080/v1");
+    assert_eq!(saved.models.main.model, "local-model");
+    assert_eq!(
+        saved.models.main.api_key.as_deref(),
+        Some("wizard-test-model-key")
+    );
+    assert_eq!(
+        saved.channels.telegram.bot_token.as_deref(),
+        Some("wizard-test-bot-key")
+    );
+    assert_eq!(saved.channels.telegram.allowed_user_ids, vec![123]);
+    assert_eq!(saved.hub.http_base_url, cfg.hub.http_base_url);
+    assert!(saved.models.main_fallback.is_some());
+    assert!(!saved.hub.enabled && !saved.cal.enabled && !saved.models.acp_coder.enabled);
+    let before = fs::read(&path)?;
+    let mut rerun = ScriptedTermBackend::new(34, 10);
+    rerun.push_keys([KeyEvent::Enter, KeyEvent::Enter, KeyEvent::Esc]);
+    assert_eq!(run_wizard(&mut ws, &mut rerun)?, WizardOutcome::Cancelled);
+    assert_eq!(before, fs::read(&path)?);
+    Ok(())
+}
+
+#[test]
+fn standalone_switches_are_independent_and_old_profiles_keep_their_defaults() -> Result<()> {
+    let dir = TempDir::new()?;
+    let path = dir.path().join("agent.toml");
+    fs::write(&path, "[scheduler]\nschedule_tool = false\n")?;
+    let mut ws = ConfigWorkspace::open_with_process_env(&path, BTreeMap::new())?;
+    let cfg = ws.effective_config()?;
+    assert!(cfg.hub.enabled && cfg.cal.enabled && cfg.models.acp_coder.enabled);
+    assert_eq!(cfg.models.worker.provider, "codex_oauth");
+    for key in ["hub.enabled", "models.acp_coder.enabled"] {
+        ws.set_key(key, "false")?;
+    }
+    ws.set_key("models.worker.provider", "main")?;
+    ws.set_key("models.patrol.provider", "main")?;
+    ws.save()?;
+    let cfg = AgentConfig::load(Some(&path))?;
+    assert!(!cfg.hub.enabled && cfg.cal.enabled && !cfg.models.acp_coder.enabled);
+    assert!(!cfg.scheduler.cron_tool);
+    assert_eq!(cfg.models.worker.provider, "main");
     Ok(())
 }

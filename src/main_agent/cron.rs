@@ -5,7 +5,6 @@ use crate::config::CronTaskConfig;
 use crate::mailbox::wrap_untrusted_background_data;
 use crate::scheduler::cron::CronOccurrence;
 use crate::store::{NewWakeupEvent, ScheduledCronTaskRecord};
-use crate::tools::{CalendarQueryTool, InboxContextTool, InboxSearchTool};
 
 use super::{MainAgent, StoredChatReply};
 
@@ -170,17 +169,14 @@ impl MainAgent {
             let current_time = Timestamp::now().to_zoned(timezone);
             let mut builder = self
                 .background_agent_builder("aumn-main-cron", "cron.md")?
-                .default_max_turns(MAX_TURNS)
-                .tool(InboxSearchTool {
-                    inbox: self.inbox.clone(),
-                })
-                .tool(InboxContextTool {
-                    inbox: self.inbox.clone(),
-                })
-                .tool(CalendarQueryTool {
-                    cal: self.cal.clone(),
-                    timezone: tz_name.to_owned(),
-                });
+                .default_max_turns(MAX_TURNS);
+            builder = crate::tools::with_service_queries(
+                builder,
+                &self.cfg,
+                &self.inbox,
+                &self.cal,
+                tz_name,
+            );
             if let Some(item_id) = tracked_item_id
                 && let Some((item, updates)) =
                     self.store.get_tracked_item_with_timeline(item_id, 5)?

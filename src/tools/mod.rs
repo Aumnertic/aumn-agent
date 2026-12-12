@@ -118,6 +118,33 @@ pub fn format_ms_in_tz(epoch_ms: i64, tz_name: &str) -> String {
 }
 
 // ============================================================================
+// Workers share the same read-only service tools. A disabled integration
+// must not appear in schemas even when a worker was queued before a restart.
+pub(crate) fn with_service_queries(
+    mut builder: rig_agent::AgentBuilder,
+    cfg: &crate::config::AgentConfig,
+    inbox: &InboxClient,
+    cal: &CalClient,
+    timezone: &str,
+) -> rig_agent::AgentBuilder {
+    if cfg.hub.enabled {
+        builder = builder
+            .tool(InboxSearchTool {
+                inbox: inbox.clone(),
+            })
+            .tool(InboxContextTool {
+                inbox: inbox.clone(),
+            });
+    }
+    if cfg.cal.enabled {
+        builder = builder.tool(CalendarQueryTool {
+            cal: cal.clone(),
+            timezone: timezone.to_owned(),
+        });
+    }
+    builder
+}
+
 // PART 1: MAIN AGENT INSTANT TOOLS (<10ms, ONLY BOUND ON AUTHENTICATED USER TURNS)
 // ============================================================================
 
@@ -164,6 +191,9 @@ impl Tool for DispatchSubagentTool {
 
     fn description(&self) -> String {
         let cfg = self.runtime.coder_config();
+        if !cfg.enabled {
+            return "Dispatch an assistant_worker for a multi-step task. Set interactive to keep a session open for follow-up input with manage_subagents.".into();
+        }
         let enabled = cfg
             .enabled_backends()
             .iter()
@@ -181,6 +211,18 @@ impl Tool for DispatchSubagentTool {
 
     fn parameters(&self) -> serde_json::Value {
         let mut schema = args_schema::<Self::Args>();
+        if !self.runtime.coder_config().enabled {
+            let properties = schema["properties"]
+                .as_object_mut()
+                .expect("dispatch argument schema");
+            properties.remove("backend");
+            properties.remove("repo_path");
+            properties.insert(
+                "role".into(),
+                serde_json::json!({"type":"string","enum":["assistant_worker"]}),
+            );
+            return schema;
+        }
         schema["properties"]["backend"] = serde_json::json!({
             "type": "string",
             "enum": self.runtime.coder_config().enabled_backends(),

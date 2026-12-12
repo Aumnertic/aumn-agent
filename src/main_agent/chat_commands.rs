@@ -85,6 +85,9 @@ impl MainAgent {
             },
             ("tasks", "") => Ok((format_tasks(&self.chat_tasks(chat_id, TASK_LIMIT)?, &self.cfg.timezone)?, None)),
             ("dnd" | "mute", _) => self.dnd_command(chat_id, spec, args),
+            ("today" | "todo", "") if !self.cfg.cal.enabled => Ok((
+                "当前未启用 aumn-cal。可以在 aumn-agent config 的「外部服务与检索浏览器」中启用日历和待办。".into(), None,
+            )),
             ("today", "") => Ok((self.today().await?, None)),
             ("todo", "") => Ok((self.todos().await?, None)),
             ("help", "") => Ok((telegram_help(), None)),

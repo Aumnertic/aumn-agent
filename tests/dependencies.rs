@@ -36,7 +36,7 @@ fn preview_uses_enabled_backends_and_does_not_initialize_a_profile() -> Result<(
     let root = dir.path();
     let (ok, out) = cli(root, &["deps", "install", "--dry-run", "--system"])?;
     assert!(
-        ok && out.contains("[INSTALL] codex ") && out.contains("[INSTALL] codex-acp "),
+        ok && out.contains("[SKIP] 编码子代理") && !out.contains("[INSTALL] codex"),
         "{out}"
     );
     assert!(!out.contains("[INSTALL] agy ") && !out.contains("[GET]"));

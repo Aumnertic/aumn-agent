@@ -138,6 +138,7 @@ struct ConversationListEnvelope {
 /// Thin pure-data client for `aumn-hub` (Unix Domain Socket first, loopback/HTTPS REST fallback).
 #[derive(Clone)]
 pub struct InboxClient {
+    enabled: bool,
     uds_path: Option<PathBuf>,
     http_base_url: String,
     token: Option<String>,
@@ -159,6 +160,7 @@ impl InboxClient {
 
     fn with_http(cfg: &HubConfig, http: reqwest::Client) -> Self {
         Self {
+            enabled: cfg.enabled,
             uds_path: cfg.uds_path.clone(),
             http_base_url: cfg.http_base_url.trim_end_matches('/').to_string(),
             token: cfg.token.clone(),
@@ -168,7 +170,9 @@ impl InboxClient {
     }
 
     pub fn validated(cfg: &HubConfig) -> Result<Self> {
-        if let Ok(url) = Url::parse(&cfg.http_base_url) {
+        if cfg.enabled
+            && let Ok(url) = Url::parse(&cfg.http_base_url)
+        {
             ensure!(
                 service_probe::allowed_http_endpoint(&url),
                 "aumn-hub HTTP URL must use loopback or HTTPS"
@@ -204,6 +208,7 @@ impl InboxClient {
         body: Option<&serde_json::Value>,
         mode: RequestMode<'_>,
     ) -> Result<Bytes> {
+        ensure!(self.enabled, "aumn-hub is disabled (hub.enabled = false)");
         let payload = match body {
             Some(v) => Bytes::from(serde_json::to_vec(v)?),
             None => Bytes::new(),

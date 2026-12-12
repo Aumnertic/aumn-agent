@@ -1756,6 +1756,20 @@ impl MainAgent {
             .cfg
             .role_prompt("assistant.md")
             .replace("calendar_quick_act", "cal");
+        let unavailable = [
+            (!self.cfg.hub.enabled).then_some("inbox"),
+            (!self.cfg.cal.enabled).then_some("cal"),
+            (!self.cfg.models.acp_coder.enabled).then_some("acp_coder"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+        if !unavailable.is_empty() {
+            preamble.push_str(&format!(
+                "\n\n本实例已关闭 {}。以实际提供的工具为准，不要尝试通过其他途径调用已关闭的服务。",
+                unavailable.join("、")
+            ));
+        }
         if let Some(context) = self.subagents.memory().main_context() {
             preamble.push_str("\n\n");
             preamble.push_str(&context);
@@ -1885,12 +1899,17 @@ impl MainAgent {
             .tool(EditTool {
                 policy: Arc::clone(&workspace),
                 store: Some(self.store.clone()),
-            })
-            .tool(CalTool(calendar.clone()))
-            .tool(InboxTool {
+            });
+        if self.cfg.cal.enabled {
+            builder = builder.tool(CalTool(calendar.clone()));
+        }
+        if self.cfg.hub.enabled {
+            builder = builder.tool(InboxTool {
                 inbox: self.inbox.clone(),
                 consumer_id: self.cfg.hub.consumer_id.clone(),
-            })
+            });
+        }
+        builder = builder
             .tool(MemoryTool {
                 memory: Arc::clone(self.subagents.memory()),
             })
@@ -1938,7 +1957,7 @@ impl MainAgent {
                 scheduler_enabled: self.cfg.scheduler.enabled,
                 static_cron_tasks: self.cfg.scheduler.cron_tasks.clone(),
                 hooks_enabled: self.cfg.hooks.enabled,
-                patrol_enabled: self.cfg.patrol.enabled,
+                patrol_enabled: self.cfg.hub.enabled && self.cfg.patrol.enabled,
                 hooks_seed_builtins: self.cfg.hooks.seed_builtins,
                 default_bind_tracking: self.cfg.research.default_bind_tracking,
             });

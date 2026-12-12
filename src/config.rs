@@ -445,6 +445,7 @@ impl Default for IdentityConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HubConfig {
+    pub enabled: bool,
     pub uds_path: Option<PathBuf>,
     pub http_base_url: String,
     pub consumer_id: String,
@@ -455,6 +456,7 @@ pub struct HubConfig {
 impl Default for HubConfig {
     fn default() -> Self {
         Self {
+            enabled: true,
             uds_path: Some(PathBuf::from("/run/aumn-hub/hubd.sock")),
             http_base_url: "http://127.0.0.1:18080".to_string(),
             consumer_id: "aumn-agent-patrol".to_string(),
@@ -467,6 +469,7 @@ impl Default for HubConfig {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CalConfig {
+    pub enabled: bool,
     pub uds_path: Option<PathBuf>,
     pub http_base_url: String,
     pub reminder_hook: Option<PathBuf>,
@@ -477,6 +480,7 @@ pub struct CalConfig {
 impl std::fmt::Debug for CalConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CalConfig")
+            .field("enabled", &self.enabled)
             .field("uds_path", &self.uds_path)
             .field("http_base_url", &self.http_base_url)
             .field("reminder_hook", &self.reminder_hook)
@@ -487,6 +491,7 @@ impl std::fmt::Debug for CalConfig {
 impl Default for CalConfig {
     fn default() -> Self {
         Self {
+            enabled: true,
             uds_path: Some("/run/aumn-cal/cald.sock".into()),
             http_base_url: "http://127.0.0.1:18082".into(),
             reminder_hook: None,
@@ -813,6 +818,7 @@ impl ResearchModelConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AcpCoderConfig {
+    pub enabled: bool,
     /// Default for a dispatch that omits `backend`.
     pub backend: AcpCoderBackend,
     /// Legacy profiles only enable the configured default.
@@ -836,6 +842,7 @@ pub struct AcpCoderConfig {
 impl Default for AcpCoderConfig {
     fn default() -> Self {
         Self {
+            enabled: true,
             backend: AcpCoderBackend::Codex,
             enabled_backends: None,
             codex_bin: "codex".to_string(),
@@ -862,6 +869,7 @@ impl AcpCoderConfig {
     }
 
     pub(crate) fn for_backend(&self, backend: AcpCoderBackend) -> Result<Self> {
+        anyhow::ensure!(self.enabled, "models.acp_coder.enabled is false");
         self.validate_backend()?;
         anyhow::ensure!(
             self.enabled_backends().contains(&backend),
@@ -1122,14 +1130,36 @@ impl Default for OneBotConfig {
 }
 
 impl AgentConfig {
+    /// Only seed new profiles with these defaults. Missing keys in existing
+    /// installations must keep their original service and model choices.
+    pub fn standalone() -> Self {
+        let mut cfg = Self::default();
+        cfg.hub.enabled = false;
+        cfg.cal.enabled = false;
+        cfg.models.acp_coder.enabled = false;
+        cfg.models.worker.provider = "main".into();
+        cfg.models.patrol.provider = "main".into();
+        cfg.workspace.main_mode = MainMode::WorkspaceWrite;
+        cfg.research.enabled = false;
+        cfg.scheduler.morning_briefing_time.clear();
+        cfg.scheduler.evening_briefing_time.clear();
+        cfg.identity.owner_name = "用户".into();
+        cfg.identity.mention_keywords.retain(|kw| kw != "@aumn");
+        cfg
+    }
+
     pub fn config_path(explicit: Option<&Path>) -> PathBuf {
         explicit.map_or_else(|| agent_home().join("agent.toml"), expand_tilde)
     }
 
     pub fn load(config_path: Option<&Path>) -> Result<Self> {
         let path = Self::config_path(config_path);
-        let mut settings = read_settings::<toml::Table>(&path)?.unwrap_or_default();
         let standard = home::is_profile_config(&path);
+        let mut settings = match read_settings::<toml::Table>(&path)? {
+            Some(settings) => settings,
+            None if standard => toml::Table::try_from(Self::standalone())?,
+            None => toml::Table::new(),
+        };
         if !standard {
             external_path_defaults(&mut settings);
         }
@@ -1654,6 +1684,9 @@ impl AgentConfig {
         if prompt.contains("{{SOUL}}") {
             prompt = prompt.replace("{{SOUL}}", read("SOUL.md").trim());
         }
+        // Keep existing customized prompts intact. Expand the bundled identity
+        // slot after the shared voice has been inserted.
+        prompt = prompt.replace("{{OWNER}}", &self.identity.owner_name);
         if filename == "assistant.md" {
             let conventions = self.read_prompt("AGENTS.md", "");
             if !conventions.is_empty() {

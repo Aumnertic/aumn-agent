@@ -50,7 +50,7 @@ mod update {
 #[command(
     name = "aumn-agent",
     version,
-    about = "Personal asynchronous assistant daemon powered by Rig (AI Studio Gemini + Codex Subscription OAuth)"
+    about = "Self-hosted personal assistant with Telegram, background tasks and persistent scheduling"
 )]
 struct Cli {
     /// Path to agent.toml (default: ~/.aumn/agent/agent.toml)
@@ -120,7 +120,7 @@ enum MemorySubcommands {
 enum Commands {
     /// Initialize ~/.aumn/agent with private settings, bundled skills and prompts
     Init,
-    /// Update the installed executable from the stable GitHub Release channel
+    /// Check or install a public GitHub release (optional AUMN_AGENT_UPDATE_TOKEN)
     Update {
         /// Report whether a newer release is available
         #[arg(long)]
@@ -303,12 +303,12 @@ fn main() -> Result<()> {
 }
 
 fn handle_config_command(config_path: &std::path::Path, action: Option<ConfigCommand>) -> Result<()> {
-    use std::io::Read;
     use aumn_agent::config::manager::ConfigWorkspace;
     use aumn_agent::config::secrets_env::MASKED_SECRET;
     use aumn_agent::config::term::{RawTtyBackend, is_interactive_tty, read_hidden_prompt};
     use aumn_agent::config::tui::{TuiOutcome, run_tui};
-    use aumn_agent::config::wizard::{WizardOutcome, run_wizard};
+    use aumn_agent::config::wizard::{WizardOutcome, run_wizard, setup_hints};
+    use std::io::Read;
 
     match action {
         Some(ConfigCommand::Migrate) => {
@@ -349,7 +349,17 @@ fn handle_config_command(config_path: &std::path::Path, action: Option<ConfigCom
             drop(term);
             match outcome {
                 WizardOutcome::Saved => {
-                    println!("✓ 快速配置向导已完成并保存 ({})", ws.agent_toml_path().display());
+                    println!("✓ 配置已保存 ({})", ws.agent_toml_path().display());
+                    if let Ok(cfg) = ws.effective_config() {
+                        for hint in setup_hints(&ws, &cfg) {
+                            println!("{hint}");
+                        }
+                    }
+                    if ws.is_profile_mode() {
+                        println!(
+                            "运行 aumn-agent deps check 检查依赖，运行 aumn-agent serve 启动。已有服务需重启。"
+                        );
+                    }
                 }
                 WizardOutcome::Cancelled => {
                     println!("已取消快速配置向导（未修改磁盘文件）");
@@ -608,10 +618,13 @@ async fn run(
             rewind,
             deliver,
         } => {
+            anyhow::ensure!(cfg.hub.enabled, "replay requires hub.enabled = true");
             let store = Store::open(&cfg.db_path)?;
             let inbox = InboxClient::validated(&cfg.hub)?;
             let cal = CalClient::new(&cfg.cal)?;
-            store.attach_cal_client(cal.clone());
+            if cfg.cal.enabled {
+                store.attach_cal_client(cal.clone());
+            }
             let models = ModelRegistry::new(cfg.clone());
             let (mailbox_tx, mut mailbox_rx) = MainMailbox::channel(16);
             let patrol = PatrolEngine::new(
@@ -667,7 +680,9 @@ async fn run(
         Commands::Briefing { kind, dry_run } => {
             let store = Store::open(&cfg.db_path)?;
             let cal = CalClient::new(&cfg.cal)?;
-            store.attach_cal_client(cal.clone());
+            if cfg.cal.enabled {
+                store.attach_cal_client(cal.clone());
+            }
             let models = ModelRegistry::new(cfg.clone());
             let (mailbox_tx, _mailbox_rx) = MainMailbox::channel(8);
             let sched = Scheduler::new(cfg, store, cal, models, mailbox_tx);
@@ -783,7 +798,9 @@ async fn run_daemon(cfg: AgentConfig, config_path: PathBuf) -> Result<()> {
     }
     let inbox = InboxClient::validated(&cfg.hub)?;
     let cal = CalClient::new(&cfg.cal)?;
-    store.attach_cal_client(cal.clone());
+    if cfg.cal.enabled {
+        store.attach_cal_client(cal.clone());
+    }
     let models = ModelRegistry::new(cfg.clone());
     let (mailbox_tx, mailbox_rx) = MainMailbox::channel(256);
 
@@ -898,9 +915,18 @@ async fn run_daemon(cfg: AgentConfig, config_path: PathBuf) -> Result<()> {
         });
     }
 
-    // 4. Signal handler for clean systemd / Ctrl-C shutdown
+    // Register before advertising readiness so an immediate service stop
+    // enters the same drain path as an interactive Ctrl+C.
+    #[cfg(unix)]
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let sd_sig = shutdown.clone();
     tokio::spawn(async move {
+        #[cfg(unix)]
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {},
+            _ = term.recv() => {},
+        }
+        #[cfg(not(unix))]
         let _ = tokio::signal::ctrl_c().await;
         info!("received shutdown signal; stopping aumn-agent loops...");
         sd_sig.cancel();

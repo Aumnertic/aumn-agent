@@ -35,7 +35,7 @@ const CHECKSUM_SIZE: u64 = (64 + 2 + BINARY_NAME.len() + 1) as u64;
 
 pub(super) struct GitHub {
     client: Client,
-    authorization: HeaderValue,
+    authorization: Option<HeaderValue>,
     deadline: Instant,
     json_timeout: Duration,
     #[cfg(test)]
@@ -72,8 +72,7 @@ struct ReleaseMetadata {
 
 impl GitHub {
     pub(super) fn new() -> Result<Self> {
-        let token = std::env::var(TOKEN_ENV).map_err(token_env_error)?;
-        let authorization = authorization(&token)?;
+        let authorization = optional_authorization(std::env::var(TOKEN_ENV))?;
         let client = client_builder(Duration::from_secs(10))?
             .https_only(true)
             .build()
@@ -89,6 +88,12 @@ impl GitHub {
     }
 
     #[cfg(test)]
+    pub(super) fn without_authorization(mut self) -> Self {
+        self.authorization = None;
+        self
+    }
+
+    #[cfg(test)]
     pub(super) fn test_client(
         origin: Url,
         read: Duration,
@@ -97,7 +102,7 @@ impl GitHub {
     ) -> Self {
         Self {
             client: client_builder(read).unwrap().build().unwrap(),
-            authorization: authorization("fixture-token").unwrap(),
+            authorization: Some(authorization("fixture-token").unwrap()),
             deadline: Instant::now() + total,
             json_timeout: json,
             test_origin: Some(origin),
@@ -196,8 +201,10 @@ impl GitHub {
         if let Some(accept) = api_accept {
             request = request
                 .header("X-GitHub-Api-Version", API_VERSION)
-                .header(ACCEPT, accept)
-                .header(AUTHORIZATION, self.authorization.clone());
+                .header(ACCEPT, accept);
+            if let Some(auth) = &self.authorization {
+                request = request.header(AUTHORIZATION, auth.clone());
+            }
         }
         request.send().await.map_err(transport_error)
     }
@@ -282,10 +289,11 @@ fn client_builder(read_timeout: Duration) -> Result<reqwest::ClientBuilder> {
         .read_timeout(read_timeout))
 }
 
-fn token_env_error(error: VarError) -> anyhow::Error {
-    match error {
-        VarError::NotPresent => anyhow!("set {TOKEN_ENV} in the environment"),
-        VarError::NotUnicode(_) => anyhow!("invalid {TOKEN_ENV}"),
+fn optional_authorization(token: Result<String, VarError>) -> Result<Option<HeaderValue>> {
+    match token {
+        Ok(value) => authorization(&value).map(Some),
+        Err(VarError::NotPresent) => Ok(None),
+        Err(VarError::NotUnicode(_)) => bail!("invalid {TOKEN_ENV}"),
     }
 }
 
@@ -421,18 +429,25 @@ mod tests {
 
     use tokio::time::{Instant, sleep_until};
 
-    use super::{TOKEN_ENV, token_env_error, within};
+    use super::{TOKEN_ENV, optional_authorization, within};
 
     #[test]
-    fn distinguishes_missing_and_non_unicode_token_errors() {
-        let missing = token_env_error(VarError::NotPresent);
-        assert_eq!(
-            format!("{missing:#}"),
-            format!("set {TOKEN_ENV} in the environment")
+    fn public_by_default_and_rejects_invalid_explicit_tokens() {
+        assert!(
+            optional_authorization(Err(VarError::NotPresent))
+                .unwrap()
+                .is_none()
+        );
+        assert!(optional_authorization(Ok(String::new())).is_err());
+        assert!(
+            optional_authorization(Ok("fixture-token".into()))
+                .unwrap()
+                .unwrap()
+                .is_sensitive()
         );
 
         let token = OsString::from_vec(b"fixture-invalid\xffvalue".to_vec());
-        let non_unicode = token_env_error(VarError::NotUnicode(token));
+        let non_unicode = optional_authorization(Err(VarError::NotUnicode(token))).unwrap_err();
         assert_eq!(format!("{non_unicode:#}"), format!("invalid {TOKEN_ENV}"));
     }
 

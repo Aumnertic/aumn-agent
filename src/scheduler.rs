@@ -200,6 +200,9 @@ impl Scheduler {
         current_ms: i64,
         claim: impl Fn(&str, i64, i64) -> Result<bool>,
     ) -> Result<usize> {
+        if !self.cfg.cal.enabled {
+            return Ok(0);
+        }
         let mut fired = 0usize;
         let mut only_default_leads = false;
         match self.cal.due_reminders(0, true).await {
@@ -377,15 +380,18 @@ impl Scheduler {
     ) -> Result<String> {
         let now = now_ms();
         let cal_end = now + 48 * 3_600_000;
-        let events = self
-            .cal
-            .list_events(
-                now - 2 * 3_600_000,
-                cal_end,
-                Some(&["confirmed", "tentative"]),
-            )
-            .await
-            .context("could not read calendar for briefing")?;
+        let events = if self.cfg.cal.enabled {
+            self.cal
+                .list_events(
+                    now - 2 * 3_600_000,
+                    cal_end,
+                    Some(&["confirmed", "tentative"]),
+                )
+                .await
+                .context("could not read calendar for briefing")?
+        } else {
+            Vec::new()
+        };
 
         let mut context_doc = format!(
             "简报类型: `{:?}`\n当前时间: `{}` (`{}`)\n\n## 未来 48 小时日程\n",
@@ -393,7 +399,9 @@ impl Scheduler {
             format_ms_in_tz(now, &self.cfg.timezone),
             self.cfg.timezone
         );
-        if events.is_empty() {
+        if !self.cfg.cal.enabled {
+            context_doc.push_str("- 日历服务未启用，无法判断日程。\n");
+        } else if events.is_empty() {
             context_doc.push_str("- （空）\n");
         } else {
             for ev in &events {

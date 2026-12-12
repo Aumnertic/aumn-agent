@@ -120,6 +120,10 @@ async fn model_api(
         .to_string();
     mock.model_requests.lock().unwrap().push(body);
     mock.models_called.lock().unwrap().push(model.clone());
+    if model.starts_with("standalone-test") && input.contains("proposed_action") {
+        let text = json!({"allow":true,"reason":"test"}).to_string();
+        return Json(json!({"candidates":[{"content":{"role":"model","parts":[{"text":text}]},"finishReason":"STOP"}]})).into_response();
+    }
     if input.contains("fail-compaction-batch")
         || mock
             .failing_model
@@ -1110,5 +1114,125 @@ async fn stop_during_calendar_write(hold_hub: bool) -> Result<()> {
             .count(),
         1
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn standalone_daemon_handles_telegram_with_one_model_and_stops_on_sigterm() -> Result<()> {
+    use tokio::process::Command;
+
+    let dir = TempDir::new()?;
+    let mock = TelegramMock::default();
+    let base = mock.start().await?;
+    let cli = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_aumn-agent"));
+        cmd.env_clear()
+            .env("HOME", dir.path())
+            .env("PATH", "/usr/bin:/bin")
+            .env("GEMINI_API_KEY", "fixture")
+            .env("TELEGRAM_BOT_TOKEN", "fake_token")
+            .env("TELEGRAM_ALLOWED_USER_IDS", "777")
+            .current_dir(dir.path())
+            .kill_on_drop(true);
+        cmd
+    };
+    assert!(cli().arg("init").output().await?.status.success());
+    let root = dir.path().join(".aumn/agent");
+    let path = root.join("agent.toml");
+    let mut cfg: AgentConfig = toml::from_str(&fs::read_to_string(&path)?)?;
+    assert!(!cfg.hub.enabled && !cfg.cal.enabled && !cfg.models.acp_coder.enabled);
+    assert_eq!(cfg.models.worker.provider, "main");
+    cfg.models.main.api_base_url = base.clone();
+    cfg.models.main.model = "standalone-test".into();
+    cfg.channels.telegram.api_base_url = base.clone();
+    cfg.hub.http_base_url = base.clone();
+    cfg.cal.http_base_url = base;
+    fs::write(&path, toml::to_string(&cfg)?)?;
+
+    for args in [&["doctor", "--services-only"][..], &["deps", "check"]] {
+        let result = cli().args(args).output().await?;
+        let log = String::from_utf8(result.stdout)?;
+        assert!(result.status.success(), "{log}");
+        assert!(
+            !log.contains("[FAIL]") && !log.contains("[INSTALL]"),
+            "{log}"
+        );
+    }
+    let doctor = cli().arg("doctor").output().await?;
+    let report = String::from_utf8(doctor.stdout)?;
+    assert!(doctor.status.success(), "{report}");
+    assert!(report.contains("[PASS] 命令审查模型可用性"), "{report}");
+    assert_eq!(mock.model_requests.lock().unwrap().len(), 1);
+    mock.model_requests.lock().unwrap().clear();
+    let mut child = cli()
+        .arg("serve")
+        .stdout(std::process::Stdio::null())
+        .spawn()?;
+    mock.message(1, 777, 777, "private", "hello");
+    wait_until(|| mock.replied("777", "模型回复"), 10).await?;
+    mock.message(2, 777, 777, "private", "/today");
+    wait_until(|| mock.replied("777", "未启用 aumn-cal"), 5).await?;
+    mock.message(3, 777, 777, "private", "/todo");
+    wait_until(|| mock.calls("sendMessage").len() >= 3, 5).await?;
+    assert!(mock.calendar_requests.lock().unwrap().is_empty());
+    assert_eq!(mock.model_requests.lock().unwrap().len(), 1);
+    let tools = mock.model_requests.lock().unwrap()[0]["tools"].to_string();
+    assert!(tools.contains("\"name\":\"schedule\""), "missing schedule");
+    for name in ["inbox", "cal"] {
+        assert!(!tools.contains(&format!("\"name\":\"{name}\"")));
+    }
+    assert!(!tools.contains("acp_coder"));
+    // This is our child. Require the normal shutdown path (exit 0), not a
+    // termination by signal, and keep a timeout for a stuck poller.
+    let pid = child.id().context("daemon exited early")?;
+    assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) }, 0);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(10), child.wait())
+            .await??
+            .success()
+    );
+    let store = Store::open(&root.join("data/agent.db"))?;
+    for hook in ["hub-urgent", "hub-digest", "cal-reminders"] {
+        assert!(store.get_hook(hook)?.is_none());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn wizard_probes_only_on_request_and_does_not_poll_or_save() -> Result<()> {
+    use aumn_agent::config::{
+        manager::ConfigWorkspace,
+        term::{KeyEvent, ScriptedTermBackend},
+        wizard::{WizardOutcome, run_wizard},
+    };
+    let tmp = TempDir::new()?;
+    let mock = TelegramMock::default();
+    let base = mock.start().await?;
+    let path = tmp.path().join("agent.toml");
+    let mut cfg = AgentConfig::standalone();
+    cfg.models.main.api_base_url = base.clone();
+    cfg.channels.telegram.api_base_url = base;
+    fs::write(&path, toml::to_string_pretty(&cfg)?)?;
+    let original = fs::read(&path)?;
+    let root = tmp.path().to_owned();
+    let frames = tokio::task::spawn_blocking(move || -> Result<String> {
+        let mut ws = ConfigWorkspace::open_profile_root_with_env(&root, Default::default())?;
+        let mut term = ScriptedTermBackend::new(80, 24);
+        term.push_keys(std::iter::repeat_n(KeyEvent::Enter, 5));
+        term.type_str("wizard-model-fixture");
+        term.push_key(KeyEvent::Enter);
+        term.type_str("fake_token");
+        term.push_keys([KeyEvent::Enter, KeyEvent::Char('t'), KeyEvent::Esc]);
+        assert_eq!(run_wizard(&mut ws, &mut term)?, WizardOutcome::Cancelled);
+        Ok(term.plain_frames().join("\n"))
+    })
+    .await??;
+    assert!(frames.contains("主模型 可用 · Telegram 可用"));
+    assert!(!frames.contains("wizard-model-fixture") && !frames.contains("fake_token"));
+    assert_eq!(mock.model_requests.lock().unwrap().len(), 1);
+    assert_eq!(mock.calls("getMe").len(), 1);
+    assert!(mock.calls("setMyCommands").is_empty() && mock.calls("sendMessage").is_empty());
+    assert_eq!(fs::read(&path)?, original);
+    assert!(!tmp.path().join("secrets.env").exists());
     Ok(())
 }

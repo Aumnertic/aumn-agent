@@ -18,6 +18,7 @@ const CAL_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Clone)]
 pub struct CalClient {
+    enabled: bool,
     http: reqwest::Client,
     http_base_url: String,
     uds_path: Option<PathBuf>,
@@ -389,15 +390,17 @@ struct EventsListEnvelope {
 impl CalClient {
     pub fn new(config: &CalConfig) -> Result<Self> {
         let base_url = config.http_base_url.trim_end_matches('/').to_string();
-        let url = Url::parse(&format!("{base_url}/"))?;
-        ensure!(
-            service_probe::allowed_http_endpoint(&url),
-            "aumn-cal HTTP URL must use loopback or HTTPS"
-        );
-        ensure!(
-            service_probe::clean_http_base(&url),
-            "invalid aumn-cal base URL"
-        );
+        if config.enabled {
+            let url = Url::parse(&format!("{base_url}/"))?;
+            ensure!(
+                service_probe::allowed_http_endpoint(&url),
+                "aumn-cal HTTP URL must use loopback or HTTPS"
+            );
+            ensure!(
+                service_probe::clean_http_base(&url),
+                "invalid aumn-cal base URL"
+            );
+        }
         let http = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -405,6 +408,7 @@ impl CalClient {
             .build()?;
         Ok(Self {
             http,
+            enabled: config.enabled,
             http_base_url: base_url,
             uds_path: config.uds_path.clone(),
             token: config.token.clone().filter(|t| !t.trim().is_empty()),
@@ -451,6 +455,7 @@ impl CalClient {
         idempotency_key: Option<&str>,
         mode: RequestMode<'_>,
     ) -> Result<Bytes> {
+        ensure!(self.enabled, "aumn-cal is disabled (cal.enabled = false)");
         let payload = match body {
             Some(v) => Bytes::from(serde_json::to_vec(v)?),
             None => Bytes::new(),
@@ -628,6 +633,9 @@ impl CalClient {
     }
 
     pub async fn reminder_probe(&self) -> Result<Option<Vec<CalReminder>>> {
+        if !self.enabled {
+            return Ok(None);
+        }
         let Some(script) = &self.reminder_hook else {
             return Ok(None);
         };

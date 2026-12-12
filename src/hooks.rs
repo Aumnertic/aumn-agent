@@ -35,19 +35,27 @@ use crate::subagents::providers::ModelRegistry;
 use crate::tools::workspace::{
     ProcessGroupKillGuard, WorkspacePolicy, canonicalize_best_effort, scrub_subprocess_env,
 };
-use crate::tools::{
-    AgentToolError, CalendarQueryTool, InboxContextTool, InboxSearchTool, MemoryReadTool,
-    MemorySearchTool, parse_flexible_time_ms,
-};
+use crate::tools::{AgentToolError, MemoryReadTool, MemorySearchTool, parse_flexible_time_ms};
 
 const MAX_HOOK_STATE_BYTES: u64 = 1024 * 1024;
 pub(crate) const BUILTIN_HOOK_PATH: &str = "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin";
 pub(crate) const SERVICE_HOOK_NAMES: [&str; 3] = ["hub-urgent", "hub-digest", "cal-reminders"];
 pub(crate) const SERVICE_HOOK_RECOVERY: &str = "以服务账号运行 aumn-agent doctor --services-only。只读 API 复查通过后，请主 Agent 用 manage_hooks 的 enable 操作恢复此 Hook";
 
+fn service_disabled(cfg: &AgentConfig, name: &str) -> Option<&'static str> {
+    match name {
+        "hub-urgent" | "hub-digest" if !cfg.hub.enabled => Some("hub.enabled 已关闭"),
+        "cal-reminders" if !cfg.cal.enabled => Some("cal.enabled 已关闭"),
+        _ => None,
+    }
+}
+
 pub(crate) fn hook_schedule_disabled(cfg: &AgentConfig, name: &str) -> Option<&'static str> {
     if !cfg.hooks.enabled {
         return Some("hooks.enabled 已关闭");
+    }
+    if let Some(reason) = service_disabled(cfg, name) {
+        return Some(reason);
     }
     match name {
         "hub-urgent" | "hub-digest" if !cfg.patrol.enabled => Some("patrol.enabled 已关闭"),
@@ -635,7 +643,9 @@ impl HookRunner {
             },
         ];
         for hook in &builtins {
-            self.store.seed_builtin_hook(hook)?;
+            if service_disabled(&self.cfg, &hook.name).is_none() {
+                self.store.seed_builtin_hook(hook)?;
+            }
         }
         Ok(())
     }
@@ -705,6 +715,9 @@ impl HookRunner {
         enqueue_on_wake: bool,
         permit: Option<&crate::tools::approval::Permit>,
     ) -> Result<HookExecutionResult> {
+        if let Some(reason) = service_disabled(&self.cfg, &hook.name) {
+            anyhow::bail!("{reason}");
+        }
         self.ensure_runtime_files()?;
         let started = Instant::now();
         let run_id = format!("hrun_{}", Uuid::now_v7().simple());
@@ -1148,6 +1161,13 @@ impl HookRunner {
             )
         })?;
 
+        if service_disabled(&self.cfg, &latest.hook_name).is_some() {
+            for item in &items {
+                self.store
+                    .update_hook_run_worker_outcome(&item.run_id, "disabled")?;
+            }
+            return Ok(None);
+        }
         if hook.trusted_builtin()
             && matches!(latest.hook_name.as_str(), "hub-urgent" | "hub-digest")
             && let Some(patrol) = &self.patrol
@@ -1221,7 +1241,8 @@ impl HookRunner {
     }
 
     pub async fn recover_startup_reminders_if_enabled(&self) -> Result<()> {
-        if self.cfg.scheduler.enabled
+        if self.cfg.cal.enabled
+            && self.cfg.scheduler.enabled
             && let Some(scheduler) = &self.scheduler
             && self
                 .store
@@ -1260,30 +1281,27 @@ impl HookRunner {
             .default_max_turns(6)
             .tool(SubmitHookVerdictTool {
                 slot: Arc::clone(&submitted),
-            })
-            .tool(InboxSearchTool {
-                inbox: self.inbox.clone(),
-            })
-            .tool(InboxContextTool {
-                inbox: self.inbox.clone(),
-            })
-            .tool(CalendarQueryTool {
-                cal: self.cal.clone(),
-                timezone: self.cfg.timezone.clone(),
-            })
-            .tool(MemorySearchTool {
-                memory: Arc::clone(&self.memory),
-            })
-            .tool(MemoryReadTool {
-                memory: Arc::clone(&self.memory),
-            })
-            .tool(LoadSkillTool {
-                registry: Arc::clone(&self.skills),
-                caller_role: "assistant_worker",
-                unlock_sink: None,
             });
+        builder = crate::tools::with_service_queries(
+            builder,
+            &self.cfg,
+            &self.inbox,
+            &self.cal,
+            &self.cfg.timezone,
+        )
+        .tool(MemorySearchTool {
+            memory: Arc::clone(&self.memory),
+        })
+        .tool(MemoryReadTool {
+            memory: Arc::clone(&self.memory),
+        })
+        .tool(LoadSkillTool {
+            registry: Arc::clone(&self.skills),
+            caller_role: "assistant_worker",
+            unlock_sink: None,
+        });
 
-        if hook.worker_profile == "propose" {
+        if self.cfg.cal.enabled && hook.worker_profile == "propose" {
             let anchor_run_id = items.first().map(|i| i.run_id.clone()).unwrap_or_default();
             builder = builder.tool(HookCalProposeTool {
                 cal: self.cal.clone(),

@@ -11,8 +11,7 @@ use crate::mailbox::wrap_untrusted_background_data;
 use crate::patrol::{extract_json_object, is_minute_in_window};
 use crate::store::{NewWakeupEvent, now_ms};
 use crate::tools::{
-    CalendarQueryTool, InboxContextTool, InboxSearchTool, MemoryReadTool, MemorySearchTool,
-    ReadTool, TavilySearchTool, WorkspacePolicy, format_ms_in_tz,
+    MemoryReadTool, MemorySearchTool, ReadTool, TavilySearchTool, WorkspacePolicy, format_ms_in_tz,
 };
 
 use super::MainAgent;
@@ -277,26 +276,23 @@ impl MainAgent {
             .name("aumn-scheduled-worker")
             .preamble(worker_preamble)
             .on_unsupported(OnUnsupported::Ignore)
-            .default_max_turns(max_turns)
-            .tool(InboxSearchTool {
-                inbox: self.inbox.clone(),
-            })
-            .tool(InboxContextTool {
-                inbox: self.inbox.clone(),
-            })
-            .tool(CalendarQueryTool {
-                cal: self.cal.clone(),
-                timezone: occ.resolved_timezone.clone(),
-            })
-            .tool(MemorySearchTool {
-                memory: Arc::clone(self.subagents.memory()),
-            })
-            .tool(MemoryReadTool {
-                memory: Arc::clone(self.subagents.memory()),
-            })
-            .tool(ReadTool {
-                policy: bg_workspace,
-            });
+            .default_max_turns(max_turns);
+        builder = crate::tools::with_service_queries(
+            builder,
+            &self.cfg,
+            &self.inbox,
+            &self.cal,
+            &occ.resolved_timezone,
+        )
+        .tool(MemorySearchTool {
+            memory: Arc::clone(self.subagents.memory()),
+        })
+        .tool(MemoryReadTool {
+            memory: Arc::clone(self.subagents.memory()),
+        })
+        .tool(ReadTool {
+            policy: bg_workspace,
+        });
         if self.cfg.tavily.is_configured() {
             builder = builder.tool(TavilySearchTool::new(self.cfg.tavily.clone()));
         }

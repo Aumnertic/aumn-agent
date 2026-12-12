@@ -356,7 +356,7 @@ pub fn initialize() -> Result<PathBuf> {
     seed(&root.join("secrets.env"), b"")?;
     seed_tree(&root.join("skills"), &SKILLS)?;
     if !config.is_file() {
-        let mut defaults = AgentConfig::default();
+        let mut defaults = AgentConfig::standalone();
         defaults.map_paths(|p| p.strip_prefix(&root).unwrap_or(p).to_owned());
         let mut settings = toml::Table::try_from(defaults)?;
         settings.remove("mcp");
@@ -421,7 +421,13 @@ mod prompt_tests {
         fs::write(dir.path().join("SOUL.md"), "\n")?;
         fs::write(dir.path().join("assistant.md"), "")?;
         let fallback = cfg.role_prompt("assistant.md");
-        assert!(fallback.contains(include_str!("../../config/prompts/SOUL.md").trim()));
+        assert!(
+            fallback.contains(
+                &include_str!("../../config/prompts/SOUL.md")
+                    .trim()
+                    .replace("{{OWNER}}", &cfg.identity.owner_name)
+            )
+        );
         assert!(!fallback.contains("{{SOUL}}"));
         Ok(())
     }

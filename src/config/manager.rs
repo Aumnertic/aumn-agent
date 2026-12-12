@@ -1227,6 +1227,13 @@ impl ConfigWorkspace {
 
         push(
             &mut entries,
+            "models.acp_coder.enabled",
+            json!(eff.models.acp_coder.enabled),
+            false,
+            &[],
+        );
+        push(
+            &mut entries,
             "models.acp_coder.backend",
             serde_json::to_value(eff.models.acp_coder.backend)?,
             false,
@@ -1405,6 +1412,13 @@ impl ConfigWorkspace {
         // Hub / Cal / Tavily / Browser
         push(
             &mut entries,
+            "hub.enabled",
+            json!(eff.hub.enabled),
+            false,
+            &[],
+        );
+        push(
+            &mut entries,
             "hub.uds_path",
             eff.hub
                 .uds_path
@@ -1442,6 +1456,13 @@ impl ConfigWorkspace {
             &["AUMN_HUB_TOKEN"],
         );
 
+        push(
+            &mut entries,
+            "cal.enabled",
+            json!(eff.cal.enabled),
+            false,
+            &[],
+        );
         push(
             &mut entries,
             "cal.uds_path",
@@ -3517,20 +3538,25 @@ impl ConfigWorkspace {
                 }
             }
 
+            "scheduler.cron_tool" => {
+                let enabled = parse_bool_strict(key, raw_val)?;
+                remove_toml_path(&mut self.agent_doc, &["scheduler", "schedule_tool"]);
+                ValSpec::Set(TomlValue::from(enabled), false)
+            }
+
             // Booleans
             "models.worker.allow_token_refresh"
             | "models.acp_coder.allow_outside_workspace"
             | "models.acp_coder.use_worktree"
+            | "hub.enabled"
+            | "cal.enabled"
+            | "models.acp_coder.enabled"
             | "channels.telegram.enabled"
             | "channels.onebot.enabled"
             | "tavily.enabled"
             | "browser.enabled"
             | "patrol.enabled"
             | "scheduler.enabled"
-            | "scheduler.cron_tool" => {
-                remove_toml_path(&mut self.agent_doc, &["scheduler", "schedule_tool"]);
-                ValSpec::Set(TomlValue::from(parse_bool_strict(key, raw_val)?), false)
-            }
             | "tracking.enabled"
             | "research.enabled"
             | "research.respect_quiet_hours"
@@ -3872,6 +3898,11 @@ fn validate_route_fields(label: &str, route: &super::ModelRouteConfig) -> Result
 }
 
 fn validate_provider_name(key: &str, raw: &str, allow_disabled: bool) -> Result<()> {
+    if matches!(key, "models.worker.provider" | "models.patrol.provider")
+        && crate::subagents::providers::uses_main_route(raw)
+    {
+        return Ok(());
+    }
     match classify_provider(raw) {
         ProviderKind::Gemini
         | ProviderKind::CodexOAuth
@@ -3985,6 +4016,9 @@ fn validate_known_agent_toml_key(key: &str) -> Result<()> {
             | "models.acp_coder.sandbox_mode"
             | "models.acp_coder.use_worktree"
             | "models.acp_coder.timeout_secs"
+            | "hub.enabled"
+            | "cal.enabled"
+            | "models.acp_coder.enabled"
             | "channels.telegram.enabled"
             | "channels.telegram.api_base_url"
             | "channels.telegram.bot_token"

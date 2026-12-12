@@ -21,10 +21,7 @@ use crate::store::{
     ValidatedProposedTrackedUpdate, WakeupEventRecord, now_ms,
 };
 use crate::subagents::providers::ModelRegistry;
-use crate::tools::{
-    CalendarQueryTool, InboxContextTool, InboxSearchTool, MemoryReadTool, MemorySearchTool,
-    parse_flexible_time_ms,
-};
+use crate::tools::{MemoryReadTool, MemorySearchTool, parse_flexible_time_ms};
 
 pub const RESEARCH_EVENT_PREFIX: &str = "track_research:";
 pub const OUTBOX_TRACKING_PREFIX: &str = "outbox_tracking:";
@@ -974,17 +971,8 @@ async fn run_tracking_worker_llm(
         .name("aumn-tracking-worker")
         .preamble(worker_preamble)
         .on_unsupported(OnUnsupported::Ignore)
-        .default_max_turns(max_turns)
-        .tool(InboxSearchTool {
-            inbox: inbox.clone(),
-        })
-        .tool(InboxContextTool {
-            inbox: inbox.clone(),
-        })
-        .tool(CalendarQueryTool {
-            cal: cal.clone(),
-            timezone: cfg.timezone.clone(),
-        })
+        .default_max_turns(max_turns);
+    let worker = crate::tools::with_service_queries(worker, cfg, inbox, cal, &cfg.timezone)
         .tool(MemorySearchTool {
             memory: Arc::clone(memory),
         })

@@ -221,7 +221,9 @@ async fn check_runtime(
     let plan = deps::inspect(report, cfg, hooks).await;
     plan.hint();
     check_shell(report, cfg, &policy, cwd.ok().as_deref(), plan.bash_ready).await;
-    check_coder_workspace(report, cfg).await;
+    if cfg.models.acp_coder.enabled {
+        check_coder_workspace(report, cfg).await;
+    }
     check_credentials(report, cfg);
     let models = ModelRegistry::new(cfg.clone());
     let worker_kind = classify_provider(&cfg.models.worker.provider);
@@ -636,7 +638,7 @@ fn check_credentials(report: &mut Report, cfg: &AgentConfig) {
             fix,
         );
     }
-    if cfg.patrol.enabled {
+    if cfg.hub.enabled && cfg.patrol.enabled {
         let patrol_kind = classify_provider(&cfg.models.patrol.provider);
         let patrol_ready = models.patrol_model().is_ok()
             && (patrol_kind != ProviderKind::CodexOAuth || codex_ready);
@@ -651,7 +653,7 @@ fn check_credentials(report: &mut Report, cfg: &AgentConfig) {
         };
         report.credential("后台巡检模型凭据", patrol_ready, fix);
     } else {
-        report.skip("后台巡检模型", "patrol.enabled 已关闭");
+        report.skip("后台巡检模型", "Hub 或巡检已关闭");
     }
     if !cfg.research.enabled {
         report.skip("主动研究模型", "research.enabled 已关闭");
@@ -669,13 +671,14 @@ fn check_credentials(report: &mut Report, cfg: &AgentConfig) {
         );
     }
     let uses_codex = |provider: &str| classify_provider(provider) == ProviderKind::CodexOAuth;
-    if cfg
-        .models
-        .acp_coder
-        .enabled_backends()
-        .contains(&AcpCoderBackend::Codex)
+    if (cfg.models.acp_coder.enabled
+        && cfg
+            .models
+            .acp_coder
+            .enabled_backends()
+            .contains(&AcpCoderBackend::Codex))
         || uses_codex(&cfg.models.worker.provider)
-        || (cfg.patrol.enabled && uses_codex(&cfg.models.patrol.provider))
+        || (cfg.hub.enabled && cfg.patrol.enabled && uses_codex(&cfg.models.patrol.provider))
         || (cfg.research.enabled
             && !cfg.models.research.is_inherit()
             && uses_codex(&cfg.models.research.provider))
@@ -712,12 +715,16 @@ fn check_credentials(report: &mut Report, cfg: &AgentConfig) {
     } else {
         report.skip("Telegram Bot", "channels.telegram.enabled 已关闭");
     }
-    report.credential(
-        "aumn-cal Agent token",
-        configured(&cfg.cal.token),
-        "配置 AUMN_CAL_AGENT_TOKEN",
-    );
-    if configured(&cfg.hub.token) {
+    if cfg.cal.enabled {
+        report.credential(
+            "aumn-cal Agent token",
+            configured(&cfg.cal.token),
+            "配置 AUMN_CAL_AGENT_TOKEN",
+        );
+    }
+    if !cfg.hub.enabled {
+        report.skip("aumn-hub token", "hub.enabled 已关闭");
+    } else if configured(&cfg.hub.token) {
         report.credential("aumn-hub token", true, "");
     } else {
         report.skip("aumn-hub token", "未设 token，收件箱探针会检查实际访问权限");
@@ -725,14 +732,21 @@ fn check_credentials(report: &mut Report, cfg: &AgentConfig) {
 }
 
 async fn check_services(report: &mut Report, cfg: &AgentConfig) {
-    let inbox = async {
+    async fn probe_if(
+        enabled: bool,
+        probe: impl Future<Output = ProbeResult>,
+    ) -> Option<ProbeResult> {
+        if enabled { Some(probe.await) } else { None }
+    }
+
+    let inbox = probe_if(cfg.hub.enabled, async {
         let client = InboxClient::validated(&cfg.hub).map_err(|_| ProbeError::configuration())?;
         client.probe_cursor(&cfg.hub.consumer_id).await
-    };
-    let cal = async {
+    });
+    let cal = probe_if(cfg.cal.enabled, async {
         let client = CalClient::new(&cfg.cal).map_err(|_| ProbeError::configuration())?;
         client.probe_agenda().await
-    };
+    });
     let (inbox, cal) = tokio::join!(inbox, cal);
     show_service(report, "aumn-hub（收件箱）", "hub", "AUMN_HUB_TOKEN", inbox);
     show_service(
@@ -744,7 +758,17 @@ async fn check_services(report: &mut Report, cfg: &AgentConfig) {
     );
 }
 
-fn show_service(report: &mut Report, label: &str, config: &str, token: &str, result: ProbeResult) {
+fn show_service(
+    report: &mut Report,
+    label: &str,
+    config: &str,
+    token: &str,
+    result: Option<ProbeResult>,
+) {
+    let Some(result) = result else {
+        report.skip(label, &format!("{config}.enabled 已关闭"));
+        return;
+    };
     let error = match result {
         Ok(transport) => {
             report.check(label, Ok(format!("{transport} · 只读 API 访问通过")), "");
@@ -819,6 +843,10 @@ fn check_service_hooks(
     cfg: &AgentConfig,
     hooks: Result<&[ServiceHookStatus], &anyhow::Error>,
 ) {
+    if !cfg.hub.enabled && !cfg.cal.enabled {
+        report.skip("内部服务 Hook", "未启用收件箱或日历");
+        return;
+    }
     let Ok(hooks) = hooks else {
         report.fail(
             "内部服务 Hook 状态",
