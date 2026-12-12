@@ -4,7 +4,10 @@ All notable changes to `aumn-agent` are documented in this file.
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-12
+
 ### Added
+- Linux x86_64 新增 `aumn-agent update --check` 和 `aumn-agent update`，支持从 GitHub Release 校验并更新标准安装的可执行文件。常驻服务需单独重启。
 - 新增共享人格 `prompts/SOUL.md`、可选的前台工作约定 `prompts/AGENTS.md`，以及按角色注入的 `memory/ALIGNMENT.md` 和 `memory/PROACTIVITY.md`。两份新记忆沿用本人消息证据校验。
 - 新增 `aumn-agent deps check` 和 `deps install`。按已启用的功能检测依赖，支持 `--dry-run` 预览、校验后安装缺失的编码工具和安装后复查。显式添加 `--system` 可补齐系统包。
 - 编码子代理可同时启用 Codex 和 Agy，每个任务通过 `backend` 独立选择。支持交互会话、并行派单、配置面板多选和依赖预检。迁移 0019 记录任务使用的后端，旧记录保留为空。
