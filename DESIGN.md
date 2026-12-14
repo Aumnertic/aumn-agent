@@ -152,7 +152,8 @@ aumn-agent/
 | `/model`、`/model <别名>`、`/model default` | 查看选择、覆盖本聊天的前台主模型、恢复默认。覆盖随本聊天保存在数据库中，并持续到恢复默认；沿用全局的 `models.main_fallback`。 |
 | `/tasks` | 各显示最多 10 项运行中和最近结束的子任务，以通知目标为范围。默认 Telegram 聊天也能查看发给默认目标的后台任务。 |
 | `/dnd`、`/dnd <时长>`、`/dnd off` | 查看、限时开启和关闭本聊天的免打扰。支持 `status`、`on <时长>` 和等价命令 `/mute`。时长形如 `30m`、`2h`，单位为 `s`、`m`、`h`、`d`，最长 7 天。 |
-| `/today`、`/todo` | 直接查询日历服务，分别显示配置时区的当天行程（已确认与待确认）和状态为 `todo` 的待办。服务错误会返回读取失败。 |
+| `/today`、`/tomorrow`、`/agenda YYYY-MM-DD` | 直接查询日历服务，显示配置时区内今天、明天或指定日期的已确认与待确认行程。查询区间为当地当天零点至次日零点，不按固定的 24 小时计算。服务错误会返回读取失败。 |
+| `/todo` | 直接查询日历服务，显示状态为 `todo` 的待办。服务错误会返回读取失败。 |
 | `/help` | 查看命令和参数。 |
 
 `/clear` 的范围是后续会话上下文与后台记忆采集资格。已写入长期记忆的内容、已进入持久化归档日志的批次、此前 `/new` 归档的会话和数据库原始记录均保留。进入归档日志的批次可能已部分写入文件，按现有恢复流程完成。清除会使尚未写入归档日志的旧计划失效，后续归档重新筛选证据。已经读取或提交给摘要模型的资料无法撤回。
@@ -402,7 +403,7 @@ prompt = "核查今天已确认的日程，简要汇报时间安排和冲突。"
 
 - 入站队列 `inbound_updates` 按事件是否依赖主 Agent 推理划分为四条通道（`inbound_lane`）：
   - `callback`：已有日程/待办卡片按钮操作与私聊 `/pair`，在入站分发器内直接执行并写入 `callback_receipt`；
-  - `direct`：无需模型推理的本地命令（`/skills`、`/thinking`、`/model`、`/dnd`、`/mute`、`/tasks`、`/today`、`/todo`、`/status`、`/help`）以及无原生按钮通道上的活跃降级卡片数字快回，绕过同一聊天中正在运行或排队的 `agent` 回合，进入按 `(channel, chat_id)` 保序的 `DirectControl` 独立 FIFO 通道立即返回；
+  - `direct`：无需模型推理的本地命令（`/skills`、`/thinking`、`/model`、`/dnd`、`/mute`、`/tasks`、`/today`、`/tomorrow`、`/agenda`、`/todo`、`/status`、`/help`）以及无原生按钮通道上的活跃降级卡片数字快回，绕过同一聊天中正在运行或排队的 `agent` 回合，进入按 `(channel, chat_id)` 保序的 `DirectControl` 独立 FIFO 通道立即返回；
   - `barrier`：会话边界与摘要命令（`/new`、`/clear`、`/compact`），与同聊天前序对话和本地设置严格保序；
   - `agent`：常规自然语言与多模态回合，进入主 Agent 唤醒队列。
 - `/stop` 继续在入站落库阶段立即定位并中断当前运行中的 `agent` 回合（不受早先重试中的回调行遮蔽）。同一 `update_id` 重投时直接复用已落库的 `outbound_deliveries` 或 `callback_receipt` 回执，零额外模型与下游写操作。

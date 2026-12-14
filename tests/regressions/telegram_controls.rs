@@ -744,7 +744,8 @@ async fn slash_reads_use_local_day_and_surface_service_failures_without_a_model(
     let menus = fixture.mock.calls("setMyCommands");
     assert_eq!(menus[0]["scope"]["type"], "all_private_chats");
     let commands = menus[0]["commands"].as_array().unwrap();
-    assert_eq!(commands.len(), 15);
+    assert_eq!(commands.len(), 17);
+    assert!(help.contains("/tomorrow ") && help.contains("/agenda YYYY-MM-DD "));
     assert_eq!(commands.len(), help.lines().count());
     for cmd in commands {
         let name = cmd["command"].as_str().unwrap();
@@ -776,6 +777,100 @@ async fn slash_reads_use_local_day_and_surface_service_failures_without_a_model(
     fixture.send(7, 10001, "/todo");
     assert!(fixture.reply(6).await?.contains("读取今天的日程失败"));
     assert!(fixture.reply(7).await?.contains("读取待办失败"));
+    fixture.send(8, 10001, "/tomorrow");
+    fixture.send(9, 10001, "/agenda 2027-01-31");
+    assert!(fixture.reply(8).await?.contains("读取明天的日程失败"));
+    assert!(fixture.reply(9).await?.contains("读取指定日期的日程失败"));
+    assert!(fixture.mock.model_requests.lock().unwrap().is_empty());
+    runtime.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn slash_agenda_uses_private_local_days_without_a_model() -> Result<()> {
+    let mut fixture = SlashFixture::new().await?;
+    fixture.cfg.timezone = "America/Los_Angeles".into();
+    let tz = jiff::tz::TimeZone::get(&fixture.cfg.timezone)?;
+    let runtime = fixture.run()?;
+    fixture
+        .mock
+        .message(1, -100, 777, "supergroup", "/tomorrow");
+    fixture
+        .mock
+        .message(2, 10001, 999, "private", "/agenda 2026-03-08");
+    let before = jiff::Timestamp::now().to_zoned(tz.clone()).date();
+    fixture.send(3, 10001, "/tomorrow@Aumn_Test_Bot");
+    let tomorrow = fixture.reply(3).await?;
+    let after = jiff::Timestamp::now().to_zoned(tz.clone()).date();
+    let day = [before.tomorrow()?, after.tomorrow()?]
+        .into_iter()
+        .find(|day| tomorrow == format!("明日日程 {day}（America/Los_Angeles）\n明天没有日程。"))
+        .context("unexpected tomorrow agenda")?;
+    let midnight = |day: jiff::civil::Date| -> Result<String> {
+        let start = day.at(0, 0, 0, 0).to_zoned(tz.clone())?;
+        Ok(start.timestamp().as_millisecond().to_string())
+    };
+    assert!(fixture.outbox_text(1)?.is_none() && fixture.outbox_text(2)?.is_none());
+
+    let ms = |s: &str| -> Result<i64> { Ok(s.parse::<jiff::Timestamp>()?.as_millisecond()) };
+    let mut meeting = calendar_event("meeting", Some("Room 4"));
+    meeting.start_at_ms = ms("2026-03-08T16:00:00Z")?;
+    meeting.end_at_ms = ms("2026-03-08T17:00:00Z")?;
+    meeting.status = "tentative".into();
+    fixture.mock.calendar_responses.lock().unwrap().insert(
+        "/v1/events".into(),
+        (StatusCode::OK, json!({"events": [meeting]})),
+    );
+    fixture.send(4, 10001, "/agenda 2026-03-08");
+    let spring = fixture.reply(4).await?;
+    assert!(spring.contains("2026-03-08 09:00") && spring.contains("组会（待确认）"));
+    assert!(spring.contains("Room 4"));
+    fixture.mock.calendar_responses.lock().unwrap().clear();
+    fixture.send(5, 10001, "/agenda 2026-11-01");
+    assert_eq!(
+        fixture.reply(5).await?,
+        "日程 2026-11-01（America/Los_Angeles）\n当天没有日程。"
+    );
+
+    fixture.send(6, 10001, "/agenda 2026-02-30");
+    fixture.send(7, 10001, "/agenda 2026-03-08T12:00:00");
+    fixture.send(8, 10001, "/tomorrow extra");
+    assert_eq!(fixture.reply(6).await?, "用法 /agenda YYYY-MM-DD");
+    assert_eq!(fixture.reply(7).await?, "用法 /agenda YYYY-MM-DD");
+    assert_eq!(fixture.reply(8).await?, "用法 /tomorrow");
+    let requests = fixture.mock.calendar_requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0].1["from_ms"], midnight(day)?);
+    assert_eq!(requests[0].1["to_ms"], midnight(day.tomorrow()?)?);
+    for (index, from, to) in [
+        (1, "2026-03-08T08:00:00Z", "2026-03-09T07:00:00Z"),
+        (2, "2026-11-01T07:00:00Z", "2026-11-02T08:00:00Z"),
+    ] {
+        assert_eq!(requests[index].0, "/v1/events");
+        assert_eq!(requests[index].1["status"], "confirmed,tentative");
+        assert_eq!(requests[index].1["from_ms"], ms(from)?.to_string());
+        assert_eq!(requests[index].1["to_ms"], ms(to)?.to_string());
+    }
+    assert!(fixture.mock.model_requests.lock().unwrap().is_empty());
+    runtime.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn slash_agenda_skips_nonexistent_local_dates_and_disabled_calendars() -> Result<()> {
+    let mut fixture = SlashFixture::new().await?;
+    fixture.cfg.timezone = "Pacific/Apia".into();
+    let runtime = fixture.run()?;
+    fixture.send(1, 10001, "/agenda 2011-12-30");
+    assert!(fixture.reply(1).await?.contains("不存在"));
+    runtime.stop().await?;
+    fixture.cfg.cal.enabled = false;
+    let runtime = fixture.run()?;
+    fixture.send(2, 10001, "/agenda 2026-11-01");
+    fixture.send(3, 10001, "/tomorrow");
+    assert!(fixture.reply(2).await?.contains("未启用 aumn-cal"));
+    assert!(fixture.reply(3).await?.contains("未启用 aumn-cal"));
+    assert!(fixture.mock.calendar_requests.lock().unwrap().is_empty());
     assert!(fixture.mock.model_requests.lock().unwrap().is_empty());
     runtime.stop().await?;
     Ok(())

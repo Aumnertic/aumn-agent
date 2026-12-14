@@ -60,6 +60,8 @@ pub(crate) const BOT_COMMANDS: &[CommandSpec] = &[
     ),
     CommandSpec::new("mute", " [status|时长|off]", "同 /dnd", true),
     CommandSpec::new("today", "", "查看今天的日程", true),
+    CommandSpec::new("tomorrow", "", "查看明天的日程", true),
+    CommandSpec::new("agenda", " YYYY-MM-DD", "查看指定日期的日程", true),
     CommandSpec::new("todo", "", "查看未完成的待办", true),
     CommandSpec::new("help", "", "查看命令与用法", true),
     CommandSpec::new("pair", "", "在私聊获取配对码", false),
@@ -89,7 +91,8 @@ pub(crate) fn private_command(name: &str) -> Option<&'static CommandSpec> {
 /// Classifies an inbound update into one of four execution lanes:
 /// - `"callback"`: button callbacks and `/pair` (never waits for chat turns or commands)
 /// - `"direct"`: non-Agent local queries and control mutations (`/skills`, `/thinking`, `/model`,
-///   `/dnd`, `/mute`, `/tasks`, `/today`, `/todo`, `/status`, `/help`, `/stop`, or usage errors)
+///   `/dnd`, `/mute`, `/tasks`, `/today`, `/tomorrow`, `/agenda`, `/todo`, `/status`, `/help`,
+///   `/stop`, or usage errors)
 ///   — ordered relative to prior `"direct"` / `"barrier"` commands in the same chat, never blocked
 ///   by an in-flight `"agent"` turn!
 /// - `"barrier"`: session-rotating or model-summarizing commands (`/new`, `/clear`, `/compact`
