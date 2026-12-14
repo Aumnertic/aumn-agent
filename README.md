@@ -109,6 +109,17 @@ aumn-agent config set research.enabled false
 
 模型请求会把相关对话和工具结果发给所选服务商。请勿提交运行目录、凭据、数据库或含私聊内容的日志。显式使用 `--config` 时，部分密钥可以直接保存在指定的 TOML 里。
 
+## 在终端查阅记忆
+
+不需要启动 `serve`。先按范围找出相关片段，再按返回的相对路径和行号查看原文：
+
+```sh
+aumn-agent memory search "里程碑" --scope projects --limit 3 --json
+aumn-agent memory read projects/example.md --start-line 12 --end-line 24
+```
+
+`--scope` 可选 `all`（默认）、`daily`、`people`、`projects`、`core`。不传 `--limit` 时沿用 `memory.search_top_k`，显式指定时支持 1–100 条。搜索会同步本地索引。阅读直接打开记忆库内的 Markdown，不依赖索引；行号从 1 开始，包含结束行，每次最多 200 行。两个命令都支持 `--json`。
+
 ## 诊断与开发
 
 - `aumn-agent deps check` 检查启用功能的本地依赖。`aumn-agent deps install --dry-run` 预览安装计划。

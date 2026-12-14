@@ -108,7 +108,31 @@ enum MemorySubcommands {
         rebuild: bool,
     },
     /// Search the local Markdown memory
-    Search { query: String },
+    Search {
+        query: String,
+        /// Restrict the search to one collection
+        #[arg(long, default_value = "all", value_parser = ["all", "daily", "people", "projects", "core"])]
+        scope: String,
+        /// Maximum number of hits, from 1 to 100 (default: memory.search_top_k)
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=100))]
+        limit: Option<u8>,
+        /// Emit an array of ranked hits with paths and line numbers
+        #[arg(long)]
+        json: bool,
+    },
+    /// Read up to 200 lines from a Markdown path returned by memory search
+    Read {
+        rel_path: String,
+        /// First line, starting at 1
+        #[arg(long)]
+        start_line: Option<usize>,
+        /// Last line to include
+        #[arg(long)]
+        end_line: Option<usize>,
+        /// Emit the path, actual line range and content as JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Run the background archive planner manually
     Archive {
         #[arg(long)]
@@ -486,12 +510,16 @@ async fn run(
     config_path: PathBuf,
     profile_environment: Option<Result<()>>,
 ) -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| EnvFilter::new("info,aumn_agent=debug")),
-        )
-        .init();
+    let subscriber = tracing_subscriber::fmt().with_env_filter(
+        EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| EnvFilter::new("info,aumn_agent=debug")),
+    );
+    if matches!(cli.command, Some(Commands::Memory { .. })) {
+        // Keep stdout machine-readable even when verbose tracing is enabled.
+        subscriber.with_writer(std::io::stderr).init();
+    } else {
+        subscriber.init();
+    }
 
     if let Some(Commands::Doctor { services_only }) = cli.command {
         if services_only {
@@ -750,10 +778,25 @@ async fn run_memory_command(mut cfg: AgentConfig, action: MemorySubcommands) -> 
         println!("Memory repository ready at {}", repo.path().display());
         return Ok(());
     }
+    if let MemorySubcommands::Read {
+        rel_path,
+        start_line,
+        end_line,
+        json,
+    } = action
+    {
+        let lines = MemoryRepo::new(cfg.memory).read_lines(&rel_path, start_line, end_line)?;
+        if json {
+            println!("{}", serde_json::to_string_pretty(&lines)?);
+        } else {
+            print!("{}", lines.content);
+        }
+        return Ok(());
+    }
     let store = Store::open(&cfg.db_path)?;
     let memory = Arc::new(MemorySystem::new(cfg.memory.clone(), store.clone()));
     match action {
-        MemorySubcommands::Init { .. } => unreachable!(),
+        MemorySubcommands::Init { .. } | MemorySubcommands::Read { .. } => unreachable!(),
         MemorySubcommands::Sync { rebuild } => {
             let stats = if rebuild {
                 memory.indexer.rebuild_all()?
@@ -762,8 +805,21 @@ async fn run_memory_command(mut cfg: AgentConfig, action: MemorySubcommands) -> 
             };
             println!("{}", serde_json::to_string_pretty(&stats)?);
         }
-        MemorySubcommands::Search { query } => {
-            let hits = memory.indexer.search(&query, SearchScope::All, None)?;
+        MemorySubcommands::Search {
+            query,
+            scope,
+            limit,
+            json,
+        } => {
+            let hits = memory.indexer.search(
+                &query,
+                SearchScope::parse(&scope)?,
+                limit.map(usize::from),
+            )?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&hits)?);
+                return Ok(());
+            }
             for hit in hits {
                 println!(
                     "{}:{}-{} ({:.6})\n{}\n",
