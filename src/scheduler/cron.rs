@@ -36,14 +36,17 @@ pub(crate) fn parse_five_field_cron(expr: &str, label: &str) -> Result<Cron> {
 
 pub(crate) fn cron_matches_at(cron: &Cron, timezone: &TimeZone, scheduled_at: Timestamp) -> Result<bool> {
     let local = scheduled_at.to_zoned(timezone.clone());
-    let wall_time = chrono::NaiveDate::from_ymd_opt(
+    Ok(cron.is_time_matching(&wall_minute(&local)?)?)
+}
+
+fn wall_minute(local: &jiff::Zoned) -> Result<chrono::NaiveDateTime> {
+    chrono::NaiveDate::from_ymd_opt(
         local.year().into(),
         local.month() as u32,
         local.day() as u32,
     )
     .and_then(|date| date.and_hms_opt(local.hour() as u32, local.minute() as u32, 0))
-    .context("invalid local cron time")?;
-    Ok(cron.is_time_matching(&wall_time)?)
+    .context("invalid local cron time")
 }
 
 /// Validates a 5-field cron expression + IANA timezone and computes the next matching UTC epoch ms,
@@ -57,79 +60,47 @@ pub fn validate_and_next_occurrence_ms(
     let cron = parse_five_field_cron(cron_expr.trim(), "cron")?;
     let tz = TimeZone::get(tz_name.trim())
         .map_err(|_| anyhow!("invalid IANA time zone `{}`", tz_name.trim()))?;
-    let min_utc_ms = (after_ms.div_euclid(MINUTE_MS) + 1) * MINUTE_MS;
-    let min_ts = Timestamp::from_millisecond(min_utc_ms)?;
-    let min_local = min_ts.to_zoned(tz.clone());
-    let prev_local = Timestamp::from_millisecond(min_utc_ms.saturating_sub(3 * 3_600_000))?
-        .to_zoned(tz.clone());
-    let next_local = Timestamp::from_millisecond(min_utc_ms.saturating_add(3 * 3_600_000))?
-        .to_zoned(tz.clone());
-    let near_dst_transition =
-        min_local.offset() != prev_local.offset() || min_local.offset() != next_local.offset();
-    let start_local = if near_dst_transition {
-        prev_local
-    } else {
-        min_local
-    };
-    let mut cursor = chrono::NaiveDate::from_ymd_opt(
-        start_local.year().into(),
-        start_local.month() as u32,
-        start_local.day() as u32,
-    )
-    .and_then(|d| d.and_hms_opt(start_local.hour() as u32, start_local.minute() as u32, 0))
-    .context("invalid local start time")?;
-    let mut inclusive = true;
+    let mut cursor_ms = (after_ms.div_euclid(MINUTE_MS) + 1)
+        .checked_mul(MINUTE_MS)
+        .context("next cron minute out of range")?;
 
+    // Within each constant-offset interval wall time and UTC advance together. If the
+    // next local match would cross an offset change, restart at the transition instead:
+    // a gap skips invalid wall minutes and a fold revisits them in real-time order.
+    // Keep the search bounded even for an expression that always lands in a gap.
     for _ in 0..512 {
-        let Ok(matched) = cron.find_next_occurrence(&cursor, inclusive) else {
+        let cursor = Timestamp::from_millisecond(cursor_ms)?;
+        let local = cursor.to_zoned(tz.clone());
+        let Ok(matched) = cron.find_next_occurrence(&wall_minute(&local)?, true) else {
             return Ok(None);
         };
         use chrono::{Datelike, Timelike};
-        let civil_dt = jiff::civil::date(
-            matched.year() as i16,
+        let civil = jiff::civil::DateTime::new(
+            matched.year().try_into()?,
             matched.month() as i8,
             matched.day() as i8,
-        )
-        .at(matched.hour() as i8, matched.minute() as i8, 0, 0);
-        let amb = tz.to_ambiguous_zoned(civil_dt);
-        let earlier_zoned = amb.clone().earlier()?;
-        let later_zoned = amb.later()?;
-        if later_zoned.datetime() != civil_dt {
-            let after_gap = later_zoned.datetime();
-            if let Some(jumped) = chrono::NaiveDate::from_ymd_opt(
-                after_gap.year().into(),
-                after_gap.month() as u32,
-                after_gap.day() as u32,
-            )
-            .and_then(|d| {
-                d.and_hms_opt(
-                    after_gap.hour() as u32,
-                    after_gap.minute() as u32,
-                    0,
-                )
-            })
-                && jumped > matched
-            {
-                cursor = jumped;
-                inclusive = true;
-                continue;
-            }
+            matched.hour() as i8,
+            matched.minute() as i8,
+            0,
+            0,
+        )?;
+        let candidate = utc_minute_at_or_after(local.offset().to_timestamp(civil)?);
+        if let Some(change) = tz.following(cursor).next()
+            && change.timestamp().as_millisecond() <= candidate
+        {
+            cursor_ms = utc_minute_at_or_after(change.timestamp());
+            continue;
         }
-        let mut candidates = [earlier_zoned.timestamp(), later_zoned.timestamp()];
-        candidates.sort();
-        for ts in candidates {
-            let ms = ts.as_millisecond();
-            if ms >= min_utc_ms {
-                let zoned = ts.to_zoned(tz.clone());
-                if zoned.datetime() == civil_dt && cron_matches_at(&cron, &tz, ts)? {
-                    return Ok(Some(ms));
-                }
-            }
-        }
-        cursor = matched;
-        inclusive = false;
+        return Ok(Some(candidate));
     }
     Ok(None)
+}
+
+// Historical zone offsets and transitions may have sub-minute precision. The
+// scheduler only ticks on UTC minute boundaries; Jiff timestamps fit safely in i64 ms.
+fn utc_minute_at_or_after(ts: Timestamp) -> i64 {
+    let ms = ts.as_millisecond();
+    ms + (-ms).rem_euclid(MINUTE_MS)
 }
 
 impl<'a> CronTask<'a> {
@@ -438,6 +409,52 @@ prompt = "核查今天的日程"
         assert_eq!(
             enqueue_due(&tasks, &store, scheduled_at_ms + 24 * 60 * MINUTE_MS)?,
             2
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn next_occurrence_crosses_multiple_transitions_for_sparse_schedules() -> Result<()> {
+        assert_eq!(
+            validate_and_next_occurrence_ms(
+                "30 9 29 2 *",
+                "America/New_York",
+                ms("2025-01-01T00:00:00Z"),
+            )?,
+            Some(ms("2028-02-29T14:30:00Z"))
+        );
+        assert!(validate_and_next_occurrence_ms("* * * * *", "UTC", i64::MAX).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn next_occurrence_visits_both_sides_of_a_fold_in_utc_order() -> Result<()> {
+        let mut after = ms("2026-11-01T04:59:59Z");
+        for expected in [
+            "2026-11-01T05:00:00Z", // 01:00 EDT
+            "2026-11-01T05:30:00Z", // 01:30 EDT, not the second 01:00 yet
+            "2026-11-01T06:00:00Z", // 01:00 EST
+            "2026-11-01T06:30:00Z", // 01:30 EST
+            "2026-11-01T07:00:00Z",
+        ] {
+            let next = validate_and_next_occurrence_ms("*/30 * * * *", "America/New_York", after)?;
+            assert_eq!(next, Some(ms(expected)));
+            after = next.unwrap();
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn next_occurrence_keeps_first_real_minute_after_half_hour_gap() -> Result<()> {
+        // Lord Howe jumps from 01:59 to 02:30. Resolving 02:15 to 02:45 would
+        // incorrectly skip today's actual 02:30 occurrence.
+        assert_eq!(
+            validate_and_next_occurrence_ms(
+                "15,30 2 * * *",
+                "Australia/Lord_Howe",
+                ms("2026-10-03T15:00:00Z"),
+            )?,
+            Some(ms("2026-10-03T15:30:00Z"))
         );
         Ok(())
     }
