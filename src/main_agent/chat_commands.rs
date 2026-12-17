@@ -1,7 +1,7 @@
 use std::fmt::Write;
 
 use anyhow::{Context, Result};
-use jiff::{Timestamp, tz::TimeZone};
+use jiff::{Timestamp, civil::Date, tz::TimeZone};
 use tracing::warn;
 
 use crate::cal_client::CalTodo;
@@ -29,6 +29,8 @@ impl MainAgent {
                 warn!(command = spec.name, %err, "Telegram command failed");
                 let text = match spec.name {
                     "today" => "读取今天的日程失败，请稍后重试。".to_owned(),
+                    "tomorrow" => "读取明天的日程失败，请稍后重试。".to_owned(),
+                    "agenda" => "读取指定日期的日程失败，请稍后重试。".to_owned(),
                     "todo" => "读取待办失败，请稍后重试。".to_owned(),
                     "compact" => "生成摘要失败，已保留原上下文。".to_owned(),
                     _ => format!("/{} 执行失败，请稍后重试。", spec.name),
@@ -85,10 +87,10 @@ impl MainAgent {
             },
             ("tasks", "") => Ok((format_tasks(&self.chat_tasks(chat_id, TASK_LIMIT)?, &self.cfg.timezone)?, None)),
             ("dnd" | "mute", _) => self.dnd_command(chat_id, spec, args),
-            ("today" | "todo", "") if !self.cfg.cal.enabled => Ok((
+            ("today" | "tomorrow" | "todo", "") | ("agenda", _) if !self.cfg.cal.enabled => Ok((
                 "当前未启用 aumn-cal。可以在 aumn-agent config 的「外部服务与检索浏览器」中启用日历和待办。".into(), None,
             )),
-            ("today", "") => Ok((self.today().await?, None)),
+            ("today" | "tomorrow", "") | ("agenda", _) => Ok((self.day_agenda(spec, args).await?, None)),
             ("todo", "") => Ok((self.todos().await?, None)),
             ("help", "") => Ok((telegram_help(), None)),
             _ => Ok((format!("用法 {}", spec.usage()), None)),
@@ -261,11 +263,31 @@ impl MainAgent {
         ))
     }
 
-    async fn today(&self) -> Result<String> {
+    async fn day_agenda(&self, spec: &CommandSpec, args: &str) -> Result<String> {
         let tz = TimeZone::get(&self.cfg.timezone)?;
-        let date = Timestamp::now().to_zoned(tz.clone()).date();
+        let today = Timestamp::now().to_zoned(tz.clone()).date();
+        let (date, title, empty) = match spec.name {
+            "today" => (today, "今日日程", "今天没有日程。"),
+            "tomorrow" => (today.tomorrow()?, "明日日程", "明天没有日程。"),
+            "agenda" => {
+                // Jiff also accepts a full datetime as a Date. Require the advertised date only.
+                let Some(date) = args
+                    .parse::<Date>()
+                    .ok()
+                    .filter(|d| args.len() == 10 && d.to_string() == args && *d != Date::MAX)
+                else {
+                    return Ok(format!("用法 {}", spec.usage()));
+                };
+                (date, "日程", "当天没有日程。")
+            }
+            _ => unreachable!("not a day agenda command"),
+        };
+        // Resolve both midnights independently: the local day need not be 24 hours.
         let start = date.at(0, 0, 0, 0).to_zoned(tz.clone())?;
         let end = date.tomorrow()?.at(0, 0, 0, 0).to_zoned(tz)?;
+        if start.date() != date || end.timestamp() <= start.timestamp() {
+            return Ok(format!("{date} 在时区 {} 中不存在。", self.cfg.timezone));
+        }
         let statuses = ["confirmed", "tentative"];
         let mut events = self
             .cal
@@ -277,9 +299,9 @@ impl MainAgent {
             .await?;
         events.retain(|event| statuses.contains(&event.status.as_str()));
         events.sort_by_key(|event| (event.start_at_ms, event.end_at_ms));
-        let mut text = format!("今日日程 {date}（{}）", self.cfg.timezone);
+        let mut text = format!("{title} {date}（{}）", self.cfg.timezone);
         if events.is_empty() {
-            text.push_str("\n今天没有日程。");
+            write!(text, "\n{empty}")?;
         }
         for event in events {
             let time = if event.all_day {
