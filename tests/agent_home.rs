@@ -156,6 +156,75 @@ fn update_parses_and_errors_without_accessing_the_profile() -> Result<()> {
 }
 
 #[test]
+fn memory_cli_searches_by_scope_and_reads_the_original_lines() -> Result<()> {
+    let dir = TempDir::new()?;
+    let home = dir.path().join("user");
+    let run = || agent(&home, dir.path());
+    output(run().args(["memory", "init"]))?;
+    let profile = home.join(".aumn/agent");
+    let repo = profile.join("memory");
+    fs::write(
+        repo.join("projects/项目.md"),
+        "# Project\nintro\n## needle\n时间线\n",
+    )?;
+    fs::write(repo.join("projects/other.md"), "body needle")?;
+    fs::write(repo.join("people/needle.md"), "contact")?;
+    let read = ["memory", "read", "projects/项目.md", "--start-line", "3"];
+    assert_eq!(
+        output(run().args(read).args(["--end-line", "3"]))?,
+        "## needle\n"
+    );
+    assert!(!profile.join("data/agent.db").exists());
+
+    let search = ["memory", "search", "needle"];
+    let text = output(run().args(search))?;
+    assert!(text.contains("people/needle.md:1-1 ("));
+    assert!(text.contains("projects/other.md:1-1 ("));
+    let result = output(
+        run()
+            .env("RUST_LOG", "trace")
+            .args(search)
+            .args(["--scope", "projects", "--limit", "1", "--json"]),
+    )?;
+    let hits: Vec<serde_json::Value> = serde_json::from_str(&result)?;
+    assert_eq!(hits.len(), 1);
+    let hit = &hits[0];
+    assert_eq!(hit["rel_path"], "projects/项目.md");
+    assert_eq!(
+        (hit["start_line"].as_u64(), hit["end_line"].as_u64()),
+        (Some(3), Some(4))
+    );
+    let lines: serde_json::Value = serde_json::from_str(&output(run().args(read).arg("--json"))?)?;
+    assert_eq!(lines["content"], "## needle\n时间线\n");
+    assert_eq!(lines["start_line"], hit["start_line"]);
+    assert_eq!(lines["end_line"], hit["end_line"]);
+    assert_eq!(
+        output(run().args(search).args(["--scope", "daily", "--json"]))?.trim(),
+        "[]"
+    );
+    for args in [["--scope", "other"], ["--limit", "0"], ["--limit", "101"]] {
+        assert!(!run().args(search).args(args).output()?.status.success());
+    }
+    fs::write(repo.join("projects/long.md"), "line\n".repeat(201))?;
+    let long = ["memory", "read", "projects/long.md"];
+    let result = output(run().args(long).args(["--end-line", "201", "--json"]))?;
+    let capped: serde_json::Value = serde_json::from_str(&result)?;
+    assert_eq!(capped["end_line"], 200);
+    assert_eq!(capped["content"], "line\n".repeat(200));
+    for range in [["0", "1"], ["3", "2"]] {
+        assert!(
+            !run()
+                .args(long)
+                .args(["--start-line", range[0], "--end-line", range[1]])
+                .output()?
+                .status
+                .success()
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn profile_is_private_repeatable_and_independent_of_cwd() -> Result<()> {
     let dir = TempDir::new()?;
     let home = dir.path().join("user");
