@@ -565,12 +565,20 @@ async fn run(
             let mut code = String::new();
             std::io::stdin().read_line(&mut code)?;
             let store = Store::open(&db_path)?;
+            let had_default_chat = !cfg.channels.telegram.default_chat_id.trim().is_empty();
             let user_id = confirm_pairing(&store, &cfg.channels.telegram, &config_path, &code)
                 .with_context(|| format!("配对使用的数据库为 {}", db_path.display()))?;
-            println!(
-                "已将 Telegram 用户 {user_id} 加入 {} 的白名单。",
-                config_path.display()
-            );
+            if !had_default_chat && user_id > 0 {
+                println!(
+                    "已将 Telegram 用户 {user_id} 加入 {} 的白名单，并设为默认推送目标 (default_chat_id)。",
+                    config_path.display()
+                );
+            } else {
+                println!(
+                    "已将 Telegram 用户 {user_id} 加入 {} 的白名单。",
+                    config_path.display()
+                );
+            }
         }
         Commands::Memory { action } => run_memory_command(cfg, action).await?,
         Commands::Eval { dataset, output } => {
@@ -874,6 +882,24 @@ async fn run_daemon(cfg: AgentConfig, config_path: PathBuf) -> Result<()> {
         cal.clone(),
         cfg.timezone.clone(),
     ));
+
+    if cfg.channels.telegram.enabled
+        && cfg.channels.telegram.default_chat_id.trim().is_empty()
+        && cfg.channels.telegram.allowed_user_ids.len() > 1
+    {
+        let fallback = cfg
+            .channels
+            .telegram
+            .allowed_user_ids
+            .iter()
+            .copied()
+            .find(|&uid| uid > 0);
+        tracing::warn!(
+            allowed_count = cfg.channels.telegram.allowed_user_ids.len(),
+            ?fallback,
+            "channels.telegram.allowed_user_ids contains multiple users while default_chat_id is empty; background notifications will deterministically target the first positive user ID"
+        );
+    }
 
     let tg_channel = Arc::new(
         TelegramChannel::new(cfg.channels.telegram.clone(), store.clone())

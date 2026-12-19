@@ -141,18 +141,13 @@ struct TgChat {
 impl TelegramChannel {
     pub(crate) fn resolve_default_chat(
         cfg: &TelegramConfig,
-        store: &Store,
         first_allowed: impl FnOnce() -> Option<i64>,
     ) -> Option<String> {
         let cid = cfg.default_chat_id.trim();
         if !cid.is_empty() {
             return Some(cid.to_string());
         }
-        store
-            .resolve_fallback_chat_id("telegram")
-            .ok()
-            .flatten()
-            .or_else(|| first_allowed().map(|uid| uid.to_string()))
+        first_allowed().map(|uid| uid.to_string())
     }
 
     pub fn new(cfg: TelegramConfig, store: Store) -> Self {
@@ -306,18 +301,22 @@ impl TelegramChannel {
         Ok(None)
     }
 
-    fn allowed_user_ids(&self) -> Result<Vec<i64>> {
+    fn live_telegram_config(&self) -> Result<TelegramConfig> {
         match &self.config_path {
             Some(path) => AgentConfig::load(Some(path))
-                .map(|cfg| cfg.channels.telegram.allowed_user_ids)
+                .map(|cfg| cfg.channels.telegram)
                 .map_err(|_| {
                     anyhow!(
-                        "could not reload Telegram allowlist from {}",
+                        "could not reload Telegram config from {}",
                         path.display()
                     )
                 }),
-            None => Ok(self.cfg.allowed_user_ids.clone()),
+            None => Ok(self.cfg.clone()),
         }
+    }
+
+    fn allowed_user_ids(&self) -> Result<Vec<i64>> {
+        self.live_telegram_config().map(|cfg| cfg.allowed_user_ids)
     }
 
     pub fn is_ready(&self) -> bool {
@@ -837,11 +836,11 @@ impl Channel for TelegramChannel {
     }
 
     fn default_chat_id(&self) -> Option<String> {
-        Self::resolve_default_chat(&self.cfg, &self.store, || {
-            self.allowed_user_ids()
-                .ok()?
-                .into_iter()
-                .find(|&uid| uid > 0)
+        let cfg = self
+            .live_telegram_config()
+            .unwrap_or_else(|_| self.cfg.clone());
+        Self::resolve_default_chat(&cfg, || {
+            cfg.allowed_user_ids.iter().copied().find(|&uid| uid > 0)
         })
     }
 

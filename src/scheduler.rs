@@ -324,7 +324,7 @@ impl Scheduler {
 
     fn briefing_chat_id(&self) -> Option<String> {
         let cfg = &self.cfg.channels.telegram;
-        TelegramChannel::resolve_default_chat(cfg, &self.store, || {
+        TelegramChannel::resolve_default_chat(cfg, || {
             cfg.allowed_user_ids.iter().copied().find(|&uid| uid > 0)
         })
     }

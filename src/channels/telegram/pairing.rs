@@ -122,24 +122,39 @@ fn append_allowed_user(path: &Path, user_id: i64, env_ids: Vec<i64>) -> Result<(
         .context("channels must be a TOML table")?
         .entry("telegram")
         .or_insert_with(|| Item::Table(Table::new()));
-    let ids = telegram
+    let telegram_table = telegram
         .as_table_like_mut()
-        .context("channels.telegram must be a TOML table")?
-        .entry("allowed_user_ids")
-        .or_insert_with(|| value(Array::new()))
-        .as_array_mut()
-        .context("channels.telegram.allowed_user_ids must be an array")?;
-    ensure!(
-        ids.iter().all(|id| id.is_integer()),
-        "Telegram allowlist must contain numeric user IDs"
-    );
-    if ids.is_empty() {
-        for id in env_ids {
-            ids.push(id);
+        .context("channels.telegram must be a TOML table")?;
+    {
+        let ids = telegram_table
+            .entry("allowed_user_ids")
+            .or_insert_with(|| value(Array::new()))
+            .as_array_mut()
+            .context("channels.telegram.allowed_user_ids must be an array")?;
+        ensure!(
+            ids.iter().all(|id| id.is_integer()),
+            "Telegram allowlist must contain numeric user IDs"
+        );
+        if ids.is_empty() {
+            for id in env_ids {
+                ids.push(id);
+            }
+        }
+        if !ids.iter().any(|id| id.as_integer() == Some(user_id)) {
+            ids.push(user_id);
         }
     }
-    if !ids.iter().any(|id| id.as_integer() == Some(user_id)) {
-        ids.push(user_id);
+    let has_default_chat = match telegram_table.get("default_chat_id") {
+        None => false,
+        Some(item) => {
+            let s = item
+                .as_str()
+                .context("channels.telegram.default_chat_id must be a string")?;
+            !s.trim().is_empty()
+        }
+    };
+    if !has_default_chat && user_id > 0 {
+        telegram_table.insert("default_chat_id", value(user_id.to_string()));
     }
     let parent = path
         .parent()
@@ -187,4 +202,71 @@ fn append_allowed_user(path: &Path, user_id: i64, env_ids: Vec<i64>) -> Result<(
     #[cfg(unix)]
     fs::File::open(parent)?.sync_all()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pairing_populates_default_chat_id_when_missing_or_blank_and_preserves_existing() -> Result<()>
+    {
+        let tmp = tempfile::tempdir()?;
+        let cfg_path = tmp.path().join("agent.toml");
+
+        // 1) Missing default_chat_id: first pairing writes default_chat_id = "10001".
+        append_allowed_user(&cfg_path, 10001, Vec::new())?;
+        let parsed = crate::config::AgentConfig::load(Some(&cfg_path))?;
+        assert_eq!(parsed.channels.telegram.allowed_user_ids, vec![10001]);
+        assert_eq!(parsed.channels.telegram.default_chat_id, "10001");
+
+        // 2) Second pairing keeps default_chat_id = "10001" while appending 20002.
+        append_allowed_user(&cfg_path, 20002, Vec::new())?;
+        let parsed = crate::config::AgentConfig::load(Some(&cfg_path))?;
+        assert_eq!(
+            parsed.channels.telegram.allowed_user_ids,
+            vec![10001, 20002]
+        );
+        assert_eq!(parsed.channels.telegram.default_chat_id, "10001");
+
+        // 3) Blank default_chat_id = "   " is replaced by the paired user_id.
+        let blank_path = tmp.path().join("blank.toml");
+        fs::write(
+            &blank_path,
+            "[channels.telegram]\nallowed_user_ids = []\ndefault_chat_id = \"   \"\n",
+        )?;
+        append_allowed_user(&blank_path, 30003, Vec::new())?;
+        let parsed = crate::config::AgentConfig::load(Some(&blank_path))?;
+        assert_eq!(parsed.channels.telegram.allowed_user_ids, vec![30003]);
+        assert_eq!(parsed.channels.telegram.default_chat_id, "30003");
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_default_chat_is_deterministic_regardless_of_recent_inbound_messages() -> Result<()> {
+        let store = Store::open_in_memory()?;
+        store.enqueue_inbound_update(&InboundUpdateRecord {
+            channel: "telegram".into(),
+            update_id: 99,
+            kind: "message".into(),
+            chat_id: "999999".into(),
+            user_id: "999999".into(),
+            callback_id: None,
+            payload_text: "hello from second user".into(),
+            status: "done".into(),
+            created_at_ms: now_ms(),
+            updated_at_ms: now_ms(),
+        })?;
+        let cfg = TelegramConfig {
+            enabled: true,
+            bot_token: Some("tok".into()),
+            allowed_user_ids: vec![-100, 111111, 999999],
+            default_chat_id: String::new(),
+            ..TelegramConfig::default()
+        };
+        let tg = TelegramChannel::new(cfg, store);
+        use crate::channels::Channel;
+        assert_eq!(tg.default_chat_id().as_deref(), Some("111111"));
+        Ok(())
+    }
 }
