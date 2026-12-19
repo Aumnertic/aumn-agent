@@ -141,6 +141,25 @@ enum MemorySubcommands {
 }
 
 #[derive(Debug, Subcommand)]
+enum InstanceSubcommands {
+    /// Register an existing (or newly created) Linux system account as an isolated aumn-agent instance
+    Add {
+        /// Target Linux system username (e.g. alice)
+        user: String,
+        /// Create the Linux user and home directory (`useradd -m`) if it does not exist yet
+        #[arg(long)]
+        create_user: bool,
+    },
+    /// Unregister an instance account, disable its `aumn-agent@<user>` unit, and remove the home deny ACL (keeps user & data)
+    Remove {
+        /// Target Linux system username
+        user: String,
+    },
+    /// List registered instances in `isolation.group` with home mode, POSIX ACL, peer reachability, and systemd unit state
+    List,
+}
+
+#[derive(Debug, Subcommand)]
 enum Commands {
     /// Initialize ~/.aumn/agent with private settings, bundled skills and prompts
     Init,
@@ -223,6 +242,11 @@ enum Commands {
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         dry_run: bool,
     },
+    /// Manage Linux multi-instance accounts, `aumn-agents` group membership, home POSIX ACLs, and `aumn-agent@.service`
+    Instance {
+        #[command(subcommand)]
+        action: InstanceSubcommands,
+    },
     /// Inspect patrol_runs wakeup/delivery ratios, active watch_rules, and subagent task history
     Stats {
         #[arg(long, default_value_t = 20)]
@@ -299,6 +323,9 @@ fn main() -> Result<()> {
     if let Some(Commands::Config { action }) = cli.command {
         return handle_config_command(&config_path, action);
     }
+    if let Some(Commands::Instance { action }) = cli.command {
+        return handle_instance_command(cli.config.as_deref(), action);
+    }
     let standard =
         cli.config.is_none() || aumn_agent::config::home::is_profile_config(&config_path);
     if matches!(cli.command, Some(Commands::Init)) {
@@ -324,6 +351,35 @@ fn main() -> Result<()> {
         }
     }
     run(cli, config_path, profile_environment)
+}
+
+fn handle_instance_command(
+    explicit_config: Option<&std::path::Path>,
+    action: InstanceSubcommands,
+) -> Result<()> {
+    let iso = match explicit_config {
+        Some(path) => AgentConfig::load(Some(path))?.isolation,
+        None => aumn_agent::config::IsolationConfig::default(),
+    };
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (iso, action);
+        anyhow::bail!("`aumn-agent instance` 仅支持 Linux 多实例部署");
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use aumn_agent::isolation::instance;
+        match action {
+            InstanceSubcommands::Add { user, create_user } => instance::add_instance(
+                &iso.group,
+                &iso.root_equivalent_groups,
+                &user,
+                create_user,
+            ),
+            InstanceSubcommands::Remove { user } => instance::remove_instance(&iso.group, &user),
+            InstanceSubcommands::List => instance::list_instances(&iso.group),
+        }
+    }
 }
 
 fn handle_config_command(config_path: &std::path::Path, action: Option<ConfigCommand>) -> Result<()> {
@@ -548,6 +604,7 @@ async fn run(
         Commands::Init
         | Commands::Update { .. }
         | Commands::Config { .. }
+        | Commands::Instance { .. }
         | Commands::Deps { .. }
         | Commands::Doctor { .. } => {
             unreachable!("handled before loading the service")

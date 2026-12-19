@@ -15,6 +15,8 @@
 #[cfg(target_os = "linux")]
 pub mod acl;
 #[cfg(target_os = "linux")]
+pub mod instance;
+#[cfg(target_os = "linux")]
 pub mod peers;
 #[cfg(target_os = "linux")]
 pub mod privs;

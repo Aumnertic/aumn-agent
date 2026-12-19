@@ -1,0 +1,22 @@
+[Unit]
+Description=aumn-agent Personal Asynchronous Assistant Daemon (%i)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=%i
+Group=%i
+# Note: Do NOT add shared SupplementaryGroups=aumn-hub aumn-cal in multi-instance deployments,
+# or every user's instance would connect to the same shared inbox and calendar sockets!
+# Keep hub.enabled / cal.enabled false until per-user hub/cal endpoints are configured.
+WorkingDirectory=%h
+UMask=0077
+ExecStart=/usr/local/bin/aumn-agent serve
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
