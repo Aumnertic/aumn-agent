@@ -1022,6 +1022,7 @@ impl Channel for TelegramChannel {
             .unwrap_or(0);
 
         info!(offset, "TelegramChannel long-polling started");
+        let mut tracker = PollConflictTracker::default();
 
         loop {
             if shutdown.is_cancelled() {
@@ -1043,17 +1044,59 @@ impl Channel for TelegramChannel {
                     Ok(v) => v,
                     Err(err) => {
                         warn!(error = %err, "Telegram getUpdates transient error; retrying in 3s");
-                        tokio::time::sleep(Duration::from_secs(3)).await;
+                        tokio::select! {
+                            biased;
+                            _ = shutdown.cancelled() => return Ok(()),
+                            _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+                        }
                         continue;
                     }
                 },
             };
 
             let Some(mut updates) = env.result else {
-                warn!(desc = ?env.description, "Telegram getUpdates non-ok");
-                tokio::time::sleep(Duration::from_secs(3)).await;
+                if let Some(kind) = classify_get_updates_conflict(env.error_code, env.description.as_deref()) {
+                    let (delay, should_log_error) = tracker.record_conflict(std::time::Instant::now());
+                    if should_log_error {
+                        match kind {
+                            GetUpdatesConflict::OtherPoller => error!(
+                                error_code = ?env.error_code,
+                                desc = ?env.description,
+                                retry_in_secs = delay.as_secs(),
+                                "Telegram Bot 正被另一个实例或进程轮询 (HTTP 409 Conflict)；每个 aumn-agent 实例需要独立的 Bot Token"
+                            ),
+                            GetUpdatesConflict::ActiveWebhook => error!(
+                                error_code = ?env.error_code,
+                                desc = ?env.description,
+                                retry_in_secs = delay.as_secs(),
+                                "Telegram Bot 已启用 Webhook (HTTP 409 Conflict)，无法进行 getUpdates 长轮询；请先移除 Webhook 或更换独立的 Bot Token"
+                            ),
+                        }
+                    } else {
+                        debug!(
+                            error_code = ?env.error_code,
+                            desc = ?env.description,
+                            retry_in_secs = delay.as_secs(),
+                            "Telegram getUpdates 409 conflict persists; backing off"
+                        );
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = shutdown.cancelled() => return Ok(()),
+                        _ = tokio::time::sleep(delay) => {}
+                    }
+                } else {
+                    tracker.reset();
+                    warn!(error_code = ?env.error_code, desc = ?env.description, "Telegram getUpdates non-ok");
+                    tokio::select! {
+                        biased;
+                        _ = shutdown.cancelled() => return Ok(()),
+                        _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+                    }
+                }
                 continue;
             };
+            tracker.reset();
 
             if updates.is_empty() {
                 if self.cfg.poll_timeout_secs == 0 {
@@ -1150,5 +1193,217 @@ impl Channel for TelegramChannel {
             }
             offset = next_offset;
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GetUpdatesConflict {
+    OtherPoller,
+    ActiveWebhook,
+}
+
+fn classify_get_updates_conflict(
+    error_code: Option<u16>,
+    description: Option<&str>,
+) -> Option<GetUpdatesConflict> {
+    let desc_lower = description.unwrap_or_default().to_ascii_lowercase();
+    let is_409 = error_code == Some(409) || desc_lower.contains("conflict:");
+    if !is_409 {
+        return None;
+    }
+    if desc_lower.contains("webhook") {
+        Some(GetUpdatesConflict::ActiveWebhook)
+    } else {
+        Some(GetUpdatesConflict::OtherPoller)
+    }
+}
+
+#[derive(Debug, Default)]
+struct PollConflictTracker {
+    consecutive: u32,
+    last_logged_at: Option<std::time::Instant>,
+}
+
+impl PollConflictTracker {
+    const LOG_COOLDOWN: Duration = Duration::from_secs(10 * 60);
+    const BACKOFF_STEPS_SECS: [u64; 5] = [3, 6, 12, 30, 60];
+
+    fn record_conflict(&mut self, now: std::time::Instant) -> (Duration, bool) {
+        let idx = (self.consecutive as usize).min(Self::BACKOFF_STEPS_SECS.len() - 1);
+        let delay = Duration::from_secs(Self::BACKOFF_STEPS_SECS[idx]);
+        self.consecutive = self.consecutive.saturating_add(1);
+        // Log error! once consecutive conflicts reach 2 (avoiding transient restart overlap noise)
+        // and rate-limit subsequent error! logs to once per 10 minutes.
+        let should_log = if self.consecutive < 2 {
+            false
+        } else {
+            match self.last_logged_at {
+                None => {
+                    self.last_logged_at = Some(now);
+                    true
+                }
+                Some(prev) if now.saturating_duration_since(prev) >= Self::LOG_COOLDOWN => {
+                    self.last_logged_at = Some(now);
+                    true
+                }
+                Some(_) => false,
+            }
+        };
+        (delay, should_log)
+    }
+
+    fn reset(&mut self) {
+        self.consecutive = 0;
+        self.last_logged_at = None;
+    }
+}
+
+#[cfg(test)]
+mod conflict_tests {
+    use super::*;
+
+    #[test]
+    fn classify_conflict_distinguishes_poller_webhook_and_non_conflict() {
+        assert_eq!(
+            classify_get_updates_conflict(
+                Some(409),
+                Some("Conflict: terminated by other getUpdates request; make sure that only one bot instance is running")
+            ),
+            Some(GetUpdatesConflict::OtherPoller)
+        );
+        assert_eq!(
+            classify_get_updates_conflict(
+                Some(409),
+                Some("Conflict: can't use getUpdates method while webhook is active; use deleteWebhook to delete the webhook first")
+            ),
+            Some(GetUpdatesConflict::ActiveWebhook)
+        );
+        assert_eq!(
+            classify_get_updates_conflict(Some(502), Some("Bad Gateway")),
+            None
+        );
+    }
+
+    #[test]
+    fn conflict_tracker_escalates_backoff_to_60s_and_rate_limits_error_logs() {
+        let mut tracker = PollConflictTracker::default();
+        let t0 = std::time::Instant::now();
+
+        // 1st conflict: transient overlap tolerance (3s, no error! yet)
+        let (d1, log1) = tracker.record_conflict(t0);
+        assert_eq!(d1, Duration::from_secs(3));
+        assert!(!log1);
+
+        // 2nd consecutive conflict: 6s backoff, emits error!
+        let (d2, log2) = tracker.record_conflict(t0 + Duration::from_secs(3));
+        assert_eq!(d2, Duration::from_secs(6));
+        assert!(log2);
+
+        // 3rd, 4th, 5th, 6th: escalates 12s -> 30s -> 60s -> 60s, suppressed within 10m cooldown
+        let (d3, log3) = tracker.record_conflict(t0 + Duration::from_secs(9));
+        assert_eq!(d3, Duration::from_secs(12));
+        assert!(!log3);
+
+        let (d4, log4) = tracker.record_conflict(t0 + Duration::from_secs(21));
+        assert_eq!(d4, Duration::from_secs(30));
+        assert!(!log4);
+
+        let (d5, log5) = tracker.record_conflict(t0 + Duration::from_secs(51));
+        assert_eq!(d5, Duration::from_secs(60));
+        assert!(!log5);
+
+        let (d6, log6) = tracker.record_conflict(t0 + Duration::from_secs(111));
+        assert_eq!(d6, Duration::from_secs(60));
+        assert!(!log6);
+
+        // After 10 minutes since first logged error, emits error! again
+        let (d7, log7) = tracker.record_conflict(t0 + Duration::from_secs(3 + 600));
+        assert_eq!(d7, Duration::from_secs(60));
+        assert!(log7);
+
+        // Reset restores initial backoff and log state
+        tracker.reset();
+        let (d_after, log_after) = tracker.record_conflict(t0 + Duration::from_secs(700));
+        assert_eq!(d_after, Duration::from_secs(3));
+        assert!(!log_after);
+    }
+
+    #[tokio::test]
+    async fn inbound_loop_survives_mock_409_conflict_and_recovers_when_cleared() -> Result<()> {
+        use axum::{Json, Router, routing::post};
+        use serde_json::json;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&calls);
+        let app = Router::new()
+            .route(
+                "/bottest_tok/getMe",
+                post(|| async { Json(json!({ "ok": true, "result": { "username": "bot" } })) }),
+            )
+            .route(
+                "/bottest_tok/setMyCommands",
+                post(|| async { Json(json!({ "ok": true, "result": true })) }),
+            )
+            .route(
+                "/bottest_tok/getUpdates",
+                post(move || {
+                    let c = Arc::clone(&calls_ref);
+                    async move {
+                        let n = c.fetch_add(1, Ordering::SeqCst);
+                        if n == 0 {
+                            Json(json!({
+                                "ok": false,
+                                "error_code": 409,
+                                "description": "Conflict: terminated by other getUpdates request"
+                            }))
+                        } else {
+                            Json(json!({
+                                "ok": true,
+                                "result": [{
+                                    "update_id": 42,
+                                    "message": {
+                                        "message_id": 1,
+                                        "from": { "id": 1001, "is_bot": false },
+                                        "chat": { "id": 1001, "type": "private" },
+                                        "text": "hello after conflict"
+                                    }
+                                }]
+                            }))
+                        }
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let base_url = format!("http://{}", listener.local_addr()?);
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let store = Store::open_in_memory()?;
+        let cfg = TelegramConfig {
+            enabled: true,
+            api_base_url: base_url,
+            bot_token: Some("test_tok".into()),
+            allowed_user_ids: vec![1001],
+            default_chat_id: "1001".into(),
+            poll_timeout_secs: 0,
+        };
+        let tg = Arc::new(TelegramChannel::new(cfg, store.clone()));
+        let cal = crate::cal_client::CalClient::new(&AgentConfig::default().cal)?;
+        let router = Arc::new(CardRouter::new(store, cal, "UTC"));
+        let (tx, mut rx) = crate::mailbox::MainMailbox::channel(8);
+        let shutdown = CancellationToken::new();
+        let poller = tokio::spawn(tg.run_inbound_loop(tx, router, shutdown.clone()));
+
+        let ev = tokio::time::timeout(Duration::from_secs(6), rx.recv())
+            .await?
+            .expect("expected update after 409 recovery");
+        assert!(matches!(
+            ev,
+            MainEvent::UserChat { text, .. } if text == "hello after conflict"
+        ));
+        assert!(calls.load(Ordering::SeqCst) >= 2);
+        shutdown.cancel();
+        poller.await??;
+        Ok(())
     }
 }
