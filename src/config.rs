@@ -42,6 +42,9 @@ pub struct AgentConfig {
     pub research: ProactiveResearchConfig,
     pub tavily: TavilyConfig,
     pub browser: BrowserConfig,
+    pub isolation: IsolationConfig,
+    #[serde(skip)]
+    pub runtime_isolated_homes: std::sync::Arc<[PathBuf]>,
 }
 
 impl Default for AgentConfig {
@@ -69,6 +72,8 @@ impl Default for AgentConfig {
             research: ProactiveResearchConfig::default(),
             tavily: TavilyConfig::default(),
             browser: BrowserConfig::default(),
+            isolation: IsolationConfig::default(),
+            runtime_isolated_homes: std::sync::Arc::from([]),
         }
     }
 }
@@ -304,6 +309,30 @@ impl Default for HooksConfig {
             script_timeout_secs: 15,
             max_consecutive_failures: 3,
             seed_builtins: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IsolationConfig {
+    pub group: String,
+    pub extra_private_roots: Vec<PathBuf>,
+    pub root_equivalent_groups: Vec<String>,
+}
+
+impl Default for IsolationConfig {
+    fn default() -> Self {
+        Self {
+            group: "aumn-agents".to_string(),
+            extra_private_roots: Vec::new(),
+            root_equivalent_groups: vec![
+                "docker".to_string(),
+                "lxd".to_string(),
+                "incus".to_string(),
+                "libvirt".to_string(),
+                "disk".to_string(),
+            ],
         }
     }
 }
@@ -1637,6 +1666,9 @@ impl AgentConfig {
         self.skills.dir = resolve(&self.skills.dir);
         self.memory.repo_path = resolve(&self.memory.repo_path);
         for root in &mut self.inspect.allowed_roots {
+            *root = resolve(root);
+        }
+        for root in &mut self.isolation.extra_private_roots {
             *root = resolve(root);
         }
         for root in &mut self.workspace.allowed_roots {

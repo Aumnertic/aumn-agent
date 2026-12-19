@@ -1976,6 +1976,28 @@ impl ConfigWorkspace {
             &[],
         );
 
+        push(
+            &mut entries,
+            "isolation.group",
+            json!(eff.isolation.group),
+            false,
+            &[],
+        );
+        push(
+            &mut entries,
+            "isolation.extra_private_roots",
+            json!(paths_to_strings(&eff.isolation.extra_private_roots)),
+            false,
+            &[],
+        );
+        push(
+            &mut entries,
+            "isolation.root_equivalent_groups",
+            json!(eff.isolation.root_equivalent_groups),
+            false,
+            &[],
+        );
+
         // MCP
         let mcp_file_source = if self.profile_mode {
             ValueSource::McpToml
@@ -3415,7 +3437,8 @@ impl ConfigWorkspace {
             | "models.acp_coder.default_workspace"
             | "hooks.state_dir"
             | "memory.repo_path"
-            | "skills.dir" => ValSpec::Set(TomlValue::from(raw_val.trim()), false),
+            | "skills.dir"
+            | "isolation.group" => ValSpec::Set(TomlValue::from(raw_val.trim()), false),
 
             "models.worker.provider" => {
                 validate_provider_name(key, raw_val, false)?;
@@ -3628,7 +3651,9 @@ impl ConfigWorkspace {
             | "channels.onebot.allowed_user_ids"
             | "models.acp_coder.allowed_roots"
             | "workspace.allowed_roots"
-            | "inspect.allowed_roots" => {
+            | "inspect.allowed_roots"
+            | "isolation.extra_private_roots"
+            | "isolation.root_equivalent_groups" => {
                 let items = parse_string_list(raw_val)?;
                 ValSpec::Set(strings_to_toml_array(&items), false)
             }
@@ -4101,6 +4126,9 @@ fn validate_known_agent_toml_key(key: &str) -> Result<()> {
             | "inspect.allowed_roots"
             | "inspect.max_output_bytes"
             | "inspect.git_timeout_ms"
+            | "isolation.group"
+            | "isolation.extra_private_roots"
+            | "isolation.root_equivalent_groups"
     );
     ensure!(known, "未知的配置项 `{key}`");
     Ok(())

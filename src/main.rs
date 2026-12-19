@@ -845,7 +845,19 @@ async fn run_memory_command(mut cfg: AgentConfig, action: MemorySubcommands) -> 
     Ok(())
 }
 
-async fn run_daemon(cfg: AgentConfig, config_path: PathBuf) -> Result<()> {
+async fn run_daemon(mut cfg: AgentConfig, config_path: PathBuf) -> Result<()> {
+    let isolation_state = aumn_agent::isolation::IsolationState::preflight(&cfg)?;
+    if isolation_state.active {
+        tracing::info!(
+            group = %isolation_state.group_name,
+            gid = ?isolation_state.group_gid,
+            peers = isolation_state.isolated_peer_homes.len(),
+            no_new_privs = isolation_state.no_new_privs,
+            "Linux multi-instance home directory ACL isolation active"
+        );
+        cfg.runtime_isolated_homes = Arc::clone(&isolation_state.isolated_peer_homes);
+    }
+
     let store = Store::open(&cfg.db_path)?;
     let daemon_lock = std::fs::File::options()
         .read(true)
@@ -968,6 +980,66 @@ async fn run_daemon(cfg: AgentConfig, config_path: PathBuf) -> Result<()> {
 
     let shutdown = CancellationToken::new();
     main_agent.spawn_outbox_recovery(mailbox_tx.clone(), shutdown.clone());
+
+    if isolation_state.active {
+        let iso_clone = isolation_state;
+        let store_recheck = store.clone();
+        let tx_recheck = mailbox_tx.clone();
+        let tg_recheck = Arc::clone(&tg_channel);
+        let sd_recheck = shutdown.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(3600));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // Skip immediate tick at t=0 since preflight just ran.
+            tick.tick().await;
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = sd_recheck.cancelled() => return,
+                    _ = tick.tick() => {}
+                }
+                match iso_clone.recheck() {
+                    Ok(issues) if !issues.is_empty() => {
+                        let summary = issues.join("；");
+                        tracing::error!(
+                            issues = %summary,
+                            "multi-instance runtime isolation recheck detected a violation"
+                        );
+                        if tg_recheck.is_ready()
+                            && let Some(chat_id) = tg_recheck.default_chat_id()
+                        {
+                            let hour_bucket = aumn_agent::store::now_ms() / 3_600_000;
+                            let delivery_id = format!("outbox_isolation_alert_{hour_bucket}");
+                            let payload = serde_json::json!({
+                                "channel": "telegram",
+                                "chat_id": chat_id,
+                                "text": format!("⚠️ 多实例隔离巡检告警：{summary}"),
+                            });
+                            if let Ok(payload_json) = serde_json::to_string(&payload) {
+                                let record = aumn_agent::store::OutboundDeliveryRecord {
+                                    delivery_id: delivery_id.clone(),
+                                    kind: "chat_reply".into(),
+                                    payload_json,
+                                    status: "pending".into(),
+                                    created_at_ms: aumn_agent::store::now_ms(),
+                                    updated_at_ms: aumn_agent::store::now_ms(),
+                                };
+                                if store_recheck.insert_outbound_delivery(&record).is_ok() {
+                                    let _ = tx_recheck.try_send(
+                                        aumn_agent::mailbox::MainEvent::OutboxReady { delivery_id },
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        tracing::error!(%err, "multi-instance runtime isolation recheck failed");
+                    }
+                }
+            }
+        });
+    }
 
     // 1. Start 08:30 / 21:30 Briefing & two-phase crash-safe Reminder Scheduler
     scheduler.spawn_background_loop(shutdown.clone());

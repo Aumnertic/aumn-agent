@@ -6,6 +6,7 @@ pub mod eval;
 pub mod gate;
 pub mod hooks;
 pub mod inbox_client;
+pub mod isolation;
 pub mod mailbox;
 pub mod main_agent;
 pub mod mcp;
