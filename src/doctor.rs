@@ -210,6 +210,7 @@ async fn check_runtime(
 
     let policy = WorkspacePolicy::background(cfg);
     report.check("前台访问模式", Ok(cfg.workspace.main_mode.as_str()), "");
+    check_multi_instance_isolation(report, cfg);
     let cwd = policy.default_cwd();
     report.check(
         "主 Agent 工作目录",
@@ -262,6 +263,31 @@ async fn check_runtime(
         report.check("命令审查模型可用性", probe, "检查服务账号的模型连接");
     } else {
         report.skip("命令审查模型可用性", "缺少审查模型凭据");
+    }
+}
+
+fn check_multi_instance_isolation(report: &mut Report, cfg: &AgentConfig) {
+    let diag = crate::isolation::IsolationState::diagnose(cfg);
+    if !diag.active {
+        if let Some(hint) = &diag.inactive_hint {
+            if hint.contains("疑似存在其他用户") {
+                println!("[WARN] 多实例隔离 · {hint}");
+            } else {
+                report.skip("多实例隔离", hint);
+            }
+        } else {
+            report.skip("多实例隔离", "未启用");
+        }
+        if let Some(bwrap) = &diag.setuid_bwrap {
+            println!(
+                "[WARN] NO_NEW_PRIVS 提权防护 · `{}` 为 setuid 安装，serve 将跳过 PR_SET_NO_NEW_PRIVS；建议开启系统非特权用户命名空间",
+                bwrap.display()
+            );
+        }
+        return;
+    }
+    for (label, res, fix) in diag.checks {
+        report.check(&label, res.map_err(|e| anyhow::anyhow!("{e}")), &fix);
     }
 }
 
@@ -712,6 +738,21 @@ fn check_credentials(report: &mut Report, cfg: &AgentConfig) {
             configured(&cfg.channels.telegram.bot_token),
             "配置 TELEGRAM_BOT_TOKEN",
         );
+        if cfg.channels.telegram.default_chat_id.trim().is_empty()
+            && cfg.channels.telegram.allowed_user_ids.len() > 1
+        {
+            let first = cfg
+                .channels
+                .telegram
+                .allowed_user_ids
+                .iter()
+                .copied()
+                .find(|&id| id > 0);
+            println!(
+                "[WARN] Telegram 默认推送目标 · allowed_user_ids 含 {} 个用户但 default_chat_id 为空；后台通知将固定发给第一个正数 ID ({first:?})。建议显式运行 `aumn-agent config set channels.telegram.default_chat_id <chat_id>`",
+                cfg.channels.telegram.allowed_user_ids.len()
+            );
+        }
     } else {
         report.skip("Telegram Bot", "channels.telegram.enabled 已关闭");
     }

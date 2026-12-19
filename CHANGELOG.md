@@ -7,13 +7,16 @@ All notable changes to `aumn-agent` are documented in this file.
 ### Added
 - 新增中文快速开始指南与 MIT 许可。新档案默认独立运行，配置主模型和 Telegram 即可开始私聊。Hub、Cal 与编码子代理可以分别启用。
 - 配置向导提供快捷设置、逐项设置、保存前缺项提示和可选的模型与 Telegram 试连。配置面板显示当前接入状态。内置身份提示词使用配置的称呼。
+- 新增 Linux 多实例隔离与开通工具（`aumn-agent instance add|remove|list`、`deploy/aumn-agent@.service`、`[isolation]` 配置段与 `MULTI_INSTANCE.md`）：通过 `aumn-agents` 附加组与拒绝型 POSIX ACL（`g:aumn-agents:---`）在内核层阻断同类实例互访家目录（所有档位均生效，不影响普通系统用户），配合 `PR_SET_NO_NEW_PRIVS`、高危提权组拦截、每小时运行期复查与 `doctor` 多实例自检。无 `aumn-agents` 组的单实例主机自动跳过隔离检查。
 
 ### Changed
 - 新档案使用工作区写入模式，后台 Worker 和巡检默认跟随主模型，主动研究及晨晚简报默认关闭。已有配置保留原来的服务和权限默认值。
 - Linux x86-64 自更新默认匿名读取公开 Release，仍可通过环境变量提供令牌。
+- **确定性后台推送目标**：移除 `default_chat_id` 为空时按“最近私聊消息”动态猜测收件人的兜底逻辑；首次 `telegram pair` 配对时若 `default_chat_id` 为空会自动写入配对用户的私聊 ID，未显式配置 `default_chat_id` 时固定回退到 `allowed_user_ids` 中第一个正数用户 ID。
 
 ### Fixed
 - 处理 SIGTERM，让守护进程在停止时走与 Ctrl+C 相同的收尾流程。
+- 识别 Telegram `getUpdates` 的 HTTP 409 冲突（多实例共用同一 Bot Token 或已启用 Webhook），输出明确错误提示并按 3s→60s 指数退避重试与 10 分钟限频日志。
 
 ## [0.4.1] - 2026-12-12
 

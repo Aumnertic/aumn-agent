@@ -96,7 +96,7 @@ aumn-agent config set research.enabled false
 
 ## 数据和权限
 
-默认目录为 `~/.aumn/agent/`。每个系统账号有自己的配置和历史记录。
+默认目录为 `~/.aumn/agent/`。每个系统账号有自己的配置和历史记录。需要在同一台 Linux 主机上为多个用户分别运行实例时，可使用 `sudo aumn-agent instance add <user>` 配置基于 `aumn-agents` 组与 POSIX ACL 的家目录底线隔离，详见[多实例部署指南](MULTI_INSTANCE.md)。
 
 | 路径 | 内容 |
 | --- | --- |
