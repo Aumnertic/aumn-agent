@@ -62,6 +62,7 @@ pub struct WorkspacePolicy {
     write_roots: Vec<PathBuf>,
     memory_root: PathBuf,
     private_paths: Vec<PathBuf>,
+    isolated_homes: Arc<[PathBuf]>,
     foreground: bool,
     pub(crate) mode: MainMode,
     shell_timeout: Duration,
@@ -134,6 +135,7 @@ impl WorkspacePolicy {
             write_roots,
             memory_root,
             private_paths,
+            isolated_homes: Arc::clone(&cfg.runtime_isolated_homes),
             foreground: false,
             mode: MainMode::WorkspaceWrite,
             shell_timeout: Duration::from_secs(cfg.workspace.shell_timeout_secs.max(1)),
@@ -141,6 +143,11 @@ impl WorkspacePolicy {
             max_output_bytes: cfg.workspace.max_output_bytes.max(1024),
             receipt_store: None,
         }
+    }
+
+    pub fn with_isolated_homes(mut self, homes: Arc<[PathBuf]>) -> Self {
+        self.isolated_homes = homes;
+        self
     }
 
     pub fn with_store(mut self, store: Store) -> Self {
@@ -229,6 +236,15 @@ impl WorkspacePolicy {
     }
 
     fn validate_not_private(&self, canonical: &Path) -> Result<()> {
+        for peer_home in self.isolated_homes.iter() {
+            let protected = canonicalize_best_effort(peer_home);
+            ensure!(
+                !canonical.starts_with(peer_home)
+                    && !canonical.starts_with(&protected)
+                    && !same_file(&protected, canonical),
+                "该路径属于另一个 aumn-agent 实例，已被隔离"
+            );
+        }
         for private in &self.private_paths {
             let protected = canonicalize_best_effort(private);
             ensure!(
@@ -1337,6 +1353,53 @@ mod foreground_tests {
                     .is_err()
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn isolated_peer_homes_return_friendly_error_across_all_modes() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let own_ws = tmp.path().join("alice/workspace");
+        let peer_home = tmp.path().join("bob");
+        let normal_home = tmp.path().join("carol");
+        fs::create_dir_all(&own_ws)?;
+        fs::create_dir_all(&peer_home)?;
+        fs::create_dir_all(&normal_home)?;
+        let peer_file = peer_home.join("notes.txt");
+        let normal_file = normal_home.join("public.txt");
+        fs::write(&peer_file, "secret")?;
+        fs::write(&normal_file, "hello")?;
+
+        let mut cfg = AgentConfig::default();
+        cfg.workspace.allowed_roots = vec![own_ws.clone()];
+        cfg.runtime_isolated_homes = Arc::from(vec![peer_home.clone()]);
+
+        for mode in [MainMode::WorkspaceWrite, MainMode::FullAccess] {
+            let policy = WorkspacePolicy::foreground(&cfg, mode);
+            let read_err = policy
+                .resolve_read_path(peer_file.to_str().unwrap())
+                .unwrap_err()
+                .to_string();
+            assert!(
+                read_err.contains("该路径属于另一个 aumn-agent 实例，已被隔离"),
+                "mode {mode:?} read error: {read_err}"
+            );
+            let write_err = policy
+                .resolve_write_path(peer_home.join("new.txt").to_str().unwrap())
+                .unwrap_err()
+                .to_string();
+            assert!(
+                write_err.contains("该路径属于另一个 aumn-agent 实例，已被隔离"),
+                "mode {mode:?} write error: {write_err}"
+            );
+        }
+
+        // In FullAccess, normal non-instance user directories remain accessible
+        let full = WorkspacePolicy::foreground(&cfg, MainMode::FullAccess);
+        assert_eq!(
+            full.resolve_read_path(normal_file.to_str().unwrap())?,
+            normal_file.canonicalize()?
+        );
         Ok(())
     }
 }
