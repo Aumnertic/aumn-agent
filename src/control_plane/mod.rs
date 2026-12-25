@@ -9,6 +9,8 @@
 #![forbid(unsafe_code)]
 
 pub mod approvals;
+pub mod cli_admin;
+pub mod client;
 pub mod config_editor;
 pub mod dag_svg;
 pub mod error;
@@ -23,6 +25,8 @@ pub mod server;
 pub mod sessions;
 pub mod sse;
 pub mod storage;
+pub mod studio_assets;
+pub mod studio_ui;
 pub mod tasks;
 pub mod traces_finops;
 
@@ -128,6 +132,7 @@ impl ControlPlaneState {
         memory_graph::register_memory_schemas(&mut registry);
         traces_finops::register_traces_finops_schemas(&mut registry);
         config_editor::register_config_editor_schemas(&mut registry);
+        studio_ui::register_studio_ui_schemas(&mut registry);
 
         Ok(Self {
             config,
@@ -321,6 +326,7 @@ pub fn build_control_plane_router(
     memory_graph::register_memory_routes(&mut router);
     traces_finops::register_traces_finops_routes(&mut router);
     config_editor::register_config_editor_routes(&mut router);
+    studio_ui::register_studio_ui_routes(&mut router);
 
     if let Some(extra) = extra_routes {
         router.merge(extra);
@@ -858,5 +864,65 @@ mod tests {
             )
             .await;
         assert_eq!(patch_cfg_resp.status, HttpStatus::OK);
+    }
+
+    #[tokio::test]
+    async fn live_tcp_studio_bundle_typed_client_sse_and_tui_companion() {
+        use crate::control_plane::cli_admin::{
+            AdminOutputFormat, StudioAdminCommand, execute_admin_command,
+        };
+        use crate::control_plane::client::ControlPlaneClient;
+
+        let mut cfg = ControlPlaneConfig::loopback_with_secret(b"live-tcp-studio-hmac-secret-32b!");
+        cfg.security = cfg.security.with_api_key(StaticApiKey::from_plaintext(
+            "cli_root",
+            "local-admin",
+            "live_admin_key_77",
+            AccessRole::Admin,
+            vec!["*".to_string()],
+        ));
+
+        let (_state, server) = start_control_plane(cfg, None).await.unwrap();
+        let client =
+            ControlPlaneClient::new(server.local_addr()).with_bearer_token("live_admin_key_77");
+
+        // 1. Verify /studio SSR HTML and /studio/app.js serve zero-CDN assets over live TCP.
+        let (st_html, _, html_bytes) = client
+            .send_raw(HttpMethod::Get, "/studio?theme=dark", None)
+            .await
+            .unwrap();
+        assert_eq!(st_html, HttpStatus::OK);
+        let html_text = String::from_utf8(html_bytes.to_vec()).unwrap();
+        assert!(html_text.contains("Mission Control Studio"));
+        assert!(!html_text.contains("https://"));
+
+        // 2. Subscribe to live SSE over TCP, create a chat session, and read streamed events.
+        let mut sse = client
+            .subscribe_sse(Some("chat.*"), None)
+            .await
+            .unwrap();
+        let banner = sse.next_event().await.unwrap().unwrap();
+        assert_eq!(banner.event_type, "system.connected");
+
+        let created_sess = client
+            .create_session("Live TCP Mission", Some("claude-sonnet-4"), Some("Hello"))
+            .await
+            .unwrap();
+        let live_ev = sse.next_event().await.unwrap().unwrap();
+        assert_eq!(live_ev.event_type, "chat.session_created");
+        assert!(live_ev.data.contains(&created_sess.session_id));
+
+        // 3. Execute CLI/TUI Dashboard companion command against live TCP server.
+        let dash = execute_admin_command(
+            &client,
+            &StudioAdminCommand::Dashboard { width: 90 },
+            AdminOutputFormat::Table,
+        )
+        .await
+        .unwrap();
+        assert!(dash.rendered.contains("AUMN MISSION CONTROL TUI"));
+        assert!(dash.rendered.contains("Live TCP Mission"));
+
+        server.shutdown().await;
     }
 }
