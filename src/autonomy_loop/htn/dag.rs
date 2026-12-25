@@ -446,9 +446,7 @@ impl DynamicTaskDag {
     }
 
     pub fn is_all_completed(&self) -> bool {
-        self.nodes
-            .values()
-            .all(|n| matches!(n.status, DagNodeStatus::Succeeded | DagNodeStatus::Skipped))
+        self.nodes.values().all(|n| n.status.is_terminal())
     }
 
     /// Marks `node_id` as `Running` after checking its preconditions against `world_state`.

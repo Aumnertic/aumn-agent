@@ -4,6 +4,7 @@
 //! and Long-Horizon Overnight `/goal` Supervisor.
 
 pub mod htn;
+pub mod reasoning;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -16,11 +17,20 @@ pub use htn::{
     CompoundTask, ConditionExpr, ContractEvalReport, ContractViolation, CriticalPathReport,
     CriticalPathScheduler, DagNode, DagNodeStatus, DecomposerConfig, DecompositionMethod,
     DecompositionNode, DecompositionNodeKind, DecompositionStepTrace, DecompositionTree,
-    DispatchBatch, DynamicTaskDag, EffectOp, FluentKey, HtnDecomposer, HtnDomain,
-    HtnPlanInspector, HtnPlannerEngine, OrderingConstraint, PlanInspectionReport,
-    PrimitiveOperator, ResourceKind, ResourceQuota, StateDiff, StateSnapshot, StateValue,
-    SubtaskSpec, TaskContract, TaskScheduleMetrics, TaskSignature, Term, ThreatResolution,
-    VariableBindings, WorldState,
+    DiscrepancyKind, DispatchBatch, DynamicReplanner, DynamicTaskDag, EffectOp, EvidenceItem,
+    FluentKey, HtnDecomposer, HtnDomain, HtnGoalPlanner, HtnPlanInspector, HtnPlannerEngine,
+    ObservationDiscrepancy, OrderingConstraint, PlanInspectionReport, PlannerSnapshot,
+    PrimitiveOperator, ReplanAuditEntry, ReplanConfig, ReplanDecision, RepairStrategy,
+    ResourceKind, ResourceQuota, StateDiff, StateSnapshot, StateValue, SubtaskSpec, TaskContract,
+    TaskScheduleMetrics, TaskSignature, Term, ThreatResolution, TodoItem, TodoLedger, TodoPriority,
+    TodoRollupStats, TodoState, TodoTransitionEvent, VariableBindings, WorldState,
+};
+pub use reasoning::{
+    BeamSearchConfig, CandidateExpansion, ConsensusVoteEvaluator, DepthFrontierProfile,
+    DomainRolloutSimulator, EvaluatorWeights, HeuristicValueEvaluator, ReasoningActionProposal,
+    RolloutConfig, RolloutOutcome, RolloutStep, SearchDiagnosticsReport, ThoughtNode,
+    ThoughtNodeId, ThoughtScoreCard, ThoughtSearchProfiler, ThoughtStatus, ThoughtTree,
+    ThoughtTreeStats, ToTSearchMode, ToTSearchResult, TranspositionEntry, TreeOfThoughtsExplorer,
 };
 
 /// Result alias used across the autonomous planning and execution stack.

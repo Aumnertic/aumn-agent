@@ -2,8 +2,11 @@ pub mod contracts;
 pub mod dag;
 pub mod decomposer;
 pub mod domain;
+pub mod plan_coordinator;
 pub mod plan_inspector;
+pub mod replanner;
 pub mod scheduler;
+pub mod todo_ledger;
 pub mod world_state;
 
 pub use contracts::{
@@ -21,10 +24,19 @@ pub use domain::{
     CompoundTask, DecompositionMethod, HtnDomain, OrderingConstraint, PrimitiveOperator,
     SubtaskSpec, TaskSignature, Term,
 };
+pub use plan_coordinator::{HtnGoalPlanner, PlannerSnapshot};
 pub use plan_inspector::{BottleneckNode, HtnPlanInspector, PlanInspectionReport};
+pub use replanner::{
+    DiscrepancyKind, DynamicReplanner, ObservationDiscrepancy, ReplanAuditEntry, ReplanConfig,
+    ReplanDecision, RepairStrategy,
+};
 pub use scheduler::{
     CriticalPathReport, CriticalPathScheduler, DispatchBatch, ResourceKind, ResourceQuota,
     TaskScheduleMetrics,
+};
+pub use todo_ledger::{
+    EvidenceItem, TodoItem, TodoLedger, TodoPriority, TodoRollupStats, TodoState,
+    TodoTransitionEvent,
 };
 pub use world_state::{FluentKey, StateDiff, StateSnapshot, StateValue, VariableBindings, WorldState};
 
