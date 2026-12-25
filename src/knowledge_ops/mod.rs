@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+pub mod pkm;
 pub mod research;
 
 /// Unified result alias for Knowledge Operations subsystems.
