@@ -35,11 +35,23 @@ impl fmt::Display for ChannelKind {
     }
 }
 
+fn deserialize_optional_json_value<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Value::deserialize(deserializer).map(Some)
+}
+
 /// Serializable envelope capturing complete internal state of any channel for durable checkpoints.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChannelCheckpointEnvelope {
     pub key: ChannelKey,
     pub kind: ChannelKind,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_json_value"
+    )]
     pub value: Option<Value>,
     pub updated_at_superstep: Option<SuperstepIndex>,
     pub last_writer: Option<NodeId>,
