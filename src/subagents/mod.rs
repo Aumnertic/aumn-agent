@@ -175,7 +175,7 @@ impl SubagentRuntime {
             cfg.models.worker.codex_auth_path.clone(),
             cfg.db_path.clone(),
         )
-        .with_private_paths(workspace.protected_paths());
+        .with_private_paths(&workspace.all_protected_paths());
         let mcp = McpManager::new(&cfg.mcp, models.clone());
         let memory = Arc::new(MemorySystem::new(cfg.memory.clone(), store.clone()));
         Arc::new(Self {
@@ -342,19 +342,7 @@ impl SubagentRuntime {
                 origin_chat_id,
                 outcome,
             };
-            // Keep the actual outcome available across transient SQLite failures. The
-            // mailbox is only a wakeup after the state and notification commit together.
-            let mut backoff = std::time::Duration::from_millis(100);
-            loop {
-                match runtime.store.finish_subagent_completion(&completion) {
-                    Ok(_) => break,
-                    Err(err) => {
-                        warn!(task_id = %completion.task_id, %err, "could not commit subagent completion");
-                        tokio::time::sleep(backoff).await;
-                        backoff = (backoff * 2).min(std::time::Duration::from_secs(30));
-                    }
-                }
-            }
+            runtime.commit_completion_bounded(&completion).await;
             let delivery_id = Some(completion.delivery_id());
             if let Err(err) = runtime
                 .mailbox_tx
@@ -373,6 +361,33 @@ impl SubagentRuntime {
         });
 
         Ok(task_id)
+    }
+
+    async fn commit_completion_bounded(&self, completion: &StoredSubagentCompletion) {
+        let mut backoff = Duration::from_millis(100);
+        for attempt in 1..=16u32 {
+            match self.store.finish_subagent_completion(completion) {
+                Ok(_) => return,
+                Err(err) if attempt < 16 => {
+                    warn!(
+                        task_id = %completion.task_id,
+                        attempt,
+                        %err,
+                        "could not commit subagent completion; retrying"
+                    );
+                    tokio::time::sleep(backoff).await;
+                    backoff = (backoff * 2).min(Duration::from_secs(5));
+                }
+                Err(err) => {
+                    error!(
+                        task_id = %completion.task_id,
+                        %err,
+                        "exhausted retries committing subagent completion"
+                    );
+                    return;
+                }
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -593,17 +608,7 @@ impl SubagentRuntime {
                 origin_chat_id,
                 outcome,
             };
-            let mut backoff = Duration::from_millis(100);
-            loop {
-                match runtime.store.finish_subagent_completion(&completion) {
-                    Ok(_) => break,
-                    Err(err) => {
-                        warn!(task_id = %completion.task_id, %err, "could not commit interactive subagent completion");
-                        tokio::time::sleep(backoff).await;
-                        backoff = (backoff * 2).min(Duration::from_secs(30));
-                    }
-                }
-            }
+            runtime.commit_completion_bounded(&completion).await;
             let delivery_id = Some(completion.delivery_id());
             if let Err(err) = runtime
                 .mailbox_tx
@@ -885,6 +890,24 @@ impl SubagentRuntime {
                 .remove(task_id);
         }
         Ok(cancelled)
+    }
+
+    /// Signals cooperative cancellation to all active background and interactive subagents
+    /// during graceful daemon shutdown so child ACP/worker tasks reap cleanly.
+    pub fn cancel_all_active(&self) -> usize {
+        let tokens: Vec<CancellationToken> = {
+            let mut active = self.active_tokens.lock().unwrap_or_else(|e| e.into_inner());
+            active.drain().map(|(_, tok)| tok).collect()
+        };
+        self.interactive_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        let count = tokens.len();
+        for tok in tokens {
+            tok.cancel();
+        }
+        count
     }
 
     pub fn list_tasks(&self, only_running: bool, limit: usize) -> Result<Vec<SubagentTaskRecord>> {

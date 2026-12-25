@@ -10,15 +10,21 @@
 
 #![forbid(unsafe_code)]
 
+pub mod bulkhead;
 pub mod circuit_breaker;
 pub mod dead_letter;
+pub mod diagnostics;
+pub mod health_reporter;
 pub mod idempotency;
+pub mod memory_pressure;
 pub mod outbox_sweeper;
 pub mod rate_limit;
 pub mod retry;
+pub mod shutdown;
 pub mod sqlite_wal;
 pub mod transport_supervisor;
 pub mod utf8;
+pub mod watchdog;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -26,6 +32,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+pub use bulkhead::{
+    BudgetVerdict, BulkheadAcquireError, BulkheadIsolationPool, BulkheadPartitionConfig,
+    BulkheadPartitionSnapshot, BulkheadPermit, ResourceBudgetGuard, ResourceQuotaLimits,
+};
 pub use circuit_breaker::{
     CircuitBreaker, CircuitBreakerConfig, CircuitBreakerError, CircuitBreakerRegistry,
     CircuitBreakerSnapshot, CircuitPermit, CircuitState, CircuitTransitionEvent, WindowKind,
@@ -35,9 +45,21 @@ pub use dead_letter::{
     FailedDeliveryDescriptor, FailureAttemptLog, FailureCategory, FailureDisposition,
     PoisonMessageTracker, QuarantinePolicy, classify_delivery_failure,
 };
+pub use diagnostics::{
+    RemediationAction, SelfHealingConfig, SelfHealingDiagnosticsEngine, SystemDiagnosticsBundle,
+};
+pub use health_reporter::{
+    IncidentSeverity, IncidentTimeline, IncidentTimelineConfig, ReliabilityIncidentEvent,
+    render_markdown_health_report, render_openmetrics_exposition,
+};
 pub use idempotency::{
     IdempotencyClaim, IdempotencyConfig, IdempotencyLedger, IdempotencySnapshot,
     canonical_json_fingerprint,
+};
+pub use memory_pressure::{
+    CheckpointResumeVerdict, CrashLoopBreakerConfig, MemoryPressureConfig, MemoryPressureGovernor,
+    MemoryPressureLevel, MemoryPressureSnapshot, PressureAdmission, ProcessMemorySample,
+    TurnCrashLoopBreaker, WorkloadPriorityClass, parse_proc_statm, sample_linux_proc_self_memory,
 };
 pub use outbox_sweeper::{
     ExpectedTableSpec, OutboxLeaseSweeper, OutboxSweepConfig, OutboxSweepReport,
@@ -54,6 +76,10 @@ pub use retry::{
     AttemptOutcome, AttemptRecord, BackoffPolicy, JitterKind, RetryBudget, RetryBudgetConfig,
     RetryBudgetSnapshot, RetryConfig, RetryDecision, RetryError, RetryExecutor, RetryHint,
     RetryOutcome,
+};
+pub use shutdown::{
+    DrainActivityGuard, GracefulShutdownCoordinator, PhaseDrainOutcome, ShutdownBudgetConfig,
+    ShutdownPhase, ShutdownReport,
 };
 pub use sqlite_wal::{
     ForeignKeyViolation, IntegrityScanDepth, SqliteHealthReport, SqlitePragmaReport,
@@ -73,6 +99,11 @@ pub use utf8::{
     trim_incomplete_utf8_head, trim_incomplete_utf8_tail, truncate_filename_preserving_ext,
     truncate_grapheme_bytes, truncate_grapheme_chars, truncate_preserving_html_entities,
     truncate_utf16_units,
+};
+pub use watchdog::{
+    DeadlockCycle, HangWatchdog, MonitoredTaskReport, ReapedSubprocessInfo, StallSeverity,
+    SubprocessLeaseRegistry, TaskHeartbeatHandle, WaitForGraph, WatchdogConfig,
+    WatchdogScanReport,
 };
 
 /// Monotonic & wall-clock time source abstracted for deterministic reliability testing.

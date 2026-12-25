@@ -179,6 +179,22 @@ impl WorkspacePolicy {
         &self.private_paths
     }
 
+    pub(crate) fn all_protected_paths(&self) -> Vec<PathBuf> {
+        let mut out =
+            Vec::with_capacity(self.private_paths.len() * 2 + self.isolated_homes.len() * 2);
+        for p in self
+            .private_paths
+            .iter()
+            .chain(self.isolated_homes.iter())
+        {
+            out.push(canonicalize_best_effort(p));
+            out.push(lexically_normalize_abs(p));
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
     pub(crate) fn max_output_bytes(&self) -> usize {
         self.max_output_bytes
     }

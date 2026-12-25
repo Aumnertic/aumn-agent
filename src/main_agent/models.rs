@@ -33,7 +33,7 @@ impl PrimaryAvailability {
     fn cooling_down(&self) -> bool {
         self.0
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .is_some_and(|until| Instant::now() < until)
     }
 
@@ -41,7 +41,7 @@ impl PrimaryAvailability {
         if !fallback_available {
             return Some(PrimaryAttempt::Normal);
         }
-        let mut next_probe = self.0.lock().unwrap();
+        let mut next_probe = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         match *next_probe {
             None => Some(PrimaryAttempt::Normal),
@@ -55,7 +55,8 @@ impl PrimaryAvailability {
     }
 
     fn record(&self, healthy: bool) {
-        *self.0.lock().unwrap() = (!healthy).then(|| Instant::now() + PRIMARY_COOLDOWN);
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) =
+            (!healthy).then(|| Instant::now() + PRIMARY_COOLDOWN);
     }
 }
 
