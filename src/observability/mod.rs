@@ -14,10 +14,15 @@ pub mod collector;
 pub mod commitment_ledger;
 pub mod cost_calculator;
 pub mod cost_forecast;
+pub mod failure_classifier;
 pub mod finops_policy_config;
 pub mod finops_report;
 pub mod finops_store;
+pub mod flight_recorder;
+pub mod flight_replayer;
+pub mod flight_store;
 pub mod governance_engine;
+pub mod hdr_histogram;
 pub mod ids;
 pub mod metrics;
 pub mod model_downgrade;
@@ -29,7 +34,11 @@ pub mod semconv;
 pub mod span;
 pub mod span_store;
 pub mod spool_dlq;
+pub mod time_travel;
+pub mod timeseries_agg;
 pub mod token_governor;
+pub mod trajectory_diff;
+pub mod vcr_cassette;
 pub mod w3c_context;
 
 use std::sync::Arc;
@@ -63,16 +72,27 @@ pub use cost_calculator::{
     NANO_USD_PER_DOLLAR,
 };
 pub use cost_forecast::{FinOpsCostForecaster, ForecastConfig, SpendForecastReport};
+pub use failure_classifier::{
+    ClassifierConfig, FailureDiagnosis, FailureRootCauseCategory, FailureRootCauseClassifier,
+};
 pub use finops_policy_config::{
     DeclarativeQuotaSpec, FinOpsConfigError, FinOpsPolicyManifest, FinOpsPolicySimulator,
     PolicyDryRunReport,
 };
 pub use finops_report::{ChargebackLineItem, FinOpsExecutiveReport, FinOpsReportGenerator};
 pub use finops_store::{FinOpsStoreSpanProcessor, HourlySpendPoint, SqliteFinOpsStore};
+pub use flight_recorder::{
+    AgentFlightRecorder, FlightRecorderSpanProcessor, StreamingLlmRecorder,
+};
+pub use flight_replayer::{
+    CassetteReplayer, FuzzyDriftNotice, ReplayDivergenceError, ReplayMatchMode, StreamReplayPacing,
+};
+pub use flight_store::{CassetteMetadataRow, SqliteFlightStore};
 pub use governance_engine::{
     FinOpsGovernanceEngine, FinOpsGovernanceSpanProcessor, PostSpanGovernanceOutcome,
     PreFlightGovernancePlan,
 };
+pub use hdr_histogram::{HdrLatencyHistogram, LatencyPercentileSummary};
 pub use ids::{
     DeterministicIdGenerator, IdGenerator, IdParseError, RandomIdGenerator, SpanContext, SpanId,
     TimestampedIdGenerator, TraceFlags, TraceId, now_unix_ms, now_unix_ns,
@@ -111,8 +131,24 @@ pub use span_store::{
     ModelUsageAggregate, SqliteSpanProcessor, SqliteSpanStore, StoredTraceSummary, TraceListFilter,
 };
 pub use spool_dlq::{DlqBatchEntry, DlqSignalKind, DlqSpoolConfig, DlqSpoolStats, OtlpDlqSpool};
+pub use time_travel::{
+    DebugBreakpoint, StateFieldMutation, TimeTravelDebugger, TimeTravelFrame, diff_json_values,
+};
+pub use timeseries_agg::{
+    RollupResolution, TelemetryTimeSeriesAggregator, TimeSeriesBucketPoint,
+    TimeSeriesSpanProcessor,
+};
 pub use token_governor::{
     AdmissionRejection, BudgetLease, GovernorConfig, TokenAdmissionGovernor,
+};
+pub use trajectory_diff::{
+    AlignedStepDiff, StepAlignmentKind, TrajectoryDiffAnalyzer, TrajectoryDiffReport,
+    TrajectoryStep, trigram_similarity,
+};
+pub use vcr_cassette::{
+    CassetteEntry, CassettePayload, RecordedChatMessage, RecordedLlmInteraction,
+    RecordedStateCheckpoint, RecordedStreamChunk, RecordedToolSideEffect, VcrCassette,
+    canonicalize_json_value,
 };
 pub use w3c_context::{
     HEADER_TRACEPARENT, HEADER_TRACESTATE, HeaderCarrier, PropagatedContext, TraceParent,
