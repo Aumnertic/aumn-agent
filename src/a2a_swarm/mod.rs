@@ -11,6 +11,7 @@
 //! - [`client`]: `reqwest`-backed `A2aClient` with discovery, unary RPC, and live SSE streaming.
 //! - [`topology`]: Multi-agent orchestration topologies (`HandoffRouter`, `SupervisorOrchestrator`, `CrewPipeline`, `GroupChatManager`, `BlackboardWorkspace`, `ContractNetCoordinator`, `SwarmMeshBus`, `RoleCrew`, `SwarmCheckpointStore`).
 //! - [`consensus`]: Mixture-of-Agents (`MoaEngine`), `SelfConsistencyClusterer`, Dung/DF-QuAD `ClaimRebuttalTree`, `AdversarialDebateArena`, Bradley-Terry `RubricJudgePanel`, Condorcet/Schulze/Borda/IRV `VotingEngine`, and Dawid-Skene EM truth inference.
+//! - [`governance`]: Hierarchical `QuotaTree`, Tarjan wait-for deadlock & ping-pong `CycleDetector`, `VectorClock`/`HybridLogicalClock`, `LwwElementSet`/`OrSet`/`RgaSequence` CRDT scratchpads, Bayesian `ReputationRouter`, and Phi-Accrual/Bulkhead/Hedged fault tolerance.
 
 #![forbid(unsafe_code)]
 
@@ -19,6 +20,7 @@ pub mod auth;
 pub mod client;
 pub mod consensus;
 pub mod error;
+pub mod governance;
 pub mod jsonrpc;
 pub mod message;
 pub mod server;
