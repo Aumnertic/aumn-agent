@@ -9,10 +9,12 @@
 #![forbid(unsafe_code)]
 
 pub mod approvals;
+pub mod config_editor;
 pub mod dag_svg;
 pub mod error;
 pub mod extract;
 pub mod http;
+pub mod memory_graph;
 pub mod openapi;
 pub mod router;
 pub mod schedules;
@@ -22,6 +24,7 @@ pub mod sessions;
 pub mod sse;
 pub mod storage;
 pub mod tasks;
+pub mod traces_finops;
 
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
@@ -122,6 +125,9 @@ impl ControlPlaneState {
         schedules::register_schedule_schemas(&mut registry);
         approvals::register_approval_schemas(&mut registry);
         dag_svg::register_dag_schemas(&mut registry);
+        memory_graph::register_memory_schemas(&mut registry);
+        traces_finops::register_traces_finops_schemas(&mut registry);
+        config_editor::register_config_editor_schemas(&mut registry);
 
         Ok(Self {
             config,
@@ -312,6 +318,9 @@ pub fn build_control_plane_router(
     schedules::register_schedule_routes(&mut router);
     approvals::register_approval_routes(&mut router);
     dag_svg::register_dag_routes(&mut router);
+    memory_graph::register_memory_routes(&mut router);
+    traces_finops::register_traces_finops_routes(&mut router);
+    config_editor::register_config_editor_routes(&mut router);
 
     if let Some(extra) = extra_routes {
         router.merge(extra);
@@ -808,5 +817,46 @@ mod tests {
                 .unwrap()
                 .contains("image/svg+xml")
         );
+
+        // 5. Studio Inspector: memory graph node + SVG, FinOps summary, and dotted TOML config patch.
+        let mem_resp = router
+            .dispatch(
+                HttpRequest::synthetic(HttpMethod::Post, "/api/v1/studio/memory/nodes")
+                    .with_header("Host", "127.0.0.1")
+                    .with_header("Authorization", &auth_hdr)
+                    .with_json_body(&json!({
+                        "kind": "project",
+                        "label": "Aumn Studio Control Plane",
+                        "content": "Local Web Control Plane with SSE and Sugiyama SVG",
+                        "importance": 0.92
+                    })),
+                Arc::clone(&state),
+            )
+            .await;
+        assert_eq!(mem_resp.status, HttpStatus::CREATED);
+
+        let finops_resp = router
+            .dispatch(
+                HttpRequest::synthetic(HttpMethod::Get, "/api/v1/studio/finops/summary")
+                    .with_header("Host", "127.0.0.1")
+                    .with_header("Authorization", &auth_hdr),
+                Arc::clone(&state),
+            )
+            .await;
+        assert_eq!(finops_resp.status, HttpStatus::OK);
+
+        let patch_cfg_resp = router
+            .dispatch(
+                HttpRequest::synthetic(HttpMethod::Patch, "/api/v1/studio/config/toml")
+                    .with_header("Host", "127.0.0.1")
+                    .with_header("Authorization", "Bearer adm_secret_token_99")
+                    .with_json_body(&json!({
+                        "patches": { "tracking.context_max_items": 9 },
+                        "comment": "Bump tracking context window"
+                    })),
+                Arc::clone(&state),
+            )
+            .await;
+        assert_eq!(patch_cfg_resp.status, HttpStatus::OK);
     }
 }
