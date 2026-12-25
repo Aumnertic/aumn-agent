@@ -26,11 +26,19 @@ pub use htn::{
     TodoRollupStats, TodoState, TodoTransitionEvent, VariableBindings, WorldState,
 };
 pub use reasoning::{
-    BeamSearchConfig, CandidateExpansion, ConsensusVoteEvaluator, DepthFrontierProfile,
-    DomainRolloutSimulator, EvaluatorWeights, HeuristicValueEvaluator, ReasoningActionProposal,
-    RolloutConfig, RolloutOutcome, RolloutStep, SearchDiagnosticsReport, ThoughtNode,
-    ThoughtNodeId, ThoughtScoreCard, ThoughtSearchProfiler, ThoughtStatus, ThoughtTree,
-    ThoughtTreeStats, ToTSearchMode, ToTSearchResult, TranspositionEntry, TreeOfThoughtsExplorer,
+    BeamSearchConfig, CandidateExpansion, CandidateExperiment, ConsensusVoteEvaluator,
+    CounterfactualAnalyzer, DeliberationBackend, DeliberationOutcome, DeliberativeReasoner,
+    DepthFrontierProfile, DivergenceAnalysis, DomainRolloutSimulator, ErrorCategory,
+    ErrorSignature, ErrorSignatureExtractor, EvaluatorWeights, EvidenceRecord, ExperimentDesigner,
+    ExperimentUtilityScore, HeuristicValueEvaluator, HtnReasoningBridge, Hypothesis,
+    HypothesisConvergenceReport, HypothesisLedger, HypothesisStatus, MctsActionVisit,
+    MctsBackpropMode, MctsConfig, MctsEngine, MctsSearchResult, MctsSelectionRule,
+    PlanIntervention, PredictionPolarity, PuctPolicy, ReasoningActionProposal,
+    ReasoningBridgeConfig, ReflexionConfig, ReflexionLesson, ReflexionMatch, ReflexionMemory,
+    RolloutConfig, RolloutOutcome, RolloutStep, SearchDiagnosticsReport, SelectionPolicyConfig,
+    StepAttribution, TestablePrediction, ThoughtNode, ThoughtNodeId, ThoughtScoreCard,
+    ThoughtSearchProfiler, ThoughtStatus, ThoughtTree, ThoughtTreeStats, ToTSearchMode,
+    ToTSearchResult, TranspositionEntry, TreeOfThoughtsExplorer,
 };
 
 /// Result alias used across the autonomous planning and execution stack.
