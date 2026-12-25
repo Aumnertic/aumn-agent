@@ -26,10 +26,16 @@ use thiserror::Error;
 
 pub mod artifact_outline;
 pub mod budget;
+pub mod cache_breakpoints;
+pub mod cache_economics;
 pub mod canonicalizer;
+pub mod compaction;
+pub mod compiler;
+pub mod compiler_spans;
 pub mod knapsack;
 pub mod multimodal_tokens;
 pub mod offloader;
+pub mod provider_wire;
 pub mod tokenizer;
 pub mod types;
 
@@ -41,9 +47,27 @@ pub use budget::{
     BudgetAllocationSummary, BudgetCategoryQuota, BudgetDiagnostics, ContextBudgetPolicy,
     WatermarkLevel, WatermarkThresholds,
 };
+pub use cache_breakpoints::{
+    BreakpointPlan, BreakpointPlacement, CacheBreakpointConfig, CacheBreakpointPlanner,
+    GeminiCacheSplitPlan,
+};
+pub use cache_economics::{
+    ExpectedCacheEconomics, evaluate_explicit_economics, evaluate_implicit_economics,
+    expected_span_savings, zero_cache_economics,
+};
 pub use canonicalizer::{
     CanonicalPrefixBundle, CanonicalizerConfig, ExtractedVolatileNote, PrefixCanonicalizer,
     PrefixDiffReport, PrefixDivergenceCause, ScrubbedSystemPrompt,
+};
+pub use compaction::{
+    AtomicMessageSpan, DecisionRecord, FileOpKind, GoalEntry, GoalStatus, ModifiedFileEntry,
+    SessionStateExtractor, StructuredSessionState, ToolCallEdge, ToolIntegrityEnforcer,
+    ToolIntegrityReport, ToolPairStatus, TranscriptRepairAction, UnresolvedErrorRecord,
+    UserConstraintRecord,
+};
+pub use compiler::{
+    CompilationInput, CompilationOutput, CompilerConfig, CompilerSessionMetrics,
+    ContextWindowCompiler, TurnUsageFeedback,
 };
 pub use knapsack::{
     AllocationDecision, AllocatorConfig, CandidateGroup, CandidateVariant, KnapsackAllocator,
@@ -56,6 +80,10 @@ pub use multimodal_tokens::{
 pub use offloader::{
     ArtifactInspectSlice, ArtifactOffloadConfig, ArtifactOffloader, ArtifactQueryMatch,
     StoredArtifact,
+};
+pub use provider_wire::{
+    AnthropicWirePayload, CompiledProviderPayload, DeepSeekWirePayload, GeminiWirePayload,
+    OpenAiWirePayload, WireFormatter,
 };
 pub use tokenizer::{
     CalibratedTokenizer, CalibrationObservation, CalibrationParameters, ScriptTokenBreakdown,
