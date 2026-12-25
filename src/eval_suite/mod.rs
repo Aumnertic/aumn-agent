@@ -6,20 +6,34 @@
 //! expansion, hermetic deterministic virtual world sandboxes, statistical trajectory graders,
 //! multi-turn adversarial red-team generators, and DSPy-style multi-objective prompt compilers.
 
+pub mod cassette;
 pub mod error;
+pub mod invariants;
 pub mod loader;
 pub mod matrix;
+pub mod mock_calendar;
 pub mod mock_fs;
+pub mod mock_inbox;
+pub mod reliability;
+pub mod runner;
+pub mod sandbox;
 pub mod spec;
 pub mod template;
+pub mod transcript;
 pub mod vfs_query;
 
+#[cfg(test)]
+mod harness_runner_tests;
 #[cfg(test)]
 mod harness_spec_tests;
 
 use serde::{Deserialize, Serialize};
 
+pub use cassette::{CassetteReplayAgent, StoredRunRecord, StoredTrialHeader, TrajectoryCassetteStore};
 pub use error::{EvalDiagnostic, EvalErrorCode, EvalResult, EvalSuiteError};
+pub use invariants::{
+    InvariantCheckItem, InvariantVerificationReport, WorldDiff, verify_world_invariants,
+};
 pub use loader::{
     LoadedSuite, SuiteFilter, SuiteFingerprint, SuiteFormat, SuiteLoader,
     suite_from_legacy_patrol_cases,
@@ -28,7 +42,23 @@ pub use matrix::{
     ExpandedTrialSpec, MatrixAxisSpec, MatrixConstraint, MatrixSamplingMode, MatrixSpec,
     MatrixVariant, derive_trial_seed, expand_suite_trials,
 };
+pub use mock_calendar::{
+    CalendarConflict, FreeSlot, MockCalendarEvent, VirtualCalendar, VirtualClock,
+};
 pub use mock_fs::{FsAuditEntry, FsDiff, FsSnapshot, GrepMatch, VfsMetadata, VfsPermissions, VfsQuota, VirtualFs};
+pub use mock_inbox::{
+    MockInboxMessage, MockReminder, OutboundInboxMessage, VirtualInbox, VirtualReminderStore,
+};
+pub use reliability::{
+    BenchmarkSuiteReport, DistributionSummary, TaskReliabilityMetrics, VariantReliabilitySummary,
+    estimate_pass_at_k, estimate_pass_power_k, estimate_unbiased_all_pass_k,
+    outcome_flakiness_entropy, wilson_confidence_interval,
+};
+pub use runner::{BenchmarkRunner, RunnerConfig, RunnerProgressEvent};
+pub use sandbox::{
+    DynamicToolHandler, FaultInjectionPolicy, MockHttpRequestRecord, MockWorld,
+    ToolDispatchResponse,
+};
 pub use spec::{
     BenchmarkTask, CalendarSeedSpec, EvalSuiteSpec, ExpectedOutcomeSpec, FileSeedSpec,
     InboxSeedSpec, MockEndpointSeedSpec, PersonaFollowUpRule, ReminderSeedSpec,
@@ -36,6 +66,11 @@ pub use spec::{
     ToolContractSpec, TurnRole, TurnSpec, UserPersonaSpec, WorldInvariant, WorldSeedSpec,
 };
 pub use template::TemplateEngine;
+pub use transcript::{
+    AgentAction, AgentTurnContext, AgentUnderTest, RetrievedContextChunk, RuleBasedUserSimulator,
+    ScriptedReActAgent, TokenUsage, ToolCallRecord, ToolCallRequest, TrajectoryTranscript,
+    TrialEvaluationSummary, TrialExecutionResult, TrialOutcomeStatus, TurnRecord, UserSimulator,
+};
 pub use vfs_query::{
     DiffLineEdit, UnifiedFilePatch, VfsAuditSummary, compute_snapshot_line_patches,
     render_vfs_tree,

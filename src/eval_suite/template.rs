@@ -216,10 +216,14 @@ impl TemplateEngine {
             }
         }
         if let Some(persona) = &mut cloned.user_persona {
-            persona.goal = self.render(&persona.goal, vars)?;
-            persona.opening_message = self.render(&persona.opening_message, vars)?;
+            let mut persona_vars = vars.clone();
+            for (k, v) in &persona.private_facts {
+                persona_vars.insert(k.clone(), v.clone());
+            }
+            persona.goal = self.render(&persona.goal, &persona_vars)?;
+            persona.opening_message = self.render(&persona.opening_message, &persona_vars)?;
             for rule in &mut persona.follow_up_rules {
-                rule.reply_template = self.render(&rule.reply_template, vars)?;
+                rule.reply_template = self.render(&rule.reply_template, &persona_vars)?;
             }
         }
         for file in &mut cloned.world_seed.files {
