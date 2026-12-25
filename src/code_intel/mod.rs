@@ -19,6 +19,7 @@ pub mod extract_sql;
 mod extract_ts_imports;
 pub mod extract_ts_js;
 pub mod lexer;
+pub mod lsp;
 pub mod patch;
 pub mod repomap;
 pub mod span;
@@ -38,6 +39,12 @@ pub use extract_rust::extract_rust_outline;
 pub use extract_sql::extract_sql_outline;
 pub use extract_ts_js::extract_ts_js_outline;
 pub use lexer::{LexProfile, LexToken, SourceScanner, TokenKind};
+pub use lsp::{
+    BuildCheckReport, DiagLevel, DiagTool, LspClient, LspDiagnostic, LspHover, LspLocation,
+    LspPosition, LspRange, LspTransport, ParsedTestFailure, ReplacementEdit, StructuredDiagnostic,
+    file_path_to_uri, parse_cargo_output, parse_eslint_output, parse_go_test_output,
+    parse_pytest_output, parse_tsc_output, uri_to_file_path,
+};
 pub use patch::{
     AppliedFileReceipt, AtomicEditTransaction, BufferPatchApplier, CascadeConfig, CascadeMatcher,
     EditJournal, FileEditKind, FilePatchSpec, MatchLevel, MatchResolution, PatchDialect,
