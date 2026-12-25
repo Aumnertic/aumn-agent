@@ -10,6 +10,7 @@ pub mod isolation;
 pub mod mailbox;
 pub mod main_agent;
 pub mod mcp;
+pub mod mcp_hub;
 pub mod memory;
 pub mod patrol;
 pub mod proactive_research;
