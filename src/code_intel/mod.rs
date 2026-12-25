@@ -24,6 +24,7 @@ pub mod patch;
 pub mod repomap;
 pub mod span;
 pub mod types;
+pub mod workbench;
 pub mod workspace;
 
 use std::path::Path;
@@ -57,6 +58,13 @@ pub use types::{
     CodeIntelError, CodeIntelResult, FileOutline, ImportDecl, ImportItem, Language, LineCol,
     LineIndex, OutlineDiagnostic, ParamSpec, RefKind, SymbolDef, SymbolId, SymbolKind, SymbolRef,
     TextSpan, Visibility,
+};
+pub use workbench::{
+    BlastRadiusAnalyzer, BlastRadiusReport, CodebaseWorkbench, ConflictCategory, ContextPacker,
+    DiagnosticRepairPlanner, ExperimentReport, ExperimentSpec, ImpactSeverity, LoopHealthStatus,
+    PatchEvaluationBundle, PreCommitGate, QualityGateConfig, QualityGateReport,
+    SemanticDiffAnalyzer, SemanticDiffReport, SymbolChangeKind, TestSelectionPlan, TestSelector,
+    ThreeWayMergeOutcome, ThreeWayMerger, WorkbenchConfig, WorktreeExperimentRunner,
 };
 pub use workspace::{IndexConfig, IndexSummary, WorkspaceIndexer, resolve_import_targets};
 
