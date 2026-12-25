@@ -542,9 +542,16 @@ impl BrowserTool {
             }
         };
 
-        let head_str = String::from_utf8_lossy(&out_head).trim().to_owned();
-        let tail_str = String::from_utf8_lossy(&out_tail);
-        let err_str = String::from_utf8_lossy(&err_head).trim().to_owned();
+        let head_str =
+            crate::reliability::utf8::lossy_trimmed_tail(&out_head, out_head.len() >= max_bytes)
+                .trim()
+                .to_owned();
+        let tail_str =
+            crate::reliability::utf8::lossy_trimmed_head(&out_tail, out_tail.len() >= tail_cap);
+        let err_str =
+            crate::reliability::utf8::lossy_trimmed_tail(&err_head, err_head.len() >= max_bytes)
+                .trim()
+                .to_owned();
         if !status.success() {
             let detail = if !err_str.is_empty() {
                 err_str

@@ -79,7 +79,12 @@ fn split_section(output: &mut Vec<MarkdownChunk>, lines: &[&str], base: usize, h
         }
         if end == start {
             let mut remainder = lines[start];
-            while let Some((offset, _)) = remainder.char_indices().nth(CHUNK_CHARS) {
+            while remainder.chars().count() > CHUNK_CHARS {
+                let offset =
+                    crate::reliability::utf8::find_semantic_split_offset(remainder, CHUNK_CHARS, None);
+                if offset == 0 || offset >= remainder.len() {
+                    break;
+                }
                 let (piece, rest) = remainder.split_at(offset);
                 emit(piece.to_owned(), start, start + 1);
                 remainder = rest;
@@ -343,12 +348,15 @@ impl MemoryIndexer {
                     },
                 );
             let base_rel = -row.get::<_, f64>(7)?;
+            let raw_snippet: String = row.get(6)?;
+            let snippet =
+                crate::reliability::utf8::clean_torn_grapheme_tail(&raw_snippet).to_owned();
             Ok(SearchHit {
                 rel_path: row.get(0)?,
                 heading_path: row.get(1)?,
                 start_line: row.get(2)?,
                 end_line: row.get(3)?,
-                snippet: row.get(6)?,
+                snippet,
                 score: base_rel * (1.0 + 0.35 * (-days_ago / 30.0).exp()),
             })
         })?;

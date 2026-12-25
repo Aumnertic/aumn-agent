@@ -98,7 +98,17 @@ impl Scheduler {
             // Immediate startup pass with `stale_after_ms = 0` so any `pending` reminder interrupted
             // by a restart is immediately re-dispatched! When hooks are enabled, startup reminder
             // recovery is gated on `cal-reminders.enabled`.
-            if !sched.cfg.hooks.enabled
+            let should_recover_startup = if !sched.cfg.hooks.enabled {
+                true
+            } else {
+                sched
+                    .store
+                    .get_hook("cal-reminders")
+                    .ok()
+                    .flatten()
+                    .is_some_and(|hook| hook.enabled)
+            };
+            if should_recover_startup
                 && let Err(err) = sched.check_due_reminders_with_stale(now_ms(), 0).await
             {
                 warn!(?err, "initial startup reminder recovery error");
@@ -170,7 +180,7 @@ impl Scheduler {
         {
             warn!(%err, "proactive research heartbeat enqueue failed");
         }
-        self.check_daily_briefings().await?;
+        self.check_daily_briefings_at(jiff::Timestamp::now()).await?;
         Ok(())
     }
 
@@ -279,14 +289,14 @@ impl Scheduler {
         Ok(fired)
     }
 
-    async fn check_daily_briefings(&self) -> Result<()> {
+    async fn check_daily_briefings_at(&self, now_ts: jiff::Timestamp) -> Result<()> {
         let Ok(tz) = jiff::tz::TimeZone::get(&self.cfg.timezone) else {
+            warn!(tz = %self.cfg.timezone, "invalid scheduler timezone; skipping daily briefings");
             return Ok(());
         };
-        let zoned = jiff::Timestamp::now().to_zoned(tz);
-        let date = zoned.date();
-        let today_str = date.to_string();
-        let now_mins = i32::from(zoned.hour()) * 60 + i32::from(zoned.minute());
+        let zoned = now_ts.to_zoned(tz.clone());
+        let today = zoned.date();
+        let now_epoch_ms = now_ts.as_millisecond();
 
         for (kind, scheduled) in [
             (
@@ -298,11 +308,27 @@ impl Scheduler {
                 &self.cfg.scheduler.evening_briefing_time,
             ),
         ] {
-            if let Some(target) = parse_hhmm_minutes(scheduled)
-                && (target..target + 60).contains(&now_mins)
-                && self.store.get_kv(kind.last_delivered_key())?.as_deref() != Some(&today_str)
-            {
-                self.queue_briefing(kind, date).await?;
+            let Some(target_mins) = parse_hhmm_minutes(scheduled) else {
+                continue;
+            };
+            let h = (target_mins / 60) as i8;
+            let m = (target_mins % 60) as i8;
+            // Check yesterday (for late `23:30` windows crossing midnight) and today, resolving
+            // DST spring-forward gaps via `to_ambiguous_zoned().compatible()` so a briefing inside
+            // a 60-minute spring-forward jump still receives a full 60-minute real-UTC window!
+            let candidate_dates = [today.yesterday().ok(), Some(today)];
+            for date in candidate_dates.into_iter().flatten() {
+                let Ok(target_zoned) = tz.to_ambiguous_zoned(date.at(h, m, 0, 0)).compatible() else {
+                    continue;
+                };
+                let target_ms = target_zoned.timestamp().as_millisecond();
+                let date_str = date.to_string();
+                if (target_ms..target_ms + 3_600_000).contains(&now_epoch_ms)
+                    && self.store.get_kv(kind.last_delivered_key())?.as_deref() != Some(&date_str)
+                {
+                    self.queue_briefing(kind, date).await?;
+                    break;
+                }
             }
         }
 

@@ -14,6 +14,7 @@ pub mod memory;
 pub mod patrol;
 pub mod proactive_research;
 pub mod scheduler;
+pub mod reliability;
 mod service_probe;
 pub mod skills;
 pub mod store;

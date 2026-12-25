@@ -609,6 +609,8 @@ pub async fn probe_pty_sandbox(policy: &WorkspacePolicy, cwd: &std::path::Path) 
         });
     }
     let mut child = cmd.spawn().context("spawn sandboxed PTY probe")?;
+    // Drop `cmd` immediately so parent-side `Stdio` slave PTY FDs close before polling master!
+    drop(cmd);
     let mut guard = ProcessGroupKillGuard::new(child.id());
     // SAFETY: `master_file` is an owned `File` whose FD stays valid for the lifetime of `AsyncFd`.
     let async_master =
@@ -746,6 +748,15 @@ impl PtyTool {
             None
         };
 
+        // Re-check session quota after awaiting interactive approval so concurrent approvals cannot
+        // overshoot `max_sessions`.
+        self.manager.reap_expired();
+        ensure!(
+            self.manager.active_count_for_scope(&self.session_scope) < self.manager.max_sessions,
+            "maximum concurrent PTY sessions ({}) reached for this chat; close an unused session with `pty(action=\"kill\", session_id=...)` first",
+            self.manager.max_sessions
+        );
+
         let (master_file, slave_file) = open_configured_pty(rows, cols)?;
         let master_writer = master_file
             .try_clone()
@@ -800,6 +811,10 @@ impl PtyTool {
             Some(p) => p.spawn(&mut cmd)?,
             None => cmd.spawn().context("failed to spawn PTY process")?,
         };
+        // CRITICAL: Drop `cmd` immediately so its 3 parent-side `Stdio` slave PTY FDs close right
+        // away; otherwise the kernel slave refcount stays >0 until `spawn_session` returns and
+        // fast commands never deliver EOF/EIO to `async_master` during `wait_and_collect_pty_output`!
+        drop(cmd);
         let child_pid = child.id();
 
         let session_id = format!("pty_{}", &Uuid::now_v7().simple().to_string()[..12]);
@@ -850,8 +865,6 @@ impl PtyTool {
                     },
                 };
                 let mut saw_eof = false;
-                // Return to the cancellation and idle checks even when output
-                // continuously fills the terminal.
                 for _ in 0..16 {
                     let n = unsafe {
                         libc::read(
@@ -902,7 +915,12 @@ impl PtyTool {
             // and immediately sends SIGHUP/EOF to any remaining slave processes.
             drop(async_master);
 
-            let status = tokio::time::timeout(Duration::from_secs(2), child.wait())
+            let wait_budget = if session_bg.killed.load(Ordering::SeqCst) {
+                Duration::from_millis(250)
+            } else {
+                Duration::from_secs(2)
+            };
+            let mut status = tokio::time::timeout(wait_budget, child.wait())
                 .await
                 .ok()
                 .and_then(Result::ok);
@@ -910,7 +928,11 @@ impl PtyTool {
                 pg_guard.disarm();
             } else {
                 pg_guard.kill_now();
-                let _ = child.wait().await;
+                let _ = child.start_kill();
+                status = tokio::time::timeout(Duration::from_secs(2), child.wait())
+                    .await
+                    .ok()
+                    .and_then(Result::ok);
             }
             {
                 let mut buf = session_bg
@@ -929,11 +951,25 @@ impl PtyTool {
             session_bg.notify.notify_waiters();
         });
 
-        self.manager
-            .sessions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(session_id, Arc::clone(&session));
+        {
+            let mut sessions = self
+                .manager
+                .sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let max_retained = self.manager.max_sessions.saturating_mul(16).max(32);
+            if sessions.len() >= max_retained {
+                let oldest_finished = sessions
+                    .iter()
+                    .filter(|(_, s)| !s.buffer.lock().unwrap_or_else(|e| e.into_inner()).running)
+                    .min_by_key(|(_, s)| s.created_at_ms)
+                    .map(|(k, _)| k.clone());
+                if let Some(evict_id) = oldest_finished {
+                    sessions.remove(&evict_id);
+                }
+            }
+            sessions.insert(session_id, Arc::clone(&session));
+        }
 
         let wait_ms = args.wait_ms.unwrap_or(1200);
         let mut out = wait_and_collect_pty_output(&session, wait_ms, false).await;

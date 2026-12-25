@@ -91,10 +91,7 @@ fn sanitize_tavily_error(err: reqwest::Error, api_key: &str) -> anyhow::Error {
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {
-    match s.char_indices().nth(max_chars) {
-        Some((idx, _)) => format!("{}…", &s[..idx]),
-        None => s.to_owned(),
-    }
+    crate::reliability::utf8::truncate_grapheme_chars(s, max_chars, "…")
 }
 
 impl Tool for TavilySearchTool {
