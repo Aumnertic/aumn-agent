@@ -2,6 +2,7 @@ pub mod cal_client;
 pub mod channels;
 pub mod config;
 pub mod doctor;
+pub mod context_engine;
 pub mod eval;
 pub mod gate;
 pub mod hooks;
