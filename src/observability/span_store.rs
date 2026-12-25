@@ -343,6 +343,41 @@ impl SqliteSpanStore {
         let count: i64 = guard.query_row("SELECT COUNT(*) FROM otel_spans", [], |r| r.get(0))?;
         Ok(count.max(0) as u64)
     }
+
+    pub(crate) fn query_spans_where(
+        &self,
+        where_sql: &str,
+        sql_params: &[crate::observability::query_parser::SqlParamValue],
+    ) -> anyhow::Result<Vec<SpanData>> {
+        use crate::observability::query_parser::SqlParamValue;
+        use rusqlite::types::ToSql;
+
+        let sql = format!(
+            "SELECT trace_id, span_id, parent_span_id, name, kind, start_time_ns, end_time_ns,
+                    status_code, error_message, trace_flags, trace_state,
+                    attributes_json, events_json, links_json, resource_json, scope_json
+             FROM otel_spans WHERE {where_sql} ORDER BY start_time_ns DESC"
+        );
+        let boxed: Vec<Box<dyn ToSql>> = sql_params
+            .iter()
+            .map(|p| -> Box<dyn ToSql> {
+                match p {
+                    SqlParamValue::Text(s) => Box::new(s.clone()),
+                    SqlParamValue::Int(i) => Box::new(*i),
+                    SqlParamValue::Float(f) => Box::new(*f),
+                }
+            })
+            .collect();
+        let refs: Vec<&dyn ToSql> = boxed.iter().map(AsRef::as_ref).collect();
+        let guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = guard.prepare(&sql)?;
+        let rows = stmt.query_map(refs.as_slice(), decode_span_row)?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item?);
+        }
+        Ok(out)
+    }
 }
 
 fn clamp_i64(val: u64) -> i64 {
