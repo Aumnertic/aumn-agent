@@ -4,6 +4,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod codeact;
 pub mod protocol;
 pub mod router;
 pub mod server;
