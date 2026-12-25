@@ -37,6 +37,7 @@ pub mod multimodal_tokens;
 pub mod offloader;
 pub mod provider_wire;
 pub mod router;
+pub mod structured_output;
 pub mod tokenizer;
 pub mod types;
 
@@ -107,6 +108,16 @@ pub use router::{
     RoutingRequest, ScoredCandidate, ScoringWeights, SessionCacheAffinity, ThinkingBudgetConfig,
     ThinkingBudgetController, ThinkingDirective, ToolDepthHorizon, UpstreamFailureKind,
     are_fault_isolated, classify_http_status,
+};
+pub use structured_output::{
+    AdditionalPropertiesRule, CoercerConfig, CoercionAction, CompiledSchema,
+    ExtractedJsonCandidate, ExtractionSource, JsonRepairOutcome, JsonSchemaValidator,
+    MalformedJsonRepairer, MarkdownJsonExtractor, PartialFieldPolicy, PartialJsonSnapshot,
+    RepairAction, RetryFeedbackPacket, SanitizedStrictSchema, SchemaGuidedCoercer, SchemaNode,
+    SchemaNodeId, SchemaPrimitiveType, StreamingJsonParser, StreamingStructuredDecoder,
+    StrictSchemaSanitizer, StructuredOutputConfig, StructuredOutputEngine,
+    StructuredOutputOutcome, ValidationFeedbackLoop, ValidationReport, ValidationViolation,
+    escape_json_pointer_token, validate_string_format,
 };
 pub use tokenizer::{
     CalibratedTokenizer, CalibrationObservation, CalibrationParameters, ScriptTokenBreakdown,
