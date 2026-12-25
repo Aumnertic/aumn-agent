@@ -12,6 +12,7 @@ pub mod main_agent;
 pub mod mcp;
 pub mod memory;
 pub mod patrol;
+pub mod control_plane;
 pub mod proactive_research;
 pub mod scheduler;
 mod service_probe;
