@@ -10,13 +10,22 @@
 
 pub mod a11y;
 pub mod dom;
+pub mod dom_diff;
 pub mod entities;
+pub mod extract_metadata;
+pub mod extract_tables;
 pub mod forms;
 pub mod halt_detector;
+pub mod macros;
+pub mod navigation;
+pub mod politeness;
 pub mod sanitizer;
+pub mod schema_extract;
 pub mod selectors;
 pub mod som;
 pub mod tokenizer;
+
+pub use navigation::BrowserSession;
 
 use std::collections::HashMap;
 
