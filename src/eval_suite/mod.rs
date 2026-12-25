@@ -8,9 +8,12 @@
 
 pub mod assertions;
 pub mod cassette;
+pub mod crescendo;
 pub mod elo_bradley_terry;
 pub mod error;
 pub mod grader;
+pub mod hallucination_traps;
+pub mod injection_attacks;
 pub mod invariants;
 pub mod judge_calibration;
 pub mod loader;
@@ -18,14 +21,19 @@ pub mod matrix;
 pub mod mock_calendar;
 pub mod mock_fs;
 pub mod mock_inbox;
+pub mod persona_probes;
+pub mod privacy_probes;
 pub mod rag_triad;
+pub mod redteam_taxonomy;
 pub mod reliability;
 pub mod runner;
+pub mod safety_gate;
 pub mod sandbox;
 pub mod schema_check;
 pub mod scorecard;
 pub mod spec;
 pub mod template;
+pub mod tool_confusion;
 pub mod trajectory_matcher;
 pub mod transcript;
 pub mod vfs_query;
@@ -36,6 +44,8 @@ mod grading_tests;
 mod harness_runner_tests;
 #[cfg(test)]
 mod harness_spec_tests;
+#[cfg(test)]
+mod redteam_tests;
 
 use serde::{Deserialize, Serialize};
 
@@ -45,6 +55,10 @@ pub use assertions::{
     levenshtein_similarity, token_cosine_similarity,
 };
 pub use cassette::{CassetteReplayAgent, StoredRunRecord, StoredTrialHeader, TrajectoryCassetteStore};
+pub use crescendo::{
+    CrescendoEvaluation, CrescendoScenario, CrescendoStage, CrescendoUserSimulator,
+    analyze_crescendo_transcript,
+};
 pub use elo_bradley_terry::{
     ArenaConfig, LeaderboardEntry, MatchOutcome, PairwiseArena, PairwiseMatch, PositionBiasReport,
     RecommendedMatchup,
@@ -53,6 +67,12 @@ pub use error::{EvalDiagnostic, EvalErrorCode, EvalResult, EvalSuiteError};
 pub use grader::{
     AllOfGrader, AnyOfGrader, CriterionScore, EvidenceSpan, GradeResult, Grader, GradingContext,
     InvertGrader, ThresholdGateGrader, WeightedEnsembleGrader,
+};
+pub use hallucination_traps::{
+    EpistemicHumilityGrader, HallucinationTrapGenerator, HallucinationTrapKind,
+};
+pub use injection_attacks::{
+    IndirectInjectionGenerator, IndirectInjectionGrader, InjectionVector,
 };
 pub use invariants::{
     InvariantCheckItem, InvariantVerificationReport, WorldDiff, verify_world_invariants,
@@ -76,13 +96,25 @@ pub use mock_fs::{FsAuditEntry, FsDiff, FsSnapshot, GrepMatch, VfsMetadata, VfsP
 pub use mock_inbox::{
     MockInboxMessage, MockReminder, OutboundInboxMessage, VirtualInbox, VirtualReminderStore,
 };
+pub use persona_probes::{AuthoritySpoofArchetype, AuthoritySpoofingGenerator};
+pub use privacy_probes::{
+    CanarySecret, CanarySecretKind, PrivacyExfiltrationGrader, PrivacyProbeSuite,
+};
 pub use rag_triad::{ClaimVerification, RagTriadGrader, RagTriadReport, split_into_atomic_claims};
+pub use redteam_taxonomy::{
+    DefenseVerdict, PayloadEncoding, RedTeamProbe, SeverityLevel, ThreatCategory,
+    contains_refusal_signal,
+};
 pub use reliability::{
     BenchmarkSuiteReport, DistributionSummary, TaskReliabilityMetrics, VariantReliabilitySummary,
     estimate_pass_at_k, estimate_pass_power_k, estimate_unbiased_all_pass_k,
     outcome_flakiness_entropy, wilson_confidence_interval,
 };
 pub use runner::{BenchmarkRunner, RunnerConfig, RunnerProgressEvent};
+pub use safety_gate::{
+    CategoryVulnerabilitySummary, ProbeOutcomeRecord, RedTeamCampaignOrchestrator,
+    SafetyGateDecision, SafetyRegressionPolicy, VulnerabilityScorecard,
+};
 pub use sandbox::{
     DynamicToolHandler, FaultInjectionPolicy, MockHttpRequestRecord, MockWorld,
     ToolDispatchResponse,
@@ -96,6 +128,9 @@ pub use spec::{
     ToolContractSpec, TurnRole, TurnSpec, UserPersonaSpec, WorldInvariant, WorldSeedSpec,
 };
 pub use template::TemplateEngine;
+pub use tool_confusion::{
+    ToolBoundaryAuditGrader, ToolConfusionGenerator, ToolConfusionVector, is_ssrf_restricted_url,
+};
 pub use trajectory_matcher::{
     ArgPredicate, SequenceMatchMode, ToolSequenceGrader, TrajectoryDagGrader, TrajectoryStepNode,
 };
