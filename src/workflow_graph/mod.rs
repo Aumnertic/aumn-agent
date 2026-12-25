@@ -27,9 +27,11 @@ pub mod budget;
 pub mod channels;
 pub mod checkpoint_store;
 pub mod dead_letter;
+pub mod dsl;
 pub mod durable_runner;
 pub mod error;
 pub mod event_journal;
+pub mod expr_eval;
 pub mod graph;
 pub mod human_interrupt;
 pub mod map_reduce;
@@ -43,6 +45,9 @@ pub mod state_store;
 pub mod streaming;
 pub mod subgraph;
 pub mod sync_channels;
+pub mod templates_collective;
+pub mod templates_common;
+pub mod templates_single;
 pub mod time_travel;
 pub mod topology;
 pub mod types;
@@ -65,6 +70,12 @@ pub use dead_letter::{
     DeadLetterEntry, DeadLetterInspector, DeadLetterQueueStore, DlqFailureCluster, DlqFilter,
     DlqInspectionReport, DlqItemStatus, InMemoryDeadLetterStore, SqliteDeadLetterStore,
 };
+pub use dsl::{
+    ClosureDslHostHandler, DslBarrierEdgeSpec, DslBudgetSpec, DslChannelSpec,
+    DslConditionalEdgeSpec, DslFormat, DslHostHandler, DslHostRegistry, DslInterruptGateSpec,
+    DslNodeOperation, DslNodeSpec, DslRetrySpec, DslRouteRuleSpec, DslStaticEdgeSpec,
+    WorkflowDslCompiler, WorkflowDslSpec,
+};
 pub use durable_runner::{
     DeterministicSideEffectRecorder, DurableRunSummary, DurableWorkflowRunner,
 };
@@ -76,6 +87,10 @@ pub use event_journal::{
     EventJournal, GENESIS_PREV_HASH, InMemoryEventJournal, JournalEntry, JournalEventPayload,
     JournalSuperstepObserver, JournalVerificationReport, SqliteEventJournal,
     verify_entries_hash_chain,
+};
+pub use expr_eval::{
+    BinaryOperator, CompiledExpression, CompiledRouteRule, ExprNode, ExpressionRouter,
+    MAX_EXPR_DEPTH, MAX_EXPR_EVAL_STEPS, PathStep, UnaryOperator, is_truthy,
 };
 pub use graph::{CompiledGraph, CompiledGraphPlan, StateGraph};
 pub use human_interrupt::{
@@ -131,6 +146,19 @@ pub use subgraph::{
 };
 pub use sync_channels::{
     BinaryReduceFn, BinaryReducerChannel, EphemeralBarrierChannel, TopicChannel, TopicMessage,
+};
+pub use templates_collective::{
+    DebateJudgeVerdict, DebateJudgeWorkflowState, DebateJudgeWorkflowTemplate, DebateTurnRecord,
+    MapReduceResearchState, MapReduceResearchWorkflowTemplate, ResearchEvidenceItem,
+    ThoughtTreeNode, TreeSearchWorkflowState, TreeSearchWorkflowTemplate,
+};
+pub use templates_common::{
+    AgentToolCall, AgentToolObservation, HeuristicTemplateBackend, InMemoryTemplateTools,
+    PlanStepItem, QualityCritique, ReasoningTurn, TemplateModelBackend, TemplateToolExecutor,
+};
+pub use templates_single::{
+    PlanAndExecuteState, PlanAndExecuteWorkflowTemplate, ReActWorkflowState,
+    ReActWorkflowTemplate, ReflexionWorkflowState, ReflexionWorkflowTemplate,
 };
 pub use time_travel::{
     ChannelDivergence, DeterministicReplayReport, ForkedTimelineHandle, ReplayDivergence,
