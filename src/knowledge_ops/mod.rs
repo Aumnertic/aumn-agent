@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 pub mod incident;
+pub mod lifeos;
 pub mod pkm;
 pub mod research;
 
