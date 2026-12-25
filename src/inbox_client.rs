@@ -31,11 +31,12 @@ impl ServiceHttpError {
         path: &str,
         body: &[u8],
     ) -> Self {
+        let lossy = String::from_utf8_lossy(body);
         Self {
             service,
             status,
             path: path.to_owned(),
-            body: String::from_utf8_lossy(body).into_owned(),
+            body: crate::reliability::utf8::truncate_grapheme_bytes(&lossy, 2048, "…"),
         }
     }
 }

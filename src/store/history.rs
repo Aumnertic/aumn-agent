@@ -148,7 +148,8 @@ impl Store {
         let mut through_rowid = start;
         for row in rows {
             let (rowid, role, text) = row?;
-            let preview: String = text.trim().chars().take(900).collect();
+            let preview =
+                crate::reliability::utf8::truncate_grapheme_chars(text.trim(), 900, "");
             let line = format!("[{role}] {preview}\n");
             if excerpts.len() + line.len() > MAX_EXCERPTS_BYTES {
                 break;
