@@ -6,21 +6,29 @@
 //! expansion, hermetic deterministic virtual world sandboxes, statistical trajectory graders,
 //! multi-turn adversarial red-team generators, and DSPy-style multi-objective prompt compilers.
 
+pub mod ab_experiment;
 pub mod assertions;
+pub mod bootstrap_ci;
+pub mod bootstrap_fewshot;
 pub mod cassette;
 pub mod crescendo;
+pub mod dspy_module;
+pub mod dspy_signature;
 pub mod elo_bradley_terry;
 pub mod error;
 pub mod grader;
 pub mod hallucination_traps;
+pub mod hypothesis;
 pub mod injection_attacks;
 pub mod invariants;
 pub mod judge_calibration;
 pub mod loader;
 pub mod matrix;
+pub mod mipro_proposer;
 pub mod mock_calendar;
 pub mod mock_fs;
 pub mod mock_inbox;
+pub mod pareto_optimizer;
 pub mod persona_probes;
 pub mod privacy_probes;
 pub mod rag_triad;
@@ -45,19 +53,42 @@ mod harness_runner_tests;
 #[cfg(test)]
 mod harness_spec_tests;
 #[cfg(test)]
+mod optimizer_tests;
+#[cfg(test)]
 mod redteam_tests;
 
 use serde::{Deserialize, Serialize};
 
+pub use ab_experiment::{
+    AbExperimentConfig, AbExperimentEngine, AbExperimentReport, ExperimentDecision,
+    PairedTaskObservation,
+};
 pub use assertions::{
     ExactMatchAssertion, FuzzyMatchAssertion, FuzzyMetric, NumericToleranceAssertion,
     RegexAssertion, TextNormalization, char_trigram_jaccard, jaro_winkler_similarity,
     levenshtein_similarity, token_cosine_similarity,
 };
+pub use bootstrap_ci::{
+    BootstrapInterval, MultipleTestingMethod, PermutationTestResult, adjust_p_values,
+    paired_bca_bootstrap_ci, paired_permutation_test, required_sample_size_per_arm,
+    standard_normal_cdf, standard_normal_inv_cdf, two_sample_bootstrap_difference_ci,
+};
+pub use bootstrap_fewshot::{
+    BootstrapCompileReport, BootstrapFewShotCompiler, BootstrapFewShotConfig,
+};
 pub use cassette::{CassetteReplayAgent, StoredRunRecord, StoredTrialHeader, TrajectoryCassetteStore};
 pub use crescendo::{
     CrescendoEvaluation, CrescendoScenario, CrescendoStage, CrescendoUserSimulator,
     analyze_crescendo_transcript,
+};
+pub use dspy_module::{
+    ChainOfThoughtModule, CompiledProgramArtifact, DeterministicLmBackend, LanguageModelBackend,
+    LmGenerationRequest, LmGenerationResponse, PredictModule, PredictorState, PredictorStepTrace,
+    ProgramExecutionTrace, PromptProgram, SequentialPromptPipeline,
+};
+pub use dspy_signature::{
+    FieldSpec, PromptAdapterKind, PromptExample, PromptPrediction, PromptSignature,
+    SignatureFieldType,
 };
 pub use elo_bradley_terry::{
     ArenaConfig, LeaderboardEntry, MatchOutcome, PairwiseArena, PairwiseMatch, PositionBiasReport,
@@ -70,6 +101,10 @@ pub use grader::{
 };
 pub use hallucination_traps::{
     EpistemicHumilityGrader, HallucinationTrapGenerator, HallucinationTrapKind,
+};
+pub use hypothesis::{
+    MannWhitneyResult, McNemarResult, WelchTTestResult, WilcoxonSignedRankResult,
+    mann_whitney_u_test, mcnemar_paired_test, welch_t_test, wilcoxon_signed_rank_test,
 };
 pub use injection_attacks::{
     IndirectInjectionGenerator, IndirectInjectionGrader, InjectionVector,
@@ -89,12 +124,21 @@ pub use matrix::{
     ExpandedTrialSpec, MatrixAxisSpec, MatrixConstraint, MatrixSamplingMode, MatrixSpec,
     MatrixVariant, derive_trial_seed, expand_suite_trials,
 };
+pub use mipro_proposer::{
+    DatasetProfile, InstructionCandidate, InstructionMutationKind, MiproInstructionProposer,
+    ScoredInstructionRecord,
+};
 pub use mock_calendar::{
     CalendarConflict, FreeSlot, MockCalendarEvent, VirtualCalendar, VirtualClock,
 };
 pub use mock_fs::{FsAuditEntry, FsDiff, FsSnapshot, GrepMatch, VfsMetadata, VfsPermissions, VfsQuota, VirtualFs};
 pub use mock_inbox::{
     MockInboxMessage, MockReminder, OutboundInboxMessage, VirtualInbox, VirtualReminderStore,
+};
+pub use pareto_optimizer::{
+    EvaluatedPromptCandidate, ObjectivePoint, OperatingBudgetConstraint, ParetoOptimizationReport,
+    ParetoOptimizerConfig, ParetoPromptOptimizer, compute_accuracy_cost_hypervolume,
+    rank_and_crowd_population,
 };
 pub use persona_probes::{AuthoritySpoofArchetype, AuthoritySpoofingGenerator};
 pub use privacy_probes::{
