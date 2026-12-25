@@ -1,16 +1,30 @@
-//! Multi-Agent Orchestration Topologies (AutoGen / CrewAI / OpenAI-Swarm inspired).
+//! Multi-Agent Orchestration Topologies (AutoGen / CrewAI / OpenAI-Swarm / FIPA inspired).
 //!
 //! Submodules:
 //! - [`handoff`]: Typed OpenAI-Swarm style `HandoffRouter`, `ContextVariables`, transcript filters, and hop guards.
 //! - [`supervisor`]: Hierarchical `SupervisorOrchestrator` with DAG topological wave scheduling, skill-affinity worker matching, parallel wave execution, and critique retries.
 //! - [`pipeline`]: Sequential, conditional-branch, and fan-out/fan-in Crew-style workflow pipelines with template variable interpolation.
 //! - [`a2a_adapter`]: Bidirectional bridge exposing `HandoffRouter` over `A2aServer` and wrapping remote `A2aClient` endpoints as local `SwarmAgent` participants.
+//! - [`group_chat`]: Multi-party `GroupChatManager` supporting Round-Robin, Priority-Weighted, Capability-Affinity, Dynamic Selector, and finite-state Transition-Matrix speaker policies.
+//! - [`blackboard`]: Partitioned `BlackboardWorkspace` with optimistic CAS versioning, provenance tracking, and priority-agenda reactive `KnowledgeSource` triggers.
+//! - [`contract_net`]: FIPA Contract-Net Protocol (`ContractNetCoordinator`) with Call-For-Proposals (CFP), multi-criteria utility bidding, first-price & Vickrey second-price awards, and real-time SLA breach recovery.
+//! - [`mesh_bus`]: Hierarchical wildcard topic pub/sub & request-reply `SwarmMeshBus`.
+//! - [`role_crew`]: CrewAI-inspired persona-driven `RoleCrew` with shared working memory and mid-task peer consultation.
+//! - [`checkpoint`]: SQLite-backed `SwarmCheckpointStore` with parent-linked time-travel session forking.
 
 pub mod a2a_adapter;
+pub mod blackboard;
+pub mod checkpoint;
+pub mod contract_net;
+pub mod group_chat;
 pub mod handoff;
+pub mod mesh_bus;
 pub mod pipeline;
+pub mod role_crew;
 pub mod supervisor;
 
+#[cfg(test)]
+mod collab_tests;
 #[cfg(test)]
 mod core_tests;
 
