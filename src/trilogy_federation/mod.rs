@@ -6,4 +6,5 @@
 
 #![forbid(unsafe_code)]
 
+pub mod inbox_to_cal;
 pub mod transport;
