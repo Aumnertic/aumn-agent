@@ -8,6 +8,7 @@ pub mod hooks;
 pub mod inbox_client;
 pub mod isolation;
 pub mod mailbox;
+pub mod omni_channels;
 pub mod main_agent;
 pub mod mcp;
 pub mod memory;
