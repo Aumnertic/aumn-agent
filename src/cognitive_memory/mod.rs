@@ -12,9 +12,15 @@
 pub mod core_blocks;
 pub mod edit_journal;
 pub mod eviction_controller;
+pub mod graph_analytics;
+pub mod graph_types;
 pub mod page_table;
 pub mod pressure_monitor;
 pub mod recall_log;
+pub mod sqlite_graph_store;
+pub mod sqlite_os_store;
+pub mod summarizer;
+pub mod temporal_graph;
 pub mod types;
 
 use serde::{Deserialize, Serialize};
@@ -29,6 +35,16 @@ pub use edit_journal::{
 pub use eviction_controller::{
     EvictionCycleReport, EvictionSummaryStub, EvictionTriggerController,
 };
+pub use graph_analytics::{
+    CommunityDetectionConfig, CommunityDetectionReport, ExplanationHop,
+    PersonalizedPageRankConfig, PprRetrievalResult, RankedGraphEntity, RankedGraphFact,
+    detect_and_summarize_communities, personalized_pagerank_retrieve,
+};
+pub use graph_types::{
+    BiTemporalInterval, CommunityId, CommunitySummary, EntityId, EntityKind, EpisodeId,
+    EpisodeSourceKind, FactAssertion, FactAssertionId, FactObject, FactPolarity, GraphEntity,
+    GraphEpisode, NewFactAssertion, PredicateCardinality, PropertyMap, PropertyValue,
+};
 pub use page_table::{
     PageEvictionPolicy, PageInResult, PageOutResult, PageResidency, PageTableTelemetry,
     VirtualPage, VirtualPageTable,
@@ -40,6 +56,17 @@ pub use pressure_monitor::{
 pub use recall_log::{
     NewRecallEntry, RecallEntry, RecallMemoryLog, RecallRole, RecallSearchHit, RecallSearchQuery,
     ResidencyStatus, SessionMetadata, ToolTracePayload,
+};
+pub use sqlite_graph_store::{
+    CachedKnowledgeGraphStore, load_graph_from_conn, persist_full_graph,
+};
+pub use sqlite_os_store::{OsCheckpointMeta, SqliteOsStore};
+pub use summarizer::{
+    ExtractiveTextRankSummarizer, HierarchicalSummaryBuffer, SummarizationDraft,
+    SummarizerBackend, SummaryLevel, SummaryNode,
+};
+pub use temporal_graph::{
+    BiTemporalKnowledgeGraph, FactUpsertOutcome, SubgraphView, normalize_predicate,
 };
 pub use types::{
     CognitiveMemoryConfig, CognitiveMemoryError, ContentDigest, MemoryBlockId, MetadataMap, PageId,
@@ -68,7 +95,8 @@ pub struct TurnIngestionOutcome {
 }
 
 /// Integrated MemGPT-style Virtual Context Memory Operating System orchestrating Core Memory
-/// self-edits, Recall Memory episodic indexing, Context-Pressure monitoring, and Virtual Paging.
+/// self-edits, Recall Memory episodic indexing, Context-Pressure monitoring, Virtual Paging,
+/// Hierarchical TextRank Summarization, and SQLite Checkpointing.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VirtualContextMemoryOs {
     pub config: CognitiveMemoryConfig,
@@ -78,6 +106,7 @@ pub struct VirtualContextMemoryOs {
     pub page_table: VirtualPageTable,
     pub pressure_monitor: ContextPressureMonitor,
     pub eviction_controller: EvictionTriggerController,
+    pub summary_buffer: HierarchicalSummaryBuffer,
 }
 
 impl VirtualContextMemoryOs {
@@ -103,6 +132,10 @@ impl VirtualContextMemoryOs {
         );
         let pressure_monitor = ContextPressureMonitor::new(config.clone());
         let eviction_controller = EvictionTriggerController::new(&config);
+        let summary_buffer = HierarchicalSummaryBuffer::new(
+            config.summary_buffer_budget_tokens,
+            config.summary_node_max_tokens,
+        );
 
         Ok(Self {
             config,
@@ -112,6 +145,7 @@ impl VirtualContextMemoryOs {
             page_table,
             pressure_monitor,
             eviction_controller,
+            summary_buffer,
         })
     }
 
@@ -254,10 +288,69 @@ impl VirtualContextMemoryOs {
             assessment,
         }
     }
+
+    /// Atomically checkpoints all Virtual Context OS zones into `store`.
+    pub fn checkpoint_to_sqlite(
+        &self,
+        store: &mut SqliteOsStore,
+        checkpoint_id: &str,
+        label: &str,
+    ) -> Result<OsCheckpointMeta, CognitiveMemoryError> {
+        store.save_full_checkpoint(
+            checkpoint_id,
+            label,
+            &self.config,
+            &self.core_bank,
+            &self.edit_journal,
+            &self.recall_log,
+            &self.page_table,
+            &self.summary_buffer,
+        )
+    }
+
+    /// Rehydrates a `VirtualContextMemoryOs` instance from an initialized `SqliteOsStore`.
+    pub fn restore_from_sqlite(
+        store: &SqliteOsStore,
+        fallback_config: CognitiveMemoryConfig,
+    ) -> Result<Self, CognitiveMemoryError> {
+        let mut core_bank = CoreMemoryBank::new(&fallback_config);
+        let mut edit_journal = CoreEditJournal::default();
+        let mut recall_log = RecallMemoryLog::new();
+        let mut page_table = VirtualPageTable::new(
+            fallback_config.target_page_tokens,
+            PageEvictionPolicy::WeightedSalienceClock,
+        );
+        let mut summary_buffer = HierarchicalSummaryBuffer::new(
+            fallback_config.summary_buffer_budget_tokens,
+            fallback_config.summary_node_max_tokens,
+        );
+        let loaded_cfg = store.load_restored_components(
+            &mut core_bank,
+            &mut edit_journal,
+            &mut recall_log,
+            &mut page_table,
+            &mut summary_buffer,
+        )?;
+        let config = loaded_cfg.unwrap_or(fallback_config);
+        let pressure_monitor = ContextPressureMonitor::new(config.clone());
+        let eviction_controller = EvictionTriggerController::new(&config);
+        Ok(Self {
+            config,
+            core_bank,
+            edit_journal,
+            recall_log,
+            page_table,
+            pressure_monitor,
+            eviction_controller,
+            summary_buffer,
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
 
     #[test]
@@ -501,5 +594,254 @@ mod tests {
         }
         let budgeted = TokenEstimator::truncate_to_token_budget(sample, 6);
         assert!(TokenEstimator::estimate_tokens(&budgeted) <= 6);
+    }
+
+    #[test]
+    fn hierarchical_textrank_summarizer_and_sqlite_os_checkpoint_roundtrip() {
+        let cfg = CognitiveMemoryConfig::default();
+        let mut os = VirtualContextMemoryOs::with_memgpt_defaults(
+            cfg.clone(),
+            "Persona: systems architect",
+            "User: Lin",
+            "Project: cognitive_memory",
+        )
+        .unwrap();
+        os.core_memory_append("project", "Storage: bundled rusqlite WAL", None)
+            .unwrap();
+
+        let sess = SessionId::new("sess_ckpt").unwrap();
+        let e1 = os
+            .ingest_turn(
+                NewRecallEntry::new(
+                    sess.clone(),
+                    RecallRole::User,
+                    "我们决定使用双时态知识图谱来记录事实的有效期和录入时间。",
+                )
+                .with_timestamp_ms(1_710_000_000_000),
+            )
+            .unwrap()
+            .entry;
+        let e2 = os
+            .ingest_turn(
+                NewRecallEntry::new(
+                    sess.clone(),
+                    RecallRole::Assistant,
+                    "Agreed. Functional predicates will automatically supersede conflicting prior assertions.",
+                )
+                .with_timestamp_ms(1_710_000_010_000),
+            )
+            .unwrap()
+            .entry;
+
+        let summarizer = ExtractiveTextRankSummarizer::default();
+        let mut tight_buf = HierarchicalSummaryBuffer::new(90, 55);
+        for _ in 0..4 {
+            tight_buf.summarize_evicted_pages(
+                Some(sess.clone()),
+                vec![PageId::from_deterministic_key("p0")],
+                &[&e1, &e2],
+                &summarizer,
+            );
+        }
+        assert!(
+            tight_buf
+                .all_nodes()
+                .iter()
+                .any(|n| n.level.0 >= SummaryLevel::SESSION_SEGMENT.0),
+            "expected multi-level rollup cascade when exceeding summary buffer budget"
+        );
+        os.summary_buffer = tight_buf;
+
+        let mut store = SqliteOsStore::open_in_memory().unwrap();
+        let meta = os
+            .checkpoint_to_sqlite(&mut store, "ckpt_01", "post-session snapshot")
+            .unwrap();
+        assert_eq!(meta.recall_count, 2);
+
+        let restored = VirtualContextMemoryOs::restore_from_sqlite(&store, cfg).unwrap();
+        assert_eq!(
+            restored.core_bank.get_block("project").unwrap().revision,
+            Revision(2)
+        );
+        assert_eq!(restored.recall_log.total_entries(), 2);
+        assert!(!restored.conversation_search("双时态知识图谱", 5).is_empty());
+        assert_eq!(
+            restored.summary_buffer.total_nodes(),
+            os.summary_buffer.total_nodes()
+        );
+    }
+
+    #[test]
+    fn graphiti_bitemporal_superseding_ppr_and_louvain_communities() {
+        let mut kg = CachedKnowledgeGraphStore::open_in_memory().unwrap();
+
+        let alice = kg
+            .upsert_entity(
+                "Alice Chen",
+                EntityKind::Person,
+                &["Alice".to_owned()],
+                "Principal distributed systems engineer",
+                PropertyMap::new(),
+                Some(1_000),
+            )
+            .unwrap();
+        let seattle = kg
+            .upsert_entity(
+                "Seattle",
+                EntityKind::Location,
+                &[],
+                "Pacific Northwest city",
+                PropertyMap::new(),
+                Some(1_000),
+            )
+            .unwrap();
+        let tokyo = kg
+            .upsert_entity(
+                "Tokyo",
+                EntityKind::Location,
+                &["东京".to_owned()],
+                "Capital of Japan",
+                PropertyMap::new(),
+                Some(2_000),
+            )
+            .unwrap();
+        let aumn = kg
+            .upsert_entity(
+                "Aumn Agent",
+                EntityKind::Project,
+                &["aumn-agent".to_owned()],
+                "Autonomous Rust assistant runtime",
+                PropertyMap::new(),
+                Some(1_000),
+            )
+            .unwrap();
+        let graphiti = kg
+            .upsert_entity(
+                "Graphiti Engine",
+                EntityKind::SoftwareComponent,
+                &[],
+                "Bi-temporal knowledge graph module",
+                PropertyMap::new(),
+                Some(1_500),
+            )
+            .unwrap();
+
+        let ep1 = kg
+            .record_episode(
+                None,
+                None,
+                EpisodeSourceKind::ConversationTurn,
+                "Alice lived in Seattle starting at t=1000 (recorded at tx=1100).",
+                1_000,
+                Some(1_100),
+            )
+            .unwrap();
+
+        // Fact 1: Alice lives_in Seattle [valid: 1000..None, tx: 1100..None]
+        let f1 = kg
+            .assert_fact(
+                NewFactAssertion::functional_relation(
+                    alice.id.clone(),
+                    "lives_in",
+                    seattle.id.clone(),
+                    1_000,
+                )
+                .with_recorded_at(1_100)
+                .with_episode(ep1.id.clone()),
+            )
+            .unwrap();
+        assert!(f1.superseded_fact_ids.is_empty());
+
+        // Fact 2: At valid=5000 (recorded tx=5200), Alice relocated to Tokyo -> automatically supersedes f1!
+        let f2 = kg
+            .assert_fact(
+                NewFactAssertion::functional_relation(
+                    alice.id.clone(),
+                    "lives_in",
+                    tokyo.id.clone(),
+                    5_000,
+                )
+                .with_recorded_at(5_200),
+            )
+            .unwrap();
+        assert_eq!(f2.superseded_fact_ids, vec![f1.assertion.id.clone()]);
+
+        // Multi-hop project cluster: Alice -> leads -> Aumn Agent -> uses_component -> Graphiti Engine
+        kg.assert_fact(
+            NewFactAssertion::relation(alice.id.clone(), "leads", aumn.id.clone(), 1_200)
+                .with_recorded_at(1_200),
+        )
+        .unwrap();
+        kg.assert_fact(
+            NewFactAssertion::relation(
+                aumn.id.clone(),
+                "uses_component",
+                graphiti.id.clone(),
+                1_500,
+            )
+            .with_recorded_at(1_500),
+        )
+        .unwrap();
+
+        // Bi-temporal point-in-time travel query:
+        // 1) Valid at t=3000, known as of tx=3000 -> Seattle!
+        let past_sql = kg
+            .query_facts_bitemporal_sql(Some(&alice.id), 3_000, 3_000)
+            .unwrap();
+        assert!(
+            past_sql
+                .iter()
+                .any(|f| f.predicate == "lives_in" && f.object == FactObject::Entity(seattle.id.clone()))
+        );
+        // 2) Valid at t=6000, known as of tx=6000 -> Tokyo (Seattle invalidated)!
+        let now_sql = kg
+            .query_facts_bitemporal_sql(Some(&alice.id), 6_000, 6_000)
+            .unwrap();
+        assert!(
+            now_sql
+                .iter()
+                .any(|f| f.predicate == "lives_in" && f.object == FactObject::Entity(tokyo.id.clone()))
+        );
+        assert!(
+            !now_sql
+                .iter()
+                .any(|f| f.object == FactObject::Entity(seattle.id.clone()))
+        );
+
+        // Superseding lineage chain check
+        let lineage = kg.graph().fact_superseding_lineage(&f1.assertion.id);
+        assert_eq!(lineage.len(), 2);
+        assert_eq!(lineage[0].id, f1.assertion.id);
+        assert_eq!(lineage[1].id, f2.assertion.id);
+
+        // Personalized PageRank 2-hop retrieval from seed {Alice} must reach Graphiti Engine with explanation path!
+        let mut seeds = BTreeMap::new();
+        seeds.insert(alice.id.clone(), 1.0);
+        let ppr = personalized_pagerank_retrieve(
+            kg.graph(),
+            &seeds,
+            &PersonalizedPageRankConfig {
+                reference_now_ms: Some(6_000),
+                ..PersonalizedPageRankConfig::default()
+            },
+            10,
+            10,
+        );
+        let graphiti_hit = ppr
+            .ranked_entities
+            .iter()
+            .find(|r| r.entity.id == graphiti.id)
+            .expect("2-hop Graphiti Engine reached via PPR");
+        assert_eq!(graphiti_hit.explanation_path.len(), 2);
+
+        // Label Propagation + Louvain community detection & persistence
+        let comm_report =
+            detect_and_summarize_communities(kg.graph(), &CommunityDetectionConfig::default());
+        assert!(!comm_report.communities.is_empty());
+        kg.save_communities(&comm_report.communities).unwrap();
+        assert_eq!(
+            kg.load_communities().unwrap().len(),
+            comm_report.communities.len()
+        );
     }
 }
