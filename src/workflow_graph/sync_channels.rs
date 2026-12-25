@@ -172,7 +172,7 @@ impl StateChannel for TopicChannel {
         ChannelCheckpointEnvelope {
             key: self.key.clone(),
             kind: ChannelKind::TopicChannel,
-            value: self.read_value(),
+            value: self.is_available().then(|| self.read_value()).flatten(),
             updated_at_superstep: self.updated_at,
             last_writer: None,
             internal_meta: meta,
