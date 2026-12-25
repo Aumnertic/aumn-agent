@@ -355,6 +355,7 @@ impl MainAgent {
         mut mailbox: MainMailbox,
         shutdown: CancellationToken,
     ) -> Result<()> {
+        const SHUTDOWN_DRAIN_GRACE: Duration = Duration::from_secs(5);
         let mut waiting: HashMap<MailboxLane, VecDeque<MainEvent>> = HashMap::new();
         let mut running = FuturesUnordered::new();
         let capacity = mailbox.capacity().max(2);
@@ -363,7 +364,26 @@ impl MainAgent {
         while open || outstanding > 0 {
             tokio::select! {
                 biased;
-                _ = shutdown.cancelled() => break,
+                _ = shutdown.cancelled() => {
+                    // Stop new ingress and give already-executing lane futures a bounded grace
+                    // window to finish SQLite/outbox commits instead of dropping mid-await.
+                    waiting.clear();
+                    let drain_deadline = tokio::time::Instant::now() + SHUTDOWN_DRAIN_GRACE;
+                    while !running.is_empty() {
+                        if tokio::time::timeout_at(drain_deadline, running.next())
+                            .await
+                            .is_err()
+                        {
+                            warn!(
+                                remaining_in_flight = running.len(),
+                                "MainAgent shutdown drain budget elapsed; aborting remaining lane tasks"
+                            );
+                            break;
+                        }
+                    }
+                    self.subagents.cancel_all_active();
+                    break;
+                }
                 Some(done) = running.next(), if !running.is_empty() => {
                     let (lane, rerouted): (MailboxLane, Option<(MailboxLane, MainEvent)>) = done;
                     if let Some((chat_lane, rerouted_event)) = rerouted {

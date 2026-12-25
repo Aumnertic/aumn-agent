@@ -278,8 +278,12 @@ impl UserTurn<'_> {
                                         models.fallback_configured(),
                                     )
                                     .await?;
-                                let observation = json!({"tool":name,"arguments":args.chars().take(512).collect::<String>(),
-                                    "output": result.output().render().chars().take(1000).collect::<String>()});
+                                let rendered_out = result.output().render();
+                                let observation = json!({
+                                    "tool": name,
+                                    "arguments": crate::reliability::utf8::truncate_grapheme_chars(&args, 512, "…"),
+                                    "output": crate::reliability::utf8::truncate_grapheme_chars(&rendered_out, 1000, "…"),
+                                });
                                 if turn.observations.len() >= 4 {
                                     turn.observations.remove(0);
                                 }

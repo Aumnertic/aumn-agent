@@ -233,7 +233,13 @@ pub(super) async fn run(
         let _ = tokio::time::timeout(CANCEL_GRACE, client.cancel_turn(3)).await;
     }
     group.kill_now();
-    child.wait().await.context("could not reap ACP process")?;
+    if tokio::time::timeout(Duration::from_secs(2), child.wait())
+        .await
+        .is_err()
+    {
+        let _ = child.start_kill();
+        let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+    }
     match result {
         None => bail!("acp_coder task cancelled by user"),
         Some(Err(_)) => bail!("acp_coder timed out after {}s", timeout.as_secs()),
@@ -382,7 +388,13 @@ pub(super) async fn run_interactive(
     .await;
 
     group.kill_now();
-    let _ = child.wait().await;
+    if tokio::time::timeout(Duration::from_secs(2), child.wait())
+        .await
+        .is_err()
+    {
+        let _ = child.start_kill();
+        let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+    }
     if let Err(ref err) = outcome {
         let mut snap = snapshot.lock().unwrap_or_else(|e| e.into_inner());
         snap.pending_permission = None;
@@ -516,7 +528,7 @@ impl Client {
                         .launch
                         .protected
                         .iter()
-                        .any(|p| p.starts_with(&resolved))
+                        .any(|p| p.starts_with(&resolved) || resolved.starts_with(p))
             })
         {
             return None;
@@ -819,7 +831,10 @@ impl Client {
             && update["content"]["type"] == "text"
             && let Some(text) = update["content"]["text"].as_str()
         {
-            let bytes = text.floor_char_boundary(MAX_REPLY_BYTES.saturating_sub(self.reply.len()));
+            let bytes = crate::reliability::utf8::floor_grapheme_byte_boundary(
+                text,
+                MAX_REPLY_BYTES.saturating_sub(self.reply.len()),
+            );
             self.reply.push_str(&text[..bytes]);
         }
     }
