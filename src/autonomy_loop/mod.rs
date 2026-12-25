@@ -3,6 +3,7 @@
 //! Autonomous Goal Planner, Deliberative MCTS/ToT Reasoning, Voyager Skill Crystallizer,
 //! and Long-Horizon Overnight `/goal` Supervisor.
 
+pub mod crystallizer;
 pub mod htn;
 pub mod reasoning;
 
@@ -12,6 +13,19 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub use crystallizer::{
+    ConcreteSkillStepCall, CrystallizationCycleReport, CurriculumGeneratorConfig,
+    CurriculumRegistry, CurriculumTaskProposal, DriftMigrationHints, EnvironmentDriftKind,
+    ExecutionTrajectory, FindingSeverity, MinedWorkflowMotif, MinerConfig, MotifInstance,
+    NormalizedTrajectory, ParameterizedStep, ParameterizedWorkflow, PromotionVerdict,
+    RegisteredSkillVersion, ReplayCheckResult, SandboxGateConfig, SecurityFinding,
+    SkillDomainSyncReport, SkillDriftRepairEngine, SkillFrontmatter, SkillGapDescriptor,
+    SkillHealthSnapshot, SkillHtnAdapter, SkillInvocationEvent, SkillLifecycleState,
+    SkillMarkdownSynthesizer, SkillParamType, SkillParameterSpec, SkillRepairOutcome,
+    SkillRetrievalHit, SkillSandboxGate, SkillTelemetryTracker, StepArgBinding, StepDataFlowEdge,
+    SynthesizedSkillArtifact, TelemetryConfig, TrajectoryNormalizer, TrajectoryPatternMiner,
+    TrajectoryStep, VoyagerCurriculumGenerator, VoyagerSkillCrystallizer, WorkflowParameterizer,
+};
 pub use htn::{
     AcceptanceCriterion, AcceptanceSuite, BottleneckNode, CausalLink, CausalThreat, ComparisonOp,
     CompoundTask, ConditionExpr, ContractEvalReport, ContractViolation, CriticalPathReport,
