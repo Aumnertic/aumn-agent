@@ -6,6 +6,7 @@
 pub mod crystallizer;
 pub mod htn;
 pub mod reasoning;
+pub mod supervisor;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -53,6 +54,18 @@ pub use reasoning::{
     StepAttribution, TestablePrediction, ThoughtNode, ThoughtNodeId, ThoughtScoreCard,
     ThoughtSearchProfiler, ThoughtStatus, ThoughtTree, ThoughtTreeStats, ToTSearchMode,
     ToTSearchResult, TranspositionEntry, TreeOfThoughtsExplorer,
+};
+pub use supervisor::{
+    ActionObservationTrace, AdaptiveAsyncPoller, AsyncPollerConfig, BudgetConsumption,
+    BudgetVerdict, BurnRateForecast, CheckpointRecord, DefinitionOfDoneGate, DigestDeltaSummary,
+    DigestSeverity, DigestThrottleConfig, DodCheckCategory, DodCheckItem, DodGateConfig,
+    DodRejectionDirective, DodVerificationReport, DurableCheckpointStore, DurableSessionHeader,
+    EscalationTicket, EscalationUrgency, ExternalJobState, HumanActionQuestion,
+    IdempotencyReceipt, LoopBreakerConfig, LoopIntervention, MilestoneDigestReporter,
+    MilestoneEvent, MorningHandoffPackage, OpenHandsLoopBreaker, OperatorCommand,
+    OvernightBudgetGuard, OvernightBudgetLimits, OvernightEscalationRouter,
+    OvernightGoalSupervisor, PollScheduleDecision, SessionHeartbeatLease, StructuredDigestPayload,
+    StuckPatternKind, SupervisorPhase, SupervisorStepOutcome, TrackedAsyncJob,
 };
 
 /// Result alias used across the autonomous planning and execution stack.
