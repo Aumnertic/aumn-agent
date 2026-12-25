@@ -6,6 +6,7 @@ pub mod eval;
 pub mod gate;
 pub mod hooks;
 pub mod inbox_client;
+pub mod computer_use;
 pub mod isolation;
 pub mod mailbox;
 pub mod main_agent;
