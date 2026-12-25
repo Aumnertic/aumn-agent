@@ -11,6 +11,7 @@ pub mod mailbox;
 pub mod main_agent;
 pub mod mcp;
 pub mod memory;
+pub mod observability;
 pub mod patrol;
 pub mod proactive_research;
 pub mod scheduler;
