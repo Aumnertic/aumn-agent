@@ -6,22 +6,32 @@
 //! expansion, hermetic deterministic virtual world sandboxes, statistical trajectory graders,
 //! multi-turn adversarial red-team generators, and DSPy-style multi-objective prompt compilers.
 
+pub mod assertions;
 pub mod cassette;
+pub mod elo_bradley_terry;
 pub mod error;
+pub mod grader;
 pub mod invariants;
+pub mod judge_calibration;
 pub mod loader;
 pub mod matrix;
 pub mod mock_calendar;
 pub mod mock_fs;
 pub mod mock_inbox;
+pub mod rag_triad;
 pub mod reliability;
 pub mod runner;
 pub mod sandbox;
+pub mod schema_check;
+pub mod scorecard;
 pub mod spec;
 pub mod template;
+pub mod trajectory_matcher;
 pub mod transcript;
 pub mod vfs_query;
 
+#[cfg(test)]
+mod grading_tests;
 #[cfg(test)]
 mod harness_runner_tests;
 #[cfg(test)]
@@ -29,10 +39,27 @@ mod harness_spec_tests;
 
 use serde::{Deserialize, Serialize};
 
+pub use assertions::{
+    ExactMatchAssertion, FuzzyMatchAssertion, FuzzyMetric, NumericToleranceAssertion,
+    RegexAssertion, TextNormalization, char_trigram_jaccard, jaro_winkler_similarity,
+    levenshtein_similarity, token_cosine_similarity,
+};
 pub use cassette::{CassetteReplayAgent, StoredRunRecord, StoredTrialHeader, TrajectoryCassetteStore};
+pub use elo_bradley_terry::{
+    ArenaConfig, LeaderboardEntry, MatchOutcome, PairwiseArena, PairwiseMatch, PositionBiasReport,
+    RecommendedMatchup,
+};
 pub use error::{EvalDiagnostic, EvalErrorCode, EvalResult, EvalSuiteError};
+pub use grader::{
+    AllOfGrader, AnyOfGrader, CriterionScore, EvidenceSpan, GradeResult, Grader, GradingContext,
+    InvertGrader, ThresholdGateGrader, WeightedEnsembleGrader,
+};
 pub use invariants::{
     InvariantCheckItem, InvariantVerificationReport, WorldDiff, verify_world_invariants,
+};
+pub use judge_calibration::{
+    CalibratedPrevalenceEstimate, GoldJudgePair, JudgeCalibrationMetrics, JudgeCalibrator,
+    JudgeRubric, ParsedJudgeVerdict, RubricAspect,
 };
 pub use loader::{
     LoadedSuite, SuiteFilter, SuiteFingerprint, SuiteFormat, SuiteLoader,
@@ -49,6 +76,7 @@ pub use mock_fs::{FsAuditEntry, FsDiff, FsSnapshot, GrepMatch, VfsMetadata, VfsP
 pub use mock_inbox::{
     MockInboxMessage, MockReminder, OutboundInboxMessage, VirtualInbox, VirtualReminderStore,
 };
+pub use rag_triad::{ClaimVerification, RagTriadGrader, RagTriadReport, split_into_atomic_claims};
 pub use reliability::{
     BenchmarkSuiteReport, DistributionSummary, TaskReliabilityMetrics, VariantReliabilitySummary,
     estimate_pass_at_k, estimate_pass_power_k, estimate_unbiased_all_pass_k,
@@ -59,6 +87,8 @@ pub use sandbox::{
     DynamicToolHandler, FaultInjectionPolicy, MockHttpRequestRecord, MockWorld,
     ToolDispatchResponse,
 };
+pub use schema_check::{JsonSchemaGrader, SchemaViolation, extract_json_payload};
+pub use scorecard::{FailureCluster, GradedTrialRecord, SlicePerformance, SuiteScorecard};
 pub use spec::{
     BenchmarkTask, CalendarSeedSpec, EvalSuiteSpec, ExpectedOutcomeSpec, FileSeedSpec,
     InboxSeedSpec, MockEndpointSeedSpec, PersonaFollowUpRule, ReminderSeedSpec,
@@ -66,6 +96,9 @@ pub use spec::{
     ToolContractSpec, TurnRole, TurnSpec, UserPersonaSpec, WorldInvariant, WorldSeedSpec,
 };
 pub use template::TemplateEngine;
+pub use trajectory_matcher::{
+    ArgPredicate, SequenceMatchMode, ToolSequenceGrader, TrajectoryDagGrader, TrajectoryStepNode,
+};
 pub use transcript::{
     AgentAction, AgentTurnContext, AgentUnderTest, RetrievedContextChunk, RuleBasedUserSimulator,
     ScriptedReActAgent, TokenUsage, ToolCallRecord, ToolCallRequest, TrajectoryTranscript,
