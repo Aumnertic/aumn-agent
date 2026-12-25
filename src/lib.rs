@@ -1,6 +1,7 @@
 pub mod cal_client;
 pub mod channels;
 pub mod config;
+pub mod cognitive_memory;
 pub mod doctor;
 pub mod eval;
 pub mod gate;
