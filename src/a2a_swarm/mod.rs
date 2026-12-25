@@ -9,13 +9,15 @@
 //! - [`webhook`]: Push notification webhook registry, HMAC-SHA256 signing & replay verification, and retry dispatcher.
 //! - [`server`]: Pure-Tokio (`TcpListener`) HTTP/1.1 + JSON-RPC + SSE (`text/event-stream`) server.
 //! - [`client`]: `reqwest`-backed `A2aClient` with discovery, unary RPC, and live SSE streaming.
-//! - [`topology`]: Multi-agent orchestration topologies (`HandoffRouter`, `SupervisorOrchestrator`, `CrewPipeline`, and A2A wire bridges).
+//! - [`topology`]: Multi-agent orchestration topologies (`HandoffRouter`, `SupervisorOrchestrator`, `CrewPipeline`, `GroupChatManager`, `BlackboardWorkspace`, `ContractNetCoordinator`, `SwarmMeshBus`, `RoleCrew`, `SwarmCheckpointStore`).
+//! - [`consensus`]: Mixture-of-Agents (`MoaEngine`), `SelfConsistencyClusterer`, Dung/DF-QuAD `ClaimRebuttalTree`, `AdversarialDebateArena`, Bradley-Terry `RubricJudgePanel`, Condorcet/Schulze/Borda/IRV `VotingEngine`, and Dawid-Skene EM truth inference.
 
 #![forbid(unsafe_code)]
 
 pub mod agent_card;
 pub mod auth;
 pub mod client;
+pub mod consensus;
 pub mod error;
 pub mod jsonrpc;
 pub mod message;
