@@ -1,3 +1,4 @@
+pub mod a2a_swarm;
 pub mod cal_client;
 pub mod channels;
 pub mod config;
