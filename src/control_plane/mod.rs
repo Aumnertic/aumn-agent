@@ -8,11 +8,14 @@
 
 #![forbid(unsafe_code)]
 
+pub mod approvals;
+pub mod dag_svg;
 pub mod error;
 pub mod extract;
 pub mod http;
 pub mod openapi;
 pub mod router;
+pub mod schedules;
 pub mod security;
 pub mod server;
 pub mod sessions;
@@ -116,6 +119,9 @@ impl ControlPlaneState {
         let mut registry = OpenApiSchemaRegistry::new();
         sessions::register_session_schemas(&mut registry);
         tasks::register_task_schemas(&mut registry);
+        schedules::register_schedule_schemas(&mut registry);
+        approvals::register_approval_schemas(&mut registry);
+        dag_svg::register_dag_schemas(&mut registry);
 
         Ok(Self {
             config,
@@ -303,6 +309,9 @@ pub fn build_control_plane_router(
 
     sessions::register_session_routes(&mut router);
     tasks::register_task_routes(&mut router);
+    schedules::register_schedule_routes(&mut router);
+    approvals::register_approval_routes(&mut router);
+    dag_svg::register_dag_routes(&mut router);
 
     if let Some(extra) = extra_routes {
         router.merge(extra);
@@ -716,5 +725,88 @@ mod tests {
             )
             .await;
         assert_eq!(premature_claim.status, HttpStatus::PRECONDITION_FAILED);
+
+        // 4. Create cron schedule, trigger it, verify critical-risk approval requires Admin, and render task DAG SVG.
+        let sched_resp = router
+            .dispatch(
+                HttpRequest::synthetic(HttpMethod::Post, "/api/v1/schedules")
+                    .with_header("Host", "127.0.0.1")
+                    .with_header("Authorization", &auth_hdr)
+                    .with_json_body(&json!({
+                        "name": "Nightly Memory Compaction",
+                        "cron_expr": "30 2 * * *",
+                        "timezone": "UTC",
+                        "prompt": "Compact episodic memories"
+                    })),
+                Arc::clone(&state),
+            )
+            .await;
+        assert_eq!(sched_resp.status, HttpStatus::CREATED);
+
+        let appr_resp = router
+            .dispatch(
+                HttpRequest::synthetic(HttpMethod::Post, "/api/v1/approvals")
+                    .with_header("Host", "127.0.0.1")
+                    .with_header("Authorization", &auth_hdr)
+                    .with_json_body(&json!({
+                        "tool_name": "shell_exec",
+                        "summary": "Clean temp cache",
+                        "arguments": { "cmd": "sudo rm -rf /tmp/stale" }
+                    })),
+                Arc::clone(&state),
+            )
+            .await;
+        assert_eq!(appr_resp.status, HttpStatus::CREATED);
+        let appr_id = serde_json::from_slice::<Value>(&appr_resp.body.buffered_bytes().unwrap())
+            .unwrap()["data"]["approval_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Operator cannot approve critical-risk request (403 Forbidden), Admin succeeds!
+        let op_approve = router
+            .dispatch(
+                HttpRequest::synthetic(
+                    HttpMethod::Post,
+                    &format!("/api/v1/approvals/{appr_id}/decide"),
+                )
+                .with_header("Host", "127.0.0.1")
+                .with_header("Authorization", &auth_hdr)
+                .with_json_body(&json!({ "action": "approve" })),
+                Arc::clone(&state),
+            )
+            .await;
+        assert_eq!(op_approve.status, HttpStatus::FORBIDDEN);
+
+        let adm_approve = router
+            .dispatch(
+                HttpRequest::synthetic(
+                    HttpMethod::Post,
+                    &format!("/api/v1/approvals/{appr_id}/decide"),
+                )
+                .with_header("Host", "127.0.0.1")
+                .with_header("Authorization", "Bearer adm_secret_token_99")
+                .with_json_body(&json!({ "action": "approve", "reason": "verified safe path" })),
+                Arc::clone(&state),
+            )
+            .await;
+        assert_eq!(adm_approve.status, HttpStatus::OK);
+
+        let dag_svg_resp = router
+            .dispatch(
+                HttpRequest::synthetic(HttpMethod::Get, "/api/v1/studio/dag/tasks.svg?theme=dark")
+                    .with_header("Host", "127.0.0.1")
+                    .with_header("Authorization", &auth_hdr),
+                Arc::clone(&state),
+            )
+            .await;
+        assert_eq!(dag_svg_resp.status, HttpStatus::OK);
+        assert!(
+            dag_svg_resp
+                .headers
+                .content_type()
+                .unwrap()
+                .contains("image/svg+xml")
+        );
     }
 }
