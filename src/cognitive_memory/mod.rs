@@ -11,11 +11,18 @@
 
 pub mod core_blocks;
 pub mod edit_journal;
+pub mod embedder;
 pub mod eviction_controller;
+pub mod filter_ast;
 pub mod graph_analytics;
+pub mod graph_hybrid_bridge;
 pub mod graph_types;
+pub mod hnsw_index;
+pub mod hybrid_retriever;
+pub mod lexical_bm25f;
 pub mod page_table;
 pub mod pressure_monitor;
+pub mod quantization;
 pub mod recall_log;
 pub mod sqlite_graph_store;
 pub mod sqlite_os_store;
@@ -32,18 +39,35 @@ pub use edit_journal::{
     CoreEditJournal, CoreEditKind, CoreEditRecord, CoreEditTransaction, EditJournalStats,
     StagedCoreMutation, compute_unified_line_diff,
 };
+pub use embedder::{
+    FeatureHashEmbedderConfig, MultilingualFeatureHashEmbedder, TextEmbedder,
+};
 pub use eviction_controller::{
     EvictionCycleReport, EvictionSummaryStub, EvictionTriggerController,
 };
+pub use filter_ast::{FilterExpr, FilterValue, HybridDocMetadata};
 pub use graph_analytics::{
     CommunityDetectionConfig, CommunityDetectionReport, ExplanationHop,
     PersonalizedPageRankConfig, PprRetrievalResult, RankedGraphEntity, RankedGraphFact,
     detect_and_summarize_communities, personalized_pagerank_retrieve,
 };
+pub use graph_hybrid_bridge::{
+    DeterministicGraphExtractor, EpisodeIngestionSummary, ExtractedEntityCandidate,
+    ExtractedRelationCandidate, GraphAugmentedHybridResponse, GraphHybridSynchronizer,
+    execute_graph_augmented_hybrid_query,
+};
 pub use graph_types::{
     BiTemporalInterval, CommunityId, CommunitySummary, EntityId, EntityKind, EpisodeId,
     EpisodeSourceKind, FactAssertion, FactAssertionId, FactObject, FactPolarity, GraphEntity,
     GraphEpisode, NewFactAssertion, PredicateCardinality, PropertyMap, PropertyValue,
+};
+pub use hnsw_index::{HnswConfig, HnswQuantizedIndex, VectorSearchHit};
+pub use hybrid_retriever::{
+    ChannelRankAttribution, HybridMemoryDocument, HybridMemoryRetriever, HybridSearchHit,
+    HybridSearchRequest, RankedChannelList, RrfFusedCandidate, reciprocal_rank_fusion,
+};
+pub use lexical_bm25f::{
+    Bm25fConfig, Bm25fLexicalIndex, LexicalDocument, LexicalSearchHit, extract_character_ngrams,
 };
 pub use page_table::{
     PageEvictionPolicy, PageInResult, PageOutResult, PageResidency, PageTableTelemetry,
@@ -52,6 +76,9 @@ pub use page_table::{
 pub use pressure_monitor::{
     ContextPressureMonitor, MemoryPressureAlert, PressureAssessment, PressureLevel,
     PressureTransitionEvent, RecommendedMemoryAction, TokenVelocityTracker, ZoneTokenUsage,
+};
+pub use quantization::{
+    QuantizedVectorInt8, VectorMetric, exact_f32_distance, l2_normalize_f32,
 };
 pub use recall_log::{
     NewRecallEntry, RecallEntry, RecallMemoryLog, RecallRole, RecallSearchHit, RecallSearchQuery,
@@ -843,5 +870,191 @@ mod tests {
             kg.load_communities().unwrap().len(),
             comm_report.communities.len()
         );
+    }
+
+    #[test]
+    fn filter_ast_dsl_parser_optimizer_and_evaluator() {
+        let expr = FilterExpr::parse_dsl(
+            r#"NOT NOT (session == "sess_42" AND importance >= 0.70) AND (HAS_TAG("rust") OR role IN ('assistant', 'system')) AND NOT HAS_TAG("noise")"#,
+        )
+        .expect("parse filter DSL");
+
+        let matching = HybridDocMetadata::new("d1", "recall_entry", 1_720_000_000)
+            .with_session(SessionId::new("sess_42").unwrap())
+            .with_importance(0.85)
+            .with_tags(["rust".to_owned(), "memory".to_owned()])
+            .with_attr("role", FilterValue::Text("user".to_owned()));
+        assert!(expr.matches(&matching));
+
+        let blocked_by_tag = matching
+            .clone()
+            .with_tags(["rust".to_owned(), "noise".to_owned()]);
+        assert!(!expr.matches(&blocked_by_tag));
+
+        let low_imp = matching.with_importance(0.35);
+        assert!(!expr.matches(&low_imp));
+    }
+
+    #[test]
+    fn hnsw_int8_quantization_knn_recall_and_sqlite_blob_roundtrip() {
+        let dim = 64usize;
+        let mut hnsw = HnswQuantizedIndex::new(HnswConfig::new(dim, VectorMetric::Cosine));
+
+        // Insert 48 synthetic directional vectors across 4 orthogonal subspaces
+        for idx in 0..48usize {
+            let mut v = vec![0.02_f32; dim];
+            let primary = idx % dim;
+            let secondary = (idx * 7 + 3) % dim;
+            v[primary] = 1.0;
+            v[secondary] += 0.45;
+            let norm_v = l2_normalize_f32(&v);
+            hnsw.upsert(format!("vec_{idx:02}"), &norm_v).unwrap();
+        }
+        assert_eq!(hnsw.len(), 48);
+
+        let mut target = vec![0.02_f32; dim];
+        target[11] = 1.0;
+        target[(11 * 7 + 3) % dim] += 0.45;
+        let query = l2_normalize_f32(&target);
+
+        let hits = hnsw.search(&query, 5, None, None).unwrap();
+        assert_eq!(hits[0].doc_id, "vec_11");
+        assert!(hits[0].similarity > 0.98);
+
+        // Persist binary HNSW + INT8 vectors into SQLite BLOB and reload
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        hnsw.save_to_sqlite(&conn, "mem_vectors").unwrap();
+        let reloaded = HnswQuantizedIndex::load_from_sqlite(&conn, "mem_vectors")
+            .unwrap()
+            .expect("hnsw blob present");
+        assert_eq!(reloaded.len(), 48);
+        let hits_after = reloaded.search(&query, 5, None, None).unwrap();
+        assert_eq!(hits_after[0].doc_id, "vec_11");
+
+        // Soft-delete tombstone excludes vec_11 cleanly
+        let mut mutable_reloaded = reloaded;
+        assert!(mutable_reloaded.remove("vec_11"));
+        let post_del = mutable_reloaded.search(&query, 5, None, None).unwrap();
+        assert!(post_del.iter().all(|h| h.doc_id != "vec_11"));
+    }
+
+    #[test]
+    fn hybrid_bm25f_cjk_hnsw_rrf_mmr_and_graph_augmented_retrieval() {
+        let mut retriever = HybridMemoryRetriever::with_defaults("primary_hybrid", 96).unwrap();
+
+        // Two near-duplicate documents about HNSW quantization + one distinct CJK Graphiti doc
+        retriever
+            .upsert_document(
+                HybridMemoryDocument::new(
+                    "doc_hnsw_a",
+                    "note",
+                    "HNSW INT8 Scalar Quantization",
+                    "Pure-Rust HNSW vector index compresses embeddings to INT8 SQLite blobs for fast cosine recall.",
+                    1_000,
+                )
+                .with_tags(vec!["vector".to_owned(), "rust".to_owned()]),
+                None,
+            )
+            .unwrap();
+        retriever
+            .upsert_document(
+                HybridMemoryDocument::new(
+                    "doc_hnsw_dup",
+                    "note",
+                    "HNSW INT8 Scalar Quantization Duplicate",
+                    "Pure-Rust HNSW vector index compresses embeddings to INT8 SQLite blobs for fast cosine recall!",
+                    1_005,
+                )
+                .with_tags(vec!["vector".to_owned(), "rust".to_owned()]),
+                None,
+            )
+            .unwrap();
+        retriever
+            .upsert_document(
+                HybridMemoryDocument::new(
+                    "doc_cjk_bm25",
+                    "note",
+                    "双时态知识图谱与混合检索",
+                    "结合Jieba中文分词、字符N-Gram倒排索引与HNSW向量图实现高精度记忆检索。",
+                    2_000,
+                )
+                .with_tags(vec!["cjk".to_owned(), "rust".to_owned()]),
+                None,
+            )
+            .unwrap();
+
+        // CJK + Subword N-Gram query hits `doc_cjk_bm25`
+        let cjk_req = HybridSearchRequest::new("中文分词 倒排索引", 3)
+            .with_filter(FilterExpr::parse_dsl("HAS_TAG('cjk')").unwrap());
+        let cjk_hits = retriever.retrieve(&cjk_req).unwrap();
+        assert_eq!(cjk_hits.len(), 1);
+        assert_eq!(cjk_hits[0].document.metadata.doc_id, "doc_cjk_bm25");
+
+        // Strong diversity MMR (lambda = 0.45) penalizes the near-duplicate `doc_hnsw_dup`
+        let div_req =
+            HybridSearchRequest::new("HNSW INT8 SQLite vector cosine", 2).with_mmr_lambda(0.45);
+        let div_hits = retriever.retrieve(&div_req).unwrap();
+        assert_eq!(div_hits.len(), 2);
+        assert!(
+            div_hits[0].document.metadata.doc_id.starts_with("doc_hnsw"),
+            "top hit is HNSW doc"
+        );
+
+        // End-to-end Graph-Augmented Hybrid Query + SQLite persistence round-trip
+        let mut recall = RecallMemoryLog::new();
+        let sess = SessionId::new("sess_bridge").unwrap();
+        let turn1 = recall.append(
+            NewRecallEntry::new(
+                sess.clone(),
+                RecallRole::User,
+                "Alice prefers Helix",
+            )
+            .with_timestamp_ms(10_000),
+        );
+        let turn2 = recall.append(
+            NewRecallEntry::new(
+                sess,
+                RecallRole::User,
+                "`Helix` depends on `TreeSitter`",
+            )
+            .with_timestamp_ms(11_000),
+        );
+
+        let extractor = DeterministicGraphExtractor::new();
+        let mut graph = BiTemporalKnowledgeGraph::new();
+        extractor
+            .ingest_recall_entry_into_graph(&turn1, &mut graph)
+            .unwrap();
+        extractor
+            .ingest_recall_entry_into_graph(&turn2, &mut graph)
+            .unwrap();
+        assert!(graph.entity_count() >= 3);
+
+        GraphHybridSynchronizer::sync_recall_entries(&recall, Some(&graph), &mut retriever)
+            .unwrap();
+        GraphHybridSynchronizer::sync_knowledge_graph(&graph, &[], &mut retriever).unwrap();
+
+        let resp = execute_graph_augmented_hybrid_query(
+            "Alice editor syntax tooling",
+            FilterExpr::AlwaysTrue,
+            &graph,
+            &retriever,
+            &PersonalizedPageRankConfig::default(),
+            0.70,
+            5,
+        )
+        .unwrap();
+        assert!(!resp.matched_seed_entities.is_empty());
+        assert!(!resp.hybrid_hits.is_empty());
+
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        retriever.save_to_sqlite(&mut conn).unwrap();
+        let loaded = HybridMemoryRetriever::load_from_sqlite(
+            &conn,
+            "primary_hybrid",
+            Box::new(MultilingualFeatureHashEmbedder::with_dimension(96)),
+        )
+        .unwrap();
+        assert_eq!(loaded.document_count(), retriever.document_count());
     }
 }
