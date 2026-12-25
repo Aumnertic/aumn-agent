@@ -1,5 +1,14 @@
 pub mod beam_bfs;
+pub mod counterfactual;
+pub mod deliberator;
+pub mod error_signature;
 pub mod evaluators;
+pub mod experiment_design;
+pub mod hypothesis;
+pub mod mcts;
+pub mod plan_bridge;
+pub mod puct_policy;
+pub mod reflexion;
 pub mod rollout_policy;
 pub mod search_diagnostics;
 pub mod thought_tree;
@@ -8,9 +17,23 @@ pub use beam_bfs::{
     BeamSearchConfig, CandidateExpansion, ToTSearchMode, ToTSearchResult, TreeOfThoughtsExplorer,
     jaccard_similarity,
 };
+pub use counterfactual::{CounterfactualAnalyzer, DivergenceAnalysis, StepAttribution};
+pub use deliberator::{DeliberationBackend, DeliberationOutcome, DeliberativeReasoner};
+pub use error_signature::{ErrorCategory, ErrorSignature, ErrorSignatureExtractor};
 pub use evaluators::{
     ConsensusVoteEvaluator, EvaluatorWeights, HeuristicValueEvaluator, ThoughtScoreCard,
 };
+pub use experiment_design::{CandidateExperiment, ExperimentDesigner, ExperimentUtilityScore};
+pub use hypothesis::{
+    EvidenceRecord, Hypothesis, HypothesisConvergenceReport, HypothesisLedger, HypothesisStatus,
+    PredictionPolarity, TestablePrediction,
+};
+pub use mcts::{
+    MctsActionVisit, MctsBackpropMode, MctsConfig, MctsEngine, MctsSearchResult,
+};
+pub use plan_bridge::{HtnReasoningBridge, PlanIntervention, ReasoningBridgeConfig};
+pub use puct_policy::{MctsSelectionRule, PuctPolicy, SelectionPolicyConfig};
+pub use reflexion::{ReflexionConfig, ReflexionLesson, ReflexionMatch, ReflexionMemory};
 pub use rollout_policy::{DomainRolloutSimulator, RolloutConfig, RolloutOutcome, RolloutStep};
 pub use search_diagnostics::{
     DepthFrontierProfile, SearchDiagnosticsReport, ThoughtSearchProfiler,
