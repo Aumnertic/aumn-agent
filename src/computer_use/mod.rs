@@ -9,12 +9,15 @@
 #![forbid(unsafe_code)]
 
 pub mod a11y;
+pub mod confirmation_policy;
+pub mod display_coords;
 pub mod dom;
 pub mod dom_diff;
 pub mod entities;
 pub mod extract_metadata;
 pub mod extract_tables;
 pub mod forms;
+pub mod gui_protocol;
 pub mod halt_detector;
 pub mod ingest_calendar_contacts;
 pub mod ingest_email;
@@ -26,15 +29,19 @@ pub mod ingest_types;
 pub mod macros;
 pub mod navigation;
 pub mod politeness;
+pub mod safety_zones;
 pub mod sanitizer;
 pub mod schema_extract;
 pub mod selectors;
 pub mod semantic_chunker;
 pub mod som;
 pub mod tokenizer;
+pub mod trajectory_runtime;
+pub mod window_guard;
 
 pub use ingest_types::UniversalIngestor;
 pub use navigation::BrowserSession;
+pub use trajectory_runtime::ComputerUseRuntime;
 
 use std::collections::HashMap;
 
