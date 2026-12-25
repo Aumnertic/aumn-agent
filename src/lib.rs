@@ -1,5 +1,6 @@
 pub mod cal_client;
 pub mod channels;
+pub mod code_intel;
 pub mod config;
 pub mod doctor;
 pub mod eval;
