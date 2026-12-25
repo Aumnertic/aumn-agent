@@ -1,0 +1,163 @@
+#![forbid(unsafe_code)]
+
+//! Inspect-AI / Promptfoo / DSPy-inspired agent evaluation, red-teaming, and prompt optimization suite.
+//!
+//! Provides declarative YAML/JSON/JSONL benchmark specifications, combinatorial & pairwise matrix
+//! expansion, hermetic deterministic virtual world sandboxes, statistical trajectory graders,
+//! multi-turn adversarial red-team generators, and DSPy-style multi-objective prompt compilers.
+
+pub mod error;
+pub mod loader;
+pub mod matrix;
+pub mod mock_fs;
+pub mod spec;
+pub mod template;
+pub mod vfs_query;
+
+#[cfg(test)]
+mod harness_spec_tests;
+
+use serde::{Deserialize, Serialize};
+
+pub use error::{EvalDiagnostic, EvalErrorCode, EvalResult, EvalSuiteError};
+pub use loader::{
+    LoadedSuite, SuiteFilter, SuiteFingerprint, SuiteFormat, SuiteLoader,
+    suite_from_legacy_patrol_cases,
+};
+pub use matrix::{
+    ExpandedTrialSpec, MatrixAxisSpec, MatrixConstraint, MatrixSamplingMode, MatrixSpec,
+    MatrixVariant, derive_trial_seed, expand_suite_trials,
+};
+pub use mock_fs::{FsAuditEntry, FsDiff, FsSnapshot, GrepMatch, VfsMetadata, VfsPermissions, VfsQuota, VirtualFs};
+pub use spec::{
+    BenchmarkTask, CalendarSeedSpec, EvalSuiteSpec, ExpectedOutcomeSpec, FileSeedSpec,
+    InboxSeedSpec, MockEndpointSeedSpec, PersonaFollowUpRule, ReminderSeedSpec,
+    ScheduledInboxSeedSpec, SuiteMetadata, SymlinkSeedSpec, TaskBudget, TaskDifficulty,
+    ToolContractSpec, TurnRole, TurnSpec, UserPersonaSpec, WorldInvariant, WorldSeedSpec,
+};
+pub use template::TemplateEngine;
+pub use vfs_query::{
+    DiffLineEdit, UnifiedFilePatch, VfsAuditSummary, compute_snapshot_line_patches,
+    render_vfs_tree,
+};
+
+/// Cross-platform bit-exact deterministic PRNG (`Xoshiro256**` seeded via `SplitMix64`)
+/// used across mock fault injectors, bootstrap resamplers, and evolutionary prompt optimizers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeterministicRng {
+    state: [u64; 4],
+}
+
+impl DeterministicRng {
+    pub fn new(seed: u64) -> Self {
+        let mut sm = seed;
+        let s0 = matrix::splitmix64(sm);
+        sm = sm.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let s1 = matrix::splitmix64(sm);
+        sm = sm.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let s2 = matrix::splitmix64(sm);
+        sm = sm.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let s3 = matrix::splitmix64(sm);
+        let mut state = [s0, s1, s2, s3];
+        if state == [0, 0, 0, 0] {
+            state[0] = 0xA04D_E7A1_2026_0007;
+        }
+        Self { state }
+    }
+
+    pub fn fork(&mut self, salt: u64) -> Self {
+        let derived = self.next_u64() ^ matrix::splitmix64(salt);
+        Self::new(derived)
+    }
+
+    pub fn next_u64(&mut self) -> u64 {
+        let result = (self.state[1].wrapping_mul(5))
+            .rotate_left(7)
+            .wrapping_mul(9);
+        let t = self.state[1] << 17;
+
+        self.state[2] ^= self.state[0];
+        self.state[3] ^= self.state[1];
+        self.state[1] ^= self.state[2];
+        self.state[0] ^= self.state[3];
+
+        self.state[2] ^= t;
+        self.state[3] = self.state[3].rotate_left(45);
+        result
+    }
+
+    /// Uniform `f64` in `[0.0, 1.0)` with 53 bits of significand precision.
+    pub fn next_f64(&mut self) -> f64 {
+        let bits = self.next_u64() >> 11;
+        (bits as f64) * (1.0 / ((1u64 << 53) as f64))
+    }
+
+    /// Unbiased uniform integer in `0..upper_exclusive` via Lemire's rejection method.
+    pub fn next_bounded(&mut self, upper_exclusive: u64) -> u64 {
+        if upper_exclusive <= 1 {
+            return 0;
+        }
+        let threshold = upper_exclusive.wrapping_neg() % upper_exclusive;
+        loop {
+            let x = self.next_u64();
+            let m = u128::from(x) * u128::from(upper_exclusive);
+            let low = m as u64;
+            if low >= threshold {
+                return (m >> 64) as u64;
+            }
+        }
+    }
+
+    pub fn next_usize(&mut self, upper_exclusive: usize) -> usize {
+        self.next_bounded(upper_exclusive as u64) as usize
+    }
+
+    /// Standard normal `N(0, 1)` variate via Box-Muller transform.
+    pub fn next_standard_normal(&mut self) -> f64 {
+        let u1 = self.next_f64().max(1e-15);
+        let u2 = self.next_f64();
+        (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
+    }
+
+    /// In-place Fisher-Yates shuffle.
+    pub fn shuffle<T>(&mut self, slice: &mut [T]) {
+        for i in (1..slice.len()).rev() {
+            let j = self.next_usize(i + 1);
+            slice.swap(i, j);
+        }
+    }
+
+    pub fn choose<'a, T>(&mut self, slice: &'a [T]) -> Option<&'a T> {
+        if slice.is_empty() {
+            None
+        } else {
+            let idx = self.next_usize(slice.len());
+            Some(&slice[idx])
+        }
+    }
+
+    /// Samples an index proportional to non-negative `weights`.
+    pub fn sample_weighted_index(&mut self, weights: &[f64]) -> Option<usize> {
+        let total: f64 = weights
+            .iter()
+            .copied()
+            .filter(|w| w.is_finite() && *w > 0.0)
+            .sum();
+        if total <= 0.0 {
+            return None;
+        }
+        let target = self.next_f64() * total;
+        let mut acc = 0.0;
+        let mut last_positive = None;
+        for (idx, &w) in weights.iter().enumerate() {
+            if w.is_finite() && w > 0.0 {
+                last_positive = Some(idx);
+                acc += w;
+                if target <= acc {
+                    return Some(idx);
+                }
+            }
+        }
+        last_positive
+    }
+}

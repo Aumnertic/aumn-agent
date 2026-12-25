@@ -3,6 +3,7 @@ pub mod channels;
 pub mod config;
 pub mod doctor;
 pub mod eval;
+pub mod eval_suite;
 pub mod gate;
 pub mod hooks;
 pub mod inbox_client;
