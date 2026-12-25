@@ -9,7 +9,9 @@
 
 #![forbid(unsafe_code)]
 
+pub mod belief_revision;
 pub mod core_blocks;
+pub mod ebbinghaus_salience;
 pub mod edit_journal;
 pub mod embedder;
 pub mod eviction_controller;
@@ -20,10 +22,15 @@ pub mod graph_types;
 pub mod hnsw_index;
 pub mod hybrid_retriever;
 pub mod lexical_bm25f;
+pub mod memory_agent_tools;
 pub mod page_table;
+pub mod preference_drift;
 pub mod pressure_monitor;
+pub mod provenance_io;
 pub mod quantization;
 pub mod recall_log;
+pub mod reflection_synthesizer;
+pub mod sleep_consolidator;
 pub mod sqlite_graph_store;
 pub mod sqlite_os_store;
 pub mod summarizer;
@@ -32,8 +39,17 @@ pub mod types;
 
 use serde::{Deserialize, Serialize};
 
+pub use belief_revision::{
+    BeliefRevisionAuditRecord, BeliefRevisionPolicy, BeliefRevisionReport, BeliefRevisionResolver,
+    ContradictionKind, CoreBlockContradiction, GraphContradiction,
+};
 pub use core_blocks::{
     BlockRole, CoreBlockSpec, CoreMemoryBank, CoreMemoryBlock, CorePromptFormat, SelfEditOutcome,
+};
+pub use ebbinghaus_salience::{
+    DecayCurveLaw, DecaySweepReport, EbbinghausSalienceEngine, EvaluatedSalience,
+    LifecycleDisposition, MemorySalienceTrace, ReinforcementSignal, SalienceItemTier,
+    SalienceScorerConfig, compute_retrievability,
 };
 pub use edit_journal::{
     CoreEditJournal, CoreEditKind, CoreEditRecord, CoreEditTransaction, EditJournalStats,
@@ -69,13 +85,27 @@ pub use hybrid_retriever::{
 pub use lexical_bm25f::{
     Bm25fConfig, Bm25fLexicalIndex, LexicalDocument, LexicalSearchHit, extract_character_ngrams,
 };
+pub use memory_agent_tools::{
+    GroundedTurnContext, HierarchicalCognitiveMemory, MemoryToolDefinition,
+    MemoryToolExecutionResult, MemoryToolInvocation,
+};
 pub use page_table::{
     PageEvictionPolicy, PageInResult, PageOutResult, PageResidency, PageTableTelemetry,
     VirtualPage, VirtualPageTable,
 };
+pub use preference_drift::{
+    AxisDriftState, DriftStatus, PersonaCalibrationEvent, PreferenceDimension,
+    PreferenceDriftConfig, PreferenceDriftTracker, PreferenceObservation,
+    extract_preference_signals_from_text,
+};
 pub use pressure_monitor::{
     ContextPressureMonitor, MemoryPressureAlert, PressureAssessment, PressureLevel,
     PressureTransitionEvent, RecommendedMemoryAction, TokenVelocityTracker, ZoneTokenUsage,
+};
+pub use provenance_io::{
+    BundleImportReport, BundleIntegrityManifest, BundleMergeMode, CitationStyle,
+    CognitiveMemoryBundle, MEMORY_BUNDLE_SCHEMA_VERSION, ProvenanceCitationFormatter,
+    ResolvedProvenanceChain,
 };
 pub use quantization::{
     QuantizedVectorInt8, VectorMetric, exact_f32_distance, l2_normalize_f32,
@@ -84,6 +114,11 @@ pub use recall_log::{
     NewRecallEntry, RecallEntry, RecallMemoryLog, RecallRole, RecallSearchHit, RecallSearchQuery,
     ResidencyStatus, SessionMetadata, ToolTracePayload,
 };
+pub use reflection_synthesizer::{
+    CoreInsightProposal, ReflectionCategory, ReflectionSynthesizer, ReflectionSynthesizerConfig,
+    SemanticReflection,
+};
+pub use sleep_consolidator::{SleepCycleConfig, SleepCycleConsolidator, SleepCycleReport};
 pub use sqlite_graph_store::{
     CachedKnowledgeGraphStore, load_graph_from_conn, persist_full_graph,
 };
@@ -1056,5 +1091,267 @@ mod tests {
         )
         .unwrap();
         assert_eq!(loaded.document_count(), retriever.document_count());
+    }
+
+    #[test]
+    fn ebbinghaus_decay_spaced_repetition_and_sqlite_persistence() {
+        let day_ms: i64 = 86_400_000;
+        let mut engine = EbbinghausSalienceEngine::new(SalienceScorerConfig {
+            curve_law: DecayCurveLaw::ExponentialEbbinghaus,
+            ..SalienceScorerConfig::default()
+        });
+
+        engine.register_trace(
+            "mem_spaced",
+            SalienceItemTier::EpisodicRecall,
+            0.55,
+            0.40,
+            0.50,
+            0,
+            false,
+        );
+        engine.register_trace(
+            "mem_ephemeral",
+            SalienceItemTier::EpisodicRecall,
+            0.10,
+            0.05,
+            0.10,
+            0,
+            false,
+        );
+
+        let initial_s = engine.get_trace("mem_spaced").unwrap().stability_days;
+        // Reinforce after 5 days of partial decay -> desirable difficulty boosts stability S!
+        let reinforced = engine
+            .reinforce("mem_spaced", ReinforcementSignal::AnswerCitation, 5 * day_ms)
+            .unwrap();
+        assert!(reinforced.stability_days > initial_s * 1.30);
+
+        // At day 45, unreinforced low-importance item becomes ForgettablePrune while reinforced stays warm
+        let (_evals, sweep) = engine.run_decay_sweep(45 * day_ms);
+        assert!(
+            sweep
+                .prune_candidates
+                .contains(&"mem_ephemeral".to_owned())
+        );
+        assert!(!sweep.prune_candidates.contains(&"mem_spaced".to_owned()));
+
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        engine.save_to_sqlite(&mut conn).unwrap();
+        let loaded =
+            EbbinghausSalienceEngine::load_from_sqlite(&conn, SalienceScorerConfig::default())
+                .unwrap();
+        assert_eq!(loaded.trace_count(), 2);
+    }
+
+    #[test]
+    fn agm_belief_revision_resolves_exclusive_predicates_and_core_slot_clashes() {
+        let mut graph = BiTemporalKnowledgeGraph::new();
+        let user = graph
+            .upsert_entity(
+                "Alice",
+                EntityKind::Person,
+                &[],
+                "",
+                PropertyMap::new(),
+                Some(1_000),
+            )
+            .unwrap();
+        let blocking_io = graph
+            .upsert_entity(
+                "BlockingIO",
+                EntityKind::Concept,
+                &[],
+                "",
+                PropertyMap::new(),
+                Some(1_000),
+            )
+            .unwrap();
+
+        let weak_ep = graph.record_episode(
+            None,
+            None,
+            EpisodeSourceKind::SleepReflection,
+            "Guessed Alice prefers BlockingIO",
+            1_000,
+            Some(1_000),
+        );
+        let strong_ep = graph.record_episode(
+            None,
+            None,
+            EpisodeSourceKind::UserExplicitCorrection,
+            "Alice explicitly avoids BlockingIO",
+            2_000,
+            Some(2_000),
+        );
+
+        let f_prefers = graph
+            .assert_fact(
+                NewFactAssertion::relation(
+                    user.id.clone(),
+                    "prefers",
+                    blocking_io.id.clone(),
+                    1_000,
+                )
+                .with_confidence(0.65)
+                .with_episode(weak_ep.id),
+            )
+            .unwrap()
+            .assertion;
+
+        let f_avoids = graph
+            .assert_fact(
+                NewFactAssertion::relation(
+                    user.id.clone(),
+                    "avoids",
+                    blocking_io.id.clone(),
+                    2_000,
+                )
+                .with_confidence(0.95)
+                .with_episode(strong_ep.id),
+            )
+            .unwrap()
+            .assertion;
+
+        let cfg = CognitiveMemoryConfig::default();
+        let mut core_bank = CoreMemoryBank::with_default_memgpt_blocks(
+            &cfg,
+            "Persona",
+            "Timezone: America/New_York\nEditor: Helix\nTimezone: Asia/Tokyo",
+            "Project",
+        )
+        .unwrap();
+        let mut journal = CoreEditJournal::default();
+
+        let mut resolver =
+            BeliefRevisionResolver::new(BeliefRevisionPolicy::EpistemicEntrenchmentWeighted);
+        let report = resolver
+            .resolve_all(&mut graph, &mut core_bank, Some(&mut journal), Some(3_000))
+            .unwrap();
+
+        assert_eq!(report.invalidated_fact_ids, vec![f_prefers.id]);
+        assert!(
+            graph
+                .get_fact(&f_avoids.id)
+                .unwrap()
+                .temporal
+                .is_transaction_active()
+        );
+        assert_eq!(report.repaired_core_blocks, vec!["human".to_owned()]);
+        let human_val = &core_bank.get_block("human").unwrap().value;
+        assert!(!human_val.contains("America/New_York"));
+        assert!(human_val.contains("Asia/Tokyo"));
+    }
+
+    #[test]
+    fn sleep_cycle_reflection_cusum_preference_drift_bundle_io_and_agent_tools() {
+        let mut mem = HierarchicalCognitiveMemory::new_in_memory(
+            CognitiveMemoryConfig::default(),
+            "I am Aumn, an adaptive autonomous engineering assistant.",
+            "User: Developer",
+            "Project: aumn-agent",
+            96,
+        )
+        .unwrap();
+
+        assert_eq!(HierarchicalCognitiveMemory::tool_definitions().len(), 10);
+
+        let sess = SessionId::new("sess_sleep").unwrap();
+        // Initial detailed English turns, followed by a regime shift to concise + autonomous + CJK directives
+        for (idx, txt) in [
+            "Please explain in detail step by step how the SQLite schema works.",
+            "Give a comprehensive deep dive into SQLite WAL indexing architecture.",
+            "Explain in detail how SQLite checkpoint recovery handles graph facts.",
+            "Keep it brief and be concise! Work autonomously, don't ask! 请用中文简洁回答。",
+            "Too verbose, be concise and proceed directly without asking! 请用中文直接执行。",
+            "Be concise, short answer, just execute autonomously! 用中文简洁总结 SQLite 架构。",
+        ]
+        .iter()
+        .enumerate()
+        {
+            mem.os
+                .ingest_turn(
+                    NewRecallEntry::new(sess.clone(), RecallRole::User, *txt)
+                        .with_importance(0.82)
+                        .with_tags(vec!["sqlite".to_owned(), "architecture".to_owned()])
+                        .with_timestamp_ms(1_730_000_000_000 + (idx as i64) * 60_000),
+                )
+                .unwrap();
+        }
+
+        // Dispatch `knowledge_graph_assert` and `trigger_sleep_consolidation` via JSON tool interface
+        let assert_res = mem.dispatch_tool(MemoryToolInvocation {
+            call_id: "call_1".to_owned(),
+            tool_name: "knowledge_graph_assert".to_owned(),
+            arguments: serde_json::json!({
+                "subject": "AumnEngine",
+                "subject_kind": "project",
+                "predicate": "uses_storage",
+                "object": "SQLiteWAL",
+                "object_kind": "software_component",
+                "functional_single": true,
+                "valid_from_ms": 1_730_000_000_000_i64
+            }),
+        });
+        assert!(assert_res.succeeded);
+
+        let sleep_res = mem.dispatch_tool(MemoryToolInvocation {
+            call_id: "call_2".to_owned(),
+            tool_name: "trigger_sleep_consolidation".to_owned(),
+            arguments: serde_json::json!({ "now_ms": 1_730_000_500_000_i64 }),
+        });
+        assert!(sleep_res.succeeded);
+
+        // Verify reflection synthesis, CUSUM preference drift detection, and persona block calibration
+        assert!(
+            mem.consolidator.reflection_synthesizer.reflection_count() >= 1,
+            "expected episodic cluster to synthesize semantic reflection"
+        );
+        assert!(
+            !mem.consolidator.preference_tracker.calibration_log().is_empty(),
+            "expected CUSUM to detect verbosity/autonomy/language regime shift"
+        );
+        let persona_text = &mem.os.core_bank.get_block("persona").unwrap().value;
+        assert!(persona_text.contains("[Adaptive Persona Calibration]"));
+
+        // Grounded turn context + multi-style provenance citations
+        let grounded = mem
+            .build_grounded_turn_context(
+                "AumnEngine SQLite architecture",
+                FilterExpr::AlwaysTrue,
+                4,
+                CitationStyle::MarkdownEvidenceTable,
+            )
+            .unwrap();
+        assert!(!grounded.retrieved_hybrid_snippets.is_empty());
+        assert!(grounded.provenance_citations.contains("| Artifact | Claim |"));
+
+        // Export verified JSONL bundle, verify tamper rejection, and import into fresh instance
+        let bundle = mem.export_bundle("nightly_backup").unwrap();
+        bundle.verify_integrity().unwrap();
+        let jsonl = bundle.to_jsonl().unwrap();
+        let decoded = CognitiveMemoryBundle::from_jsonl_verified(&jsonl).unwrap();
+        assert_eq!(decoded.recall_entries.len(), 6);
+
+        let mut fresh = HierarchicalCognitiveMemory::new_in_memory(
+            CognitiveMemoryConfig::default(),
+            "seed",
+            "seed",
+            "seed",
+            96,
+        )
+        .unwrap();
+        let imp_rep = decoded
+            .import_into(
+                BundleMergeMode::OverwriteIncoming,
+                &mut fresh.os.core_bank,
+                &mut fresh.os.recall_log,
+                fresh.graph_store.graph_mut(),
+                &mut fresh.consolidator.reflection_synthesizer,
+                &mut fresh.consolidator.salience_engine,
+            )
+            .unwrap();
+        assert_eq!(imp_rep.imported_recall_entries, 6);
+        assert!(imp_rep.imported_kg_facts >= 1);
     }
 }
