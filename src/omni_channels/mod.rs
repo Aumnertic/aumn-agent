@@ -17,9 +17,21 @@ pub mod envelope;
 pub mod error;
 pub mod stream_coalescer;
 pub mod thread_context;
+pub mod webhook_http;
+pub mod slack_crypto_wire;
+pub mod slack_adapter;
+pub mod discord_ratelimit;
+pub mod discord_wire;
+pub mod discord_adapter;
+pub mod matrix_wire;
+pub mod matrix_crypto_bridge;
+pub mod matrix_adapter;
+pub mod protocol_supervisor;
 
 #[cfg(test)]
 mod tests_pr1;
+#[cfg(test)]
+mod test_pr2;
 
 use card_plaintext::PlainTextCardCompiler;
 use chunker::MarkdownChunker;
