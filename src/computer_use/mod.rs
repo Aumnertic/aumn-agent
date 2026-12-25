@@ -16,15 +16,24 @@ pub mod extract_metadata;
 pub mod extract_tables;
 pub mod forms;
 pub mod halt_detector;
+pub mod ingest_calendar_contacts;
+pub mod ingest_email;
+pub mod ingest_html_xml;
+pub mod ingest_notebook_latex;
+pub mod ingest_tabular_json;
+pub mod ingest_transcripts_code;
+pub mod ingest_types;
 pub mod macros;
 pub mod navigation;
 pub mod politeness;
 pub mod sanitizer;
 pub mod schema_extract;
 pub mod selectors;
+pub mod semantic_chunker;
 pub mod som;
 pub mod tokenizer;
 
+pub use ingest_types::UniversalIngestor;
 pub use navigation::BrowserSession;
 
 use std::collections::HashMap;
