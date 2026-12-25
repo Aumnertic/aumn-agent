@@ -26,6 +26,7 @@
 pub mod budget;
 pub mod channels;
 pub mod checkpoint_store;
+pub mod dead_letter;
 pub mod durable_runner;
 pub mod error;
 pub mod event_journal;
@@ -34,14 +35,18 @@ pub mod human_interrupt;
 pub mod map_reduce;
 pub mod observer;
 pub mod pregel;
+pub mod profiler;
 pub mod registry;
+pub mod resilience;
 pub mod saga;
 pub mod state_store;
+pub mod streaming;
 pub mod subgraph;
 pub mod sync_channels;
 pub mod time_travel;
 pub mod topology;
 pub mod types;
+pub mod visualizer;
 
 pub use budget::{
     BudgetController, BudgetUsageSnapshot, CancelReason, DEFAULT_MAX_CONCURRENCY,
@@ -55,6 +60,10 @@ pub use channels::{
 pub use checkpoint_store::{
     AutoCheckpointObserver, CheckpointFilter, CheckpointId, CheckpointRecord,
     CheckpointRetentionPolicy, CheckpointStore, InMemoryCheckpointStore, SqliteCheckpointStore,
+};
+pub use dead_letter::{
+    DeadLetterEntry, DeadLetterInspector, DeadLetterQueueStore, DlqFailureCluster, DlqFilter,
+    DlqInspectionReport, DlqItemStatus, InMemoryDeadLetterStore, SqliteDeadLetterStore,
 };
 pub use durable_runner::{
     DeterministicSideEffectRecorder, DurableRunSummary, DurableWorkflowRunner,
@@ -87,11 +96,19 @@ pub use pregel::{
     ExecutionConfig, FailurePolicy, PendingInterrupt, PregelRuntime, SingleStepOutcome,
     WorkflowExecutionReport, WorkflowRunCheckpoint,
 };
+pub use profiler::{
+    ExecutionTimelineProfiler, ExecutionTimelineReport, NodeLatencyProfile, ProfiledNodeSpan,
+    ProfiledSuperstepSpan,
+};
 pub use registry::{
     BarrierEdge, ConditionalEdgeGroup, ConditionalRouter, NodeEdgeRegistry, NodeExecutionOutput,
     NodeExecutionRequest, RawClosureNode, RawNodeHandler, RegisteredNode, RouteSelection,
     RoutingDirective, StaticEdge, SyncViewRouter, TypedClosureNode, TypedDirectiveClosureNode,
     TypedSyncRouter,
+};
+pub use resilience::{
+    BackoffSchedule, CircuitBreakerPolicy, CircuitBreakerStatus, FallbackAction,
+    NodeCircuitBreaker, NodeRetryPolicy, ResilientNode,
 };
 pub use saga::{
     ClosureCompensationHandler, CompensationContext, CompensationFailureMode, CompensationHandler,
@@ -101,6 +118,11 @@ pub use saga::{
 pub use state_store::{
     ChannelDelta, ChannelRegistry, GraphStateView, RegistryCheckpoint, StateDiff,
     ValueTypeConstraint,
+};
+pub use streaming::{
+    DEFAULT_REPLAY_RING_CAPACITY, DEFAULT_STREAM_CHANNEL_CAPACITY, FilteredStreamReceiver,
+    NodeStreamEmitter, StreamEnvelope, StreamMode, StreamSubscriptionFilter,
+    StreamingEventBusObserver, WorkflowEventBus,
 };
 pub use subgraph::{
     DEFAULT_MAX_SUBGRAPH_DEPTH, NamespacedSubgraphObserver, NestedSubgraphInterruptEnvelope,
@@ -119,4 +141,7 @@ pub use types::{
     ChannelKey, ChannelWrite, END_NODE, MAX_IDENTIFIER_LEN, NodeExecutionMetric, NodeId,
     NodeMetadata, RunId, RunStatus, START_NODE, StateFingerprint, StatePatch, StateVersion,
     SuperstepIndex, SuperstepMetrics, TypedState, WorkflowId, canonicalize_json, current_epoch_ms,
+};
+pub use visualizer::{
+    DiagramDirection, GraphVisualizer, GraphVisualizerOptions, NodeVisualOverlay,
 };
