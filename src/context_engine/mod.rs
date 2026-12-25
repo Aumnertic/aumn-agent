@@ -60,9 +60,17 @@ pub use canonicalizer::{
     PrefixDiffReport, PrefixDivergenceCause, ScrubbedSystemPrompt,
 };
 pub use compaction::{
-    AtomicMessageSpan, DecisionRecord, FileOpKind, GoalEntry, GoalStatus, ModifiedFileEntry,
-    SessionStateExtractor, StructuredSessionState, ToolCallEdge, ToolIntegrityEnforcer,
-    ToolIntegrityReport, ToolPairStatus, TranscriptRepairAction, UnresolvedErrorRecord,
+    ActionUrgency, ArchivePointer, ArchiveVault, ArchivedSpanRecord, AtomicMessageSpan,
+    AuditSeverity, AuditViolation, AuditViolationKind, BranchConflictReport, BranchFoldOutcome,
+    BranchResolution, CompactionAuditReport, CompactionAuditor, CompactionOutcome,
+    CompactionPolicy, CompactionPromptBuilder, CompactionTier, ConversationBranch, DecisionRecord,
+    FileOpKind, GoalEntry, GoalStatus, GuardedCompactionDigest, HandoffBuilder, HandoffConfig,
+    HydratedRecallPacket, LosslessCompactionEngine, MicroCompactConfig, MicroCompactStats,
+    MicroCompactor, ModifiedFileEntry, MultiTierCompactor, NextActionItem, PromptSynthesizerConfig,
+    RecallHydrator, RecallMode, RecallQuery, RecallQueryHit, RecalledSpanView,
+    RehydratedHandoffSession, SessionBranchManager, SessionHandoffPacket, SessionStateExtractor,
+    StructuredSessionState, ToolCallEdge, ToolIntegrityEnforcer, ToolIntegrityReport,
+    ToolPairStatus, TranscriptRepairAction, TurnCoverageLedger, UnresolvedErrorRecord,
     UserConstraintRecord,
 };
 pub use compiler::{
