@@ -4,6 +4,7 @@ pub mod config;
 pub mod doctor;
 pub mod eval;
 pub mod gate;
+pub mod guardrails;
 pub mod hooks;
 pub mod inbox_client;
 pub mod isolation;
