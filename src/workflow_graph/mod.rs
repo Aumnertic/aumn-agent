@@ -30,11 +30,16 @@ pub mod durable_runner;
 pub mod error;
 pub mod event_journal;
 pub mod graph;
+pub mod human_interrupt;
+pub mod map_reduce;
 pub mod observer;
 pub mod pregel;
 pub mod registry;
+pub mod saga;
 pub mod state_store;
+pub mod subgraph;
 pub mod sync_channels;
+pub mod time_travel;
 pub mod topology;
 pub mod types;
 
@@ -64,6 +69,17 @@ pub use event_journal::{
     verify_entries_hash_chain,
 };
 pub use graph::{CompiledGraph, CompiledGraphPlan, StateGraph};
+pub use human_interrupt::{
+    ApprovalInboxStore, ApprovalTicket, ApprovalTicketStatus, BreakpointCondition,
+    BreakpointWrappedNode, HumanApprovalDecision, HumanInTheLoopController,
+    InMemoryApprovalInboxStore, InterruptResolutionOutcome, InterruptSeverity, ReviewerVote,
+    SqliteApprovalInboxStore,
+};
+pub use map_reduce::{
+    ClosureShardMapper, CompletedShard, DynamicMapReduceNode, FanInQuorumPolicy, MapReduceSummary,
+    SendPacket, ShardMapper, ShardTelemetry, ShardWorkerContext, ShardWorkerOutput,
+    SubgraphShardMapper,
+};
 pub use observer::{
     InMemoryTraceObserver, LifecycleTraceEvent, ObserverChain, SuperstepObserver,
 };
@@ -77,12 +93,26 @@ pub use registry::{
     RoutingDirective, StaticEdge, SyncViewRouter, TypedClosureNode, TypedDirectiveClosureNode,
     TypedSyncRouter,
 };
+pub use saga::{
+    ClosureCompensationHandler, CompensationContext, CompensationFailureMode, CompensationHandler,
+    CompensationOutcome, CompensationRetryPolicy, ExecutedCompensationRecord, RollbackOrder,
+    SagaCoordinator, SagaForwardNode, SagaRollbackReport, SagaRollbackStatus,
+};
 pub use state_store::{
     ChannelDelta, ChannelRegistry, GraphStateView, RegistryCheckpoint, StateDiff,
     ValueTypeConstraint,
 };
+pub use subgraph::{
+    DEFAULT_MAX_SUBGRAPH_DEPTH, NamespacedSubgraphObserver, NestedSubgraphInterruptEnvelope,
+    SUBGRAPH_DEPTH_META_KEY, SUBGRAPH_RESUME_CHECKPOINT_KEY, SubgraphInputMapping, SubgraphNode,
+    SubgraphOutputMapping,
+};
 pub use sync_channels::{
     BinaryReduceFn, BinaryReducerChannel, EphemeralBarrierChannel, TopicChannel, TopicMessage,
+};
+pub use time_travel::{
+    ChannelDivergence, DeterministicReplayReport, ForkedTimelineHandle, ReplayDivergence,
+    StateForkRequest, TimeTravelEngine, TimelineComparisonReport,
 };
 pub use topology::{CyclePolicy, CyclicComponent, TopologyReport, TopologyValidator};
 pub use types::{
