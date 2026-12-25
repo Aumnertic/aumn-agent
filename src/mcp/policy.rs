@@ -219,7 +219,9 @@ impl LlmJudgeApprover {
             }
         });
         let result = agent.prompt(input.to_string()).max_turns(1).run().await?;
-        Ok(serde_json::from_str(result.output().trim())?)
+        let output = result.output();
+        let raw_json = crate::patrol::extract_json_object(&output).unwrap_or_else(|| output.trim());
+        Ok(serde_json::from_str(raw_json)?)
     }
 }
 

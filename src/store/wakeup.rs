@@ -87,19 +87,38 @@ fn read_wakeup(row: &Row<'_>) -> rusqlite::Result<WakeupEventRecord> {
     })
 }
 
+const MAX_COALESCED_WAKEUP_ITEMS: usize = 64;
+
 fn merge_payloads(existing_raw: &str, incoming_raw: &str) -> String {
     let existing = serde_json::from_str::<Value>(existing_raw)
         .unwrap_or_else(|_| Value::String(existing_raw.to_string()));
     let incoming = serde_json::from_str::<Value>(incoming_raw)
         .unwrap_or_else(|_| Value::String(incoming_raw.to_string()));
-    let mut items = match existing.get("coalesced").and_then(Value::as_array) {
-        Some(arr) => arr.clone(),
-        None => vec![existing.clone()],
+    let (mut items, existing_count) = match existing.get("coalesced").and_then(Value::as_array) {
+        Some(arr) => {
+            let total = existing
+                .get("count")
+                .and_then(Value::as_u64)
+                .map_or(arr.len(), |n| (n as usize).max(arr.len()));
+            (arr.clone(), total)
+        }
+        None => (vec![existing.clone()], 1),
     };
-    if let Some(incoming_arr) = incoming.get("coalesced").and_then(Value::as_array) {
+    let incoming_count = if let Some(incoming_arr) = incoming.get("coalesced").and_then(Value::as_array) {
+        let inc_total = incoming
+            .get("count")
+            .and_then(Value::as_u64)
+            .map_or(incoming_arr.len(), |n| (n as usize).max(incoming_arr.len()));
         items.extend(incoming_arr.iter().cloned());
+        inc_total
     } else {
         items.push(incoming.clone());
+        1
+    };
+    let total_count = existing_count.saturating_add(incoming_count);
+    if items.len() > MAX_COALESCED_WAKEUP_ITEMS {
+        let drop_head = items.len() - MAX_COALESCED_WAKEUP_ITEMS;
+        items.drain(..drop_head);
     }
     let latest = incoming
         .get("latest")
@@ -109,7 +128,10 @@ fn merge_payloads(existing_raw: &str, incoming_raw: &str) -> String {
         Some(map) => map.clone(),
         None => serde_json::Map::new(),
     };
-    merged.insert("count".into(), json!(items.len()));
+    merged.insert("count".into(), json!(total_count));
+    if total_count > items.len() {
+        merged.insert("dropped_older_count".into(), json!(total_count - items.len()));
+    }
     merged.insert("latest".into(), latest);
     merged.insert("coalesced".into(), Value::Array(items));
     Value::Object(merged).to_string()
@@ -743,3 +765,59 @@ impl Store {
 
 #[allow(dead_code)]
 fn _unused_conn_check(_: &Connection) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn isolated_connection_shares_wakeup_notify_enforces_0600_and_caps_coalesced_array() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let db_path = tmp.path().join("custom_instance.db");
+        let primary = Store::open(&db_path)?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&db_path)?.permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "custom db_path must enforce 0600 permissions");
+        }
+
+        let isolated = primary.isolated_connection()?;
+        let waiter = primary.wakeup_notify.notified();
+        tokio::pin!(waiter);
+        waiter.as_mut().enable();
+
+        for idx in 0..100 {
+            isolated.enqueue_wakeup_event(&NewWakeupEvent {
+                event_id: format!("hook:evt:{idx}"),
+                source_kind: "hook_wake".into(),
+                priority: PRIORITY_ROUTINE_HOOK,
+                channel: None,
+                chat_id: None,
+                coalesce_key: Some("quiet_batch".into()),
+                respect_quiet: true,
+                payload_json: json!({"seq": idx}).to_string(),
+                debounce_ms: 0,
+                max_coalesce_ms: 60_000,
+                available_at_ms: None,
+            })?;
+        }
+
+        tokio::time::timeout(std::time::Duration::from_millis(200), waiter)
+            .await
+            .expect("isolated_connection enqueue must notify primary Store wakeup_notify");
+
+        let ev = primary
+            .get_wakeup_event("hook:evt:0")?
+            .expect("coalesced wakeup row");
+        let parsed: Value = serde_json::from_str(&ev.payload_json)?;
+        assert_eq!(parsed["count"], json!(100));
+        assert_eq!(parsed["dropped_older_count"], json!(36));
+        assert_eq!(
+            parsed["coalesced"].as_array().map(Vec::len),
+            Some(MAX_COALESCED_WAKEUP_ITEMS)
+        );
+        Ok(())
+    }
+}

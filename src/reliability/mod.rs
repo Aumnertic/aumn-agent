@@ -11,8 +11,13 @@
 #![forbid(unsafe_code)]
 
 pub mod circuit_breaker;
+pub mod dead_letter;
+pub mod idempotency;
+pub mod outbox_sweeper;
 pub mod rate_limit;
 pub mod retry;
+pub mod sqlite_wal;
+pub mod transport_supervisor;
 pub mod utf8;
 
 use std::sync::Arc;
@@ -25,6 +30,21 @@ pub use circuit_breaker::{
     CircuitBreaker, CircuitBreakerConfig, CircuitBreakerError, CircuitBreakerRegistry,
     CircuitBreakerSnapshot, CircuitPermit, CircuitState, CircuitTransitionEvent, WindowKind,
 };
+pub use dead_letter::{
+    ClassifiedFailure, DeadLetterEntry, DeadLetterFilter, DeadLetterState, DeadLetterSummary,
+    FailedDeliveryDescriptor, FailureAttemptLog, FailureCategory, FailureDisposition,
+    PoisonMessageTracker, QuarantinePolicy, classify_delivery_failure,
+};
+pub use idempotency::{
+    IdempotencyClaim, IdempotencyConfig, IdempotencyLedger, IdempotencySnapshot,
+    canonical_json_fingerprint,
+};
+pub use outbox_sweeper::{
+    ExpectedTableSpec, OutboxLeaseSweeper, OutboxSweepConfig, OutboxSweepReport,
+    OutboxSweeperSnapshot, QueueBacklogMetrics, SchemaDriftReport, VerifiedSnapshotReceipt,
+    create_verified_online_snapshot, default_agent_schema_specs, verify_agent_schema_posture,
+    verify_schema_posture,
+};
 pub use rate_limit::{
     AdaptiveRateConfig, AdaptiveRateLimiter, AdaptiveRateSnapshot, GcraConfig, GcraDecision,
     GcraLimiter, HierarchicalRateLimiter, KeyedRateLimiter, RateLimitDecision, TokenBucket,
@@ -34,6 +54,16 @@ pub use retry::{
     AttemptOutcome, AttemptRecord, BackoffPolicy, JitterKind, RetryBudget, RetryBudgetConfig,
     RetryBudgetSnapshot, RetryConfig, RetryDecision, RetryError, RetryExecutor, RetryHint,
     RetryOutcome,
+};
+pub use sqlite_wal::{
+    ForeignKeyViolation, IntegrityScanDepth, SqliteHealthReport, SqlitePragmaReport,
+    SqliteWalSupervisor, WalCheckpointMode, WalCheckpointStats, WalHealthThresholds,
+    WalSupervisorMetrics,
+};
+pub use transport_supervisor::{
+    EndpointHealthSnapshot, EndpointRoute, TransportHandshakeError, TransportPhase,
+    TransportSupervisor, TransportSupervisorConfig, is_stale_uds_connect_error,
+    is_transport_disconnect_error,
 };
 pub use utf8::{
     GraphemeClusters, SemanticChunkConfig, SemanticTextChunk, Utf8StreamBuffer,
@@ -155,9 +185,10 @@ pub fn default_clock() -> Arc<dyn ReliabilityClock> {
 }
 
 /// High-level health status aggregated across reliability subsystems.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HealthGrade {
+    #[default]
     Healthy,
     Degraded,
     Tripped,

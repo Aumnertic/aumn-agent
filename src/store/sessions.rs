@@ -64,7 +64,7 @@ fn build_carryover_summary(tx: &Transaction<'_>, old_session_key: &str) -> Resul
         if compact.is_empty() {
             continue;
         }
-        let preview: String = compact.chars().take(120).collect();
+        let preview = crate::reliability::utf8::truncate_grapheme_chars(&compact, 120, "");
         let speaker = match role.as_str() {
             "user" => "用户",
             "assistant" => "助理",
@@ -75,10 +75,11 @@ fn build_carryover_summary(tx: &Transaction<'_>, old_session_key: &str) -> Resul
     if lines.is_empty() {
         return Ok(None);
     }
-    let mut summary = format!("上一段会话要点衔接：\n{}", lines.join("\n"));
-    if summary.chars().count() > 600 {
-        summary = summary.chars().take(600).collect();
-    }
+    let summary = crate::reliability::utf8::truncate_grapheme_chars(
+        &format!("上一段会话要点衔接：\n{}", lines.join("\n")),
+        600,
+        "",
+    );
     Ok(Some(summary))
 }
 

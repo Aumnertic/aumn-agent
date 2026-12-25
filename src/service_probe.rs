@@ -12,6 +12,7 @@ use reqwest::{StatusCode, Url};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const PROBE_BODY_LIMIT: usize = 64 * 1024;
+const NORMAL_BODY_LIMIT: usize = 16 * 1024 * 1024;
 
 pub(crate) fn bearer_header(token: &str) -> Result<HeaderValue, InvalidHeaderValue> {
     let mut header = HeaderValue::from_str(&format!("Bearer {token}"))?;
@@ -39,20 +40,19 @@ impl<'a> RequestMode<'a> {
         service: &'static str,
         path: &str,
     ) -> Result<Bytes> {
-        if matches!(self, Self::Normal) {
-            return Ok(response
-                .bytes()
-                .await
-                .map_err(reqwest::Error::without_url)?);
-        }
-        check_status(response.status(), service, path)?;
+        let limit = if matches!(self, Self::Normal) {
+            NORMAL_BODY_LIMIT
+        } else {
+            check_status(response.status(), service, path)?;
+            PROBE_BODY_LIMIT
+        };
         let mut bytes = BytesMut::new();
         while let Some(chunk) = response
             .chunk()
             .await
             .map_err(reqwest::Error::without_url)?
         {
-            if chunk.len() > PROBE_BODY_LIMIT - bytes.len() {
+            if chunk.len() > limit - bytes.len() {
                 return Err(ResponseTooLarge.into());
             }
             bytes.extend_from_slice(&chunk);
@@ -66,11 +66,13 @@ impl<'a> RequestMode<'a> {
         service: &'static str,
         path: &str,
     ) -> Result<Bytes> {
-        if matches!(self, Self::Normal) {
-            return Ok(response.into_body().collect().await?.to_bytes());
-        }
-        check_status(response.status(), service, path)?;
-        let bytes = Limited::new(response.into_body(), PROBE_BODY_LIMIT)
+        let limit = if matches!(self, Self::Normal) {
+            NORMAL_BODY_LIMIT
+        } else {
+            check_status(response.status(), service, path)?;
+            PROBE_BODY_LIMIT
+        };
+        let bytes = Limited::new(response.into_body(), limit)
             .collect()
             .await
             .map_err(|error| {

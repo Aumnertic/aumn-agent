@@ -374,15 +374,28 @@ impl Store {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("failed to create db dir {}", parent.display()))?;
         }
-        // SQLite derives the WAL and journal modes from the database file.
-        if path == crate::config::home::agent_home().join("data/agent.db") {
-            use std::os::unix::fs::OpenOptionsExt;
-            std::fs::OpenOptions::new()
+        // SQLite derives `-wal` and `-shm` sidecar modes from the main database file's mode;
+        // enforce `0o600` across ALL file-backed database paths (including multi-instance homes).
+        #[cfg(unix)]
+        if path != Path::new(":memory:") && !path.as_os_str().is_empty() {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            anyhow::ensure!(
+                !std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()),
+                "refusing to open symlinked database path {}",
+                path.display()
+            );
+            let file = std::fs::OpenOptions::new()
                 .write(true)
                 .create(true)
                 .truncate(false)
                 .mode(0o600)
-                .open(path)?;
+                .open(path)
+                .with_context(|| format!("failed to create private db file {}", path.display()))?;
+            if let Ok(meta) = file.metadata()
+                && (meta.permissions().mode() & 0o077) != 0
+            {
+                let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+            }
         }
         let conn = Connection::open(path)
             .with_context(|| format!("failed to open agent.db at {}", path.display()))?;
@@ -724,10 +737,39 @@ impl Store {
     }
 
     pub(crate) fn isolated_connection(&self) -> Result<Self> {
-        match self.path.as_deref() {
-            Some(path) => Self::open(path),
+        match self.path.as_ref() {
+            Some(path) => {
+                let conn = Connection::open(path.as_path()).with_context(|| {
+                    format!("failed to open isolated agent.db connection at {}", path.display())
+                })?;
+                conn.execute_batch(
+                    "PRAGMA journal_mode = WAL;
+                     PRAGMA synchronous = NORMAL;
+                     PRAGMA foreign_keys = ON;
+                     PRAGMA busy_timeout = 5000;",
+                )?;
+                Ok(Self {
+                    conn: Arc::new(Mutex::new(conn)),
+                    path: Some(Arc::clone(path)),
+                    inbound_progress: Arc::clone(&self.inbound_progress),
+                    telegram_stop: Arc::clone(&self.telegram_stop),
+                    wakeup_notify: Arc::clone(&self.wakeup_notify),
+                    cal_mirror: Arc::clone(&self.cal_mirror),
+                })
+            }
             None => Ok(self.clone()),
         }
+    }
+
+    /// Runs a WAL checkpoint and database integrity audit via [`crate::reliability::SqliteWalSupervisor`].
+    pub fn check_wal_health(
+        &self,
+        depth: crate::reliability::IntegrityScanDepth,
+        checkpoint: bool,
+    ) -> Result<crate::reliability::SqliteHealthReport> {
+        let conn = self.lock();
+        crate::reliability::SqliteWalSupervisor::default()
+            .run_maintenance_audit(&conn, depth, checkpoint, false)
     }
 
     // ---- Subagent Tasks ----
@@ -981,7 +1023,7 @@ impl Store {
         outbox: Option<&OutboundDeliveryRecord>,
     ) -> Result<()> {
         let mut conn = self.lock();
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         Self::insert_patrol_run_and_outbox_in_tx(&tx, run, outbox)?;
         tx.commit()?;
         Ok(())
@@ -1141,7 +1183,7 @@ impl Store {
 
     pub(crate) fn clear_pending_patrol_batches(&self, consumer_id: &str) -> Result<()> {
         let mut conn = self.lock();
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
             "DELETE FROM patrol_time_failures WHERE consumer_id=?1",
             [consumer_id],
@@ -1182,7 +1224,7 @@ impl Store {
 
     pub(crate) fn record_fast_tracked_ids(&self, consumer: &str, ids: &[i64]) -> Result<()> {
         let mut conn = self.lock();
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         for id in ids {
             tx.execute(
                 "INSERT OR IGNORE INTO patrol_fast_tracked VALUES (?1, ?2)",
@@ -1195,7 +1237,7 @@ impl Store {
 
     pub(crate) fn forget_fast_tracked_ids(&self, consumer: &str, through: i64) -> Result<()> {
         let mut conn = self.lock();
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
             "DELETE FROM patrol_time_failures WHERE consumer_id=?1 AND to_event_id<=?2",
             params![consumer, through],
@@ -1240,7 +1282,7 @@ impl Store {
         outbox: Option<&OutboundDeliveryRecord>,
     ) -> Result<()> {
         let mut conn = self.lock();
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         Self::insert_patrol_run_and_outbox_in_tx(&tx, run, outbox)?;
         tx.execute(
             "UPDATE pending_patrol_batches
@@ -1400,7 +1442,7 @@ impl Store {
         outbox: &OutboundDeliveryRecord,
     ) -> Result<()> {
         let mut conn = self.lock();
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if let Some(uid) = inbound_update_id {
             tx.execute(
                 "UPDATE inbound_updates SET status = 'done', claimed_at_ms = NULL, updated_at_ms = ?3
@@ -1550,7 +1592,7 @@ impl Store {
         text: &str,
     ) -> Result<()> {
         let mut conn = self.lock();
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let written = tx.execute(
             "UPDATE outbound_deliveries SET payload_json = json_set(payload_json, '$.rendered_report', ?2)
              WHERE delivery_id = ?1 AND status = 'pending' AND json_extract(payload_json, '$.rendered_report') IS NULL",
@@ -1593,7 +1635,7 @@ impl Store {
         reports: &[proactivity::BriefingReport],
     ) -> Result<bool> {
         let mut conn = self.lock();
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let inserted = insert_delivery(&tx, delivery, true)?;
         if inserted {
             Self::fold_briefing_reports(&tx, chat_id, reports)?;
@@ -1624,7 +1666,7 @@ impl Store {
         receipt: &BriefingReceipt,
     ) -> Result<()> {
         let mut conn = self.lock();
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let now = now_ms();
         let sent = tx.execute(
             "UPDATE outbound_deliveries SET status = 'sent', updated_at_ms = ?2
@@ -2754,7 +2796,7 @@ impl Store {
         title: &str,
     ) -> Result<()> {
         let mut conn = self.lock();
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let now = now_ms();
         let updated = tx.execute(
             "UPDATE channel_cards
@@ -3009,7 +3051,7 @@ impl Store {
 
     pub(crate) fn record_archive_run(&self, run: &ArchiveRunRecord<'_>) -> Result<()> {
         let mut conn = self.lock();
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let removed = tx.execute(
             "DELETE FROM pending_memory_archives WHERE repo_path = ?1 AND run_id = ?2",
             params![run.journal_repo, run.id],

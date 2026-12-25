@@ -138,6 +138,7 @@ pub struct McpManagerInner {
     policy: Arc<dyn McpApprovalPolicy>,
     connect_timeout: Duration,
     call_timeout: Duration,
+    supervisor: crate::reliability::TransportSupervisor,
 }
 
 impl std::ops::Deref for McpManager {
@@ -184,11 +185,15 @@ impl McpManager {
             },
             mode => Arc::new(HintPolicy(mode)),
         };
+        let connect_timeout = Duration::from_secs(cfg.connect_timeout_secs.max(1));
+        let call_timeout = Duration::from_secs(cfg.call_timeout_secs.max(1));
         let client = reqwest::Client::builder()
+            .connect_timeout(connect_timeout)
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .ok();
         let loopback_client = reqwest::Client::builder()
+            .connect_timeout(connect_timeout)
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
             .build()
@@ -202,8 +207,9 @@ impl McpManager {
                 models,
                 mode: cfg.approval_mode,
                 policy,
-                connect_timeout: Duration::from_secs(cfg.connect_timeout_secs),
-                call_timeout: Duration::from_secs(cfg.call_timeout_secs),
+                connect_timeout,
+                call_timeout,
+                supervisor: crate::reliability::TransportSupervisor::default(),
             }),
         }
     }
@@ -659,51 +665,81 @@ impl McpManager {
     }
 
     async fn discover_server(&self, server: &Server) -> Vec<DiscoveredTool> {
-        let result = tokio::time::timeout(self.connect_timeout, async {
-            let mut cached = server.discovery.lock().await;
+        {
+            let cached = server.discovery.lock().await;
             if let Some(entry) = cached.as_ref()
                 && !entry.connection.is_closed()
                 && !entry.needs_reconnect.load(Ordering::Relaxed)
             {
-                return Ok(Arc::clone(entry));
+                return Self::build_discovered_tools(&server.cfg, entry, self.call_timeout);
             }
-            *cached = None;
-            let connection = self.connect(&server.cfg).await?;
-            let mut native_tools: Vec<_> = connection
-                .list_tools(self.connect_timeout)
-                .await
-                .map_err(|_| anyhow::anyhow!("MCP tools/list request failed"))?
-                .into_iter()
-                .map(|definition| McpTool::new(definition, &connection))
-                .collect();
-            native_tools.sort_by(|a, b| a.name().cmp(b.name()));
-            let entry = Arc::new(Discovery {
-                connection,
-                native_tools,
-                needs_reconnect: AtomicBool::new(false),
-            });
-            *cached = Some(Arc::clone(&entry));
-            Ok::<_, anyhow::Error>(entry)
-        })
-        .await;
-        let discovery = match result {
-            Ok(Ok(entry)) => entry,
-            Ok(Err(err)) => {
+        }
+        if let Err(rem) = self.supervisor.check_handshake_allowed(&server.cfg.name) {
+            warn!(
+                server = server.cfg.name,
+                retry_after_ms = rem.as_millis() as u64,
+                "skipping MCP server during circuit-breaker failure cooldown"
+            );
+            return Vec::new();
+        }
+        let handshake = self
+            .supervisor
+            .run_single_flight_handshake(
+                &server.cfg.name,
+                || None,
+                || async {
+                    tokio::time::timeout(self.connect_timeout, async {
+                        let mut cached = server.discovery.lock().await;
+                        if let Some(entry) = cached.as_ref()
+                            && !entry.connection.is_closed()
+                            && !entry.needs_reconnect.load(Ordering::Relaxed)
+                        {
+                            return Ok(Arc::clone(entry));
+                        }
+                        *cached = None;
+                        let connection = self.connect(&server.cfg).await?;
+                        let mut native_tools: Vec<_> = connection
+                            .list_tools(self.connect_timeout)
+                            .await
+                            .map_err(|_| anyhow::anyhow!("MCP tools/list request failed"))?
+                            .into_iter()
+                            .map(|definition| McpTool::new(definition, &connection))
+                            .collect();
+                        native_tools.sort_by(|a, b| a.name().cmp(b.name()));
+                        let entry = Arc::new(Discovery {
+                            connection,
+                            native_tools,
+                            needs_reconnect: AtomicBool::new(false),
+                        });
+                        *cached = Some(Arc::clone(&entry));
+                        Ok::<_, anyhow::Error>(entry)
+                    })
+                    .await
+                    .map_err(|_| anyhow::anyhow!("MCP discovery timed out"))?
+                },
+            )
+            .await;
+        let discovery = match handshake {
+            Ok(entry) => entry,
+            Err(err) => {
                 warn!(server = server.cfg.name, %err, "skipping unavailable MCP server");
-                return Vec::new();
-            }
-            Err(_) => {
-                warn!(server = server.cfg.name, "MCP discovery timed out");
                 return Vec::new();
             }
         };
 
+        Self::build_discovered_tools(&server.cfg, &discovery, self.call_timeout)
+    }
+
+    fn build_discovered_tools(
+        cfg: &McpServerConfig,
+        discovery: &Arc<Discovery>,
+        call_timeout: Duration,
+    ) -> Vec<DiscoveredTool> {
         discovery
             .native_tools
             .iter()
             .filter_map(|tool| {
                 let raw = tool.name();
-                let cfg = &server.cfg;
                 if (!cfg.include_tools.is_empty()
                     && !cfg.include_tools.iter().any(|name| name == raw))
                     || cfg.exclude_tools.iter().any(|name| name == raw)
@@ -713,7 +749,7 @@ impl McpManager {
                 let alias = format!("mcp__{}__{raw}", cfg.name);
                 let name = ToolName::new(alias.clone()).ok()?;
                 let native = DynamicTool::try_from(
-                    tool.clone().with_name(name).with_timeout(self.call_timeout),
+                    tool.clone().with_name(name).with_timeout(call_timeout),
                 )
                 .ok()?;
                 let info = McpToolInfo {
@@ -725,7 +761,7 @@ impl McpManager {
                 Some(DiscoveredTool {
                     info,
                     native,
-                    discovery: Arc::clone(&discovery),
+                    discovery: Arc::clone(discovery),
                 })
             })
             .collect()
@@ -741,6 +777,10 @@ impl McpManager {
                     .iter()
                     .map(|(key, value)| Ok((key, expand_env(value)?)))
                     .collect::<Result<Vec<_>>>()?;
+                let expanded_cwd = cfg
+                    .cwd
+                    .as_deref()
+                    .map(|p| crate::config::expand_tilde(std::path::Path::new(p)));
                 let command = Command::new(&cfg.command).configure(|cmd| {
                     cmd.args(&cfg.args).env_clear();
                     for key in ["PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "SystemRoot"] {
@@ -749,7 +789,7 @@ impl McpManager {
                         }
                     }
                     cmd.envs(env);
-                    if let Some(cwd) = &cfg.cwd {
+                    if let Some(cwd) = &expanded_cwd {
                         cmd.current_dir(cwd);
                     }
                 });
@@ -817,15 +857,16 @@ impl DiscoveredTool {
                 let policy = Arc::clone(&policy);
                 let native = self.native.clone();
                 let discovery = Arc::clone(&self.discovery);
+                let normalized_args = if args.is_null() { json!({}) } else { args };
                 let call = McpCallContext {
                     caller_role: role.clone(),
                     server_name: self.info.server_name.clone(),
                     raw_tool_name: self.info.raw_tool_name.clone(),
-                    arguments: args,
+                    arguments: normalized_args,
                     annotations: annotations.clone(),
                 };
                 Box::pin(async move {
-                    if !call.arguments.is_null() && !call.arguments.is_object() {
+                    if !call.arguments.is_object() {
                         return Err(ToolExecutionError::invalid_args(
                             "MCP tool arguments must be an object or null",
                         ));
