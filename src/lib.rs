@@ -16,6 +16,7 @@ pub mod proactive_research;
 pub mod scheduler;
 mod service_probe;
 pub mod skills;
+pub mod knowledge_ops;
 pub mod store;
 pub mod subagents;
 pub mod tools;
