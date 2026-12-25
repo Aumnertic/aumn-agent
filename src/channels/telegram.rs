@@ -370,7 +370,7 @@ impl TelegramChannel {
             if let Some(tok) = secret.filter(|t| !t.is_empty()) {
                 preview = preview.replace(tok, "<REDACTED_BOT_TOKEN>");
             }
-            preview.truncate(preview.floor_char_boundary(256));
+            let preview = crate::reliability::utf8::truncate_grapheme_bytes(&preview, 256, "…");
             anyhow!("Telegram `{method}` JSON decode error ({e}): {preview}")
         })
     }
@@ -428,10 +428,11 @@ impl TelegramChannel {
                     desc = ?env.description,
                     "Telegram rejected HTML entities; falling back to plain text for message part"
                 );
-                let plain_fallback: String = html::strip_telegram_html_tags(part)
-                    .chars()
-                    .take(TEXT_CHAR_LIMIT)
-                    .collect();
+                let plain_fallback = crate::reliability::utf8::truncate_grapheme_chars(
+                    &html::strip_telegram_html_tags(part),
+                    TEXT_CHAR_LIMIT,
+                    "…",
+                );
                 env = self
                     .post_message(
                         serde_json::json!({
@@ -487,11 +488,13 @@ impl TelegramChannel {
         card: &OutboundCard,
         silent: bool,
     ) -> Result<String> {
+        let safe_text =
+            crate::reliability::utf8::truncate_grapheme_chars(&card.text, TEXT_CHAR_LIMIT, "…");
         let env = self
             .post_message(
                 serde_json::json!({
                     "chat_id": chat_id,
-                    "text": card.text,
+                    "text": safe_text,
                     "disable_web_page_preview": true,
                     "reply_markup": Self::build_reply_markup(card),
                 }),
@@ -583,12 +586,14 @@ impl TelegramChannel {
     }
 
     async fn answer_callback_query(&self, callback_id: &str, toast: &str) -> Result<()> {
+        // Telegram Bot API strictly enforces <= 200 characters on `answerCallbackQuery.text`.
+        let bounded_toast = crate::reliability::utf8::truncate_grapheme_chars(toast, 200, "…");
         let _: TgEnvelope<serde_json::Value> = self
             .post_tg_api(
                 "answerCallbackQuery",
                 &serde_json::json!({
                     "callback_query_id": callback_id,
-                    "text": toast,
+                    "text": bounded_toast,
                     "show_alert": false,
                 }),
             )
@@ -939,13 +944,15 @@ impl Channel for TelegramChannel {
 
     async fn edit_card(&self, chat_id: &str, message_id: &str, card: &OutboundCard) -> Result<()> {
         let msg_id_num = message_id.parse::<i64>()?;
+        let safe_text =
+            crate::reliability::utf8::truncate_grapheme_chars(&card.text, TEXT_CHAR_LIMIT, "…");
         let env: TgEnvelope<serde_json::Value> = self
             .post_tg_api(
                 "editMessageText",
                 &serde_json::json!({
                     "chat_id": chat_id,
                     "message_id": msg_id_num,
-                    "text": card.text,
+                    "text": safe_text,
                     "disable_web_page_preview": true,
                     "reply_markup": Self::build_reply_markup(card),
                 }),

@@ -23,6 +23,7 @@ use super::AgentToolError;
 pub struct InspectPolicy {
     roots: Vec<PathBuf>,
     private_paths: Vec<PathBuf>,
+    isolated_homes: Arc<[PathBuf]>,
     max_bytes: usize,
     git_timeout: Duration,
 }
@@ -37,15 +38,26 @@ impl InspectPolicy {
         } else {
             cfg.inspect.allowed_roots.clone()
         };
+        let db = expand_tilde(&cfg.db_path);
+        let mut private_paths = Vec::from(crate::config::home::private_config_files());
+        private_paths.extend(cfg.settings_path.iter().cloned());
+        private_paths.extend([
+            expand_tilde(&cfg.models.worker.codex_auth_path),
+            crate::config::home::agent_home().join("codex_auth.json"),
+            expand_tilde(Path::new("~/.codex/auth.json")),
+            expand_tilde(&cfg.prompts_dir),
+            db.with_added_extension("serve.lock"),
+            db.clone(),
+        ]);
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let mut sidecar = db.as_os_str().to_owned();
+            sidecar.push(suffix);
+            private_paths.push(sidecar.into());
+        }
         Self {
             roots: roots.iter().map(|path| expand_tilde(path)).collect(),
-            private_paths: [
-                cfg.models.worker.codex_auth_path.clone(),
-                cfg.db_path.clone(),
-            ]
-            .into_iter()
-            .chain(crate::config::home::private_config_files())
-            .collect(),
+            private_paths,
+            isolated_homes: Arc::clone(&cfg.runtime_isolated_homes),
             max_bytes: cfg.inspect.max_output_bytes,
             git_timeout: Duration::from_millis(cfg.inspect.git_timeout_ms),
         }
@@ -74,13 +86,25 @@ impl InspectPolicy {
 
     fn validate_file(&self, path: &Path) -> Result<()> {
         self.validate_spelling(path)?;
+        for peer_home in self.isolated_homes.iter() {
+            let expanded = expand_tilde(peer_home);
+            let protected = super::workspace::canonicalize_best_effort(&expanded);
+            ensure!(
+                !path.starts_with(&expanded)
+                    && !path.starts_with(&protected)
+                    && !same_file(&protected, path),
+                "inspection path belongs to another isolated aumn-agent instance"
+            );
+        }
         for private in &self.private_paths {
-            if let Ok(canonical) = expand_tilde(private).canonicalize() {
-                ensure!(
-                    canonical != path && !same_file(&canonical, path),
-                    "private runtime file is excluded from inspection"
-                );
-            }
+            let expanded = expand_tilde(private);
+            let protected = super::workspace::canonicalize_best_effort(&expanded);
+            ensure!(
+                !path.starts_with(&expanded)
+                    && !path.starts_with(&protected)
+                    && !same_file(&protected, path),
+                "private runtime file is excluded from inspection"
+            );
         }
         validate_auth_path_isolation(path)?;
         Ok(())
@@ -102,6 +126,7 @@ impl InspectPolicy {
             .context("inspection path does not exist")?;
         self.validate_spelling(&canonical)?;
         self.validate_root(&canonical)?;
+        self.validate_file(&canonical)?;
         Ok(canonical)
     }
 

@@ -159,7 +159,7 @@ impl MemoryRepo {
             return;
         };
         let escaped = crate::mailbox::escape_context_data(&text);
-        let mut body = &escaped[..escaped.floor_char_boundary(remaining)];
+        let mut body = crate::reliability::utf8::truncate_preserving_html_entities(&escaped, remaining);
         if matches!(name, "PROACTIVITY.md" | "ALIGNMENT.md") && escaped.len() > remaining {
             // A cut-off exception or negation can reverse a contact preference.
             body = body.rsplit_once('\n').map_or("", |(lines, _)| lines);
@@ -230,19 +230,42 @@ impl MemoryRepo {
         );
         let root = self.path().canonicalize()?;
         let proposed = root.join(rel);
-        if !must_exist && !proposed.exists() {
-            ensure!(
-                proposed
-                    .parent()
-                    .context("missing Markdown parent directory")?
-                    .canonicalize()?
-                    == proposed.parent().unwrap_or(&root),
-                "memory path escapes the repository or uses a symlink"
-            );
-            ensure!(
-                !fs::symlink_metadata(&proposed).is_ok_and(|meta| meta.is_symlink()),
-                "invalid memory path"
-            );
+        // Reject dangling or live leaf symlinks immediately via `symlink_metadata` (since
+        // `proposed.exists()` returns `false` for dangling symlinks).
+        let leaf_meta = fs::symlink_metadata(&proposed);
+        ensure!(
+            !leaf_meta.as_ref().is_ok_and(|meta| meta.is_symlink()),
+            "memory path escapes the repository or uses a symlink"
+        );
+        if !must_exist && leaf_meta.is_err() {
+            let mut ancestor = proposed
+                .parent()
+                .context("missing Markdown parent directory")?;
+            loop {
+                match fs::symlink_metadata(ancestor) {
+                    Ok(meta) => {
+                        ensure!(
+                            !meta.is_symlink() && meta.is_dir() && ancestor.canonicalize()? == ancestor,
+                            "memory path escapes the repository or uses a symlink"
+                        );
+                        ensure!(
+                            ancestor.starts_with(&root),
+                            "memory path escapes the repository"
+                        );
+                        break;
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        ancestor = ancestor
+                            .parent()
+                            .context("missing Markdown ancestor directory")?;
+                        ensure!(
+                            ancestor.starts_with(&root),
+                            "memory path escapes the repository"
+                        );
+                    }
+                    Err(err) => return Err(err.into()),
+                }
+            }
             return Ok(proposed);
         }
         let path = proposed.canonicalize()?;

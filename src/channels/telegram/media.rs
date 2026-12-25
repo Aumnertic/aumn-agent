@@ -221,7 +221,7 @@ impl IncomingFile {
         let name: String = name.chars().filter(|c| !c.is_control()).collect();
         let name = name.trim();
         if !matches!(name, "" | "." | "..") {
-            return name[..name.floor_char_boundary(180)].to_owned();
+            return crate::reliability::utf8::truncate_filename_preserving_ext(name, 180);
         }
         let ext = match self.mime().as_str() {
             "image/jpeg" => "jpg",

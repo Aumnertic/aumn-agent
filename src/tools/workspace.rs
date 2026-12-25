@@ -364,16 +364,24 @@ impl WorkspacePolicy {
     }
 
     fn sensitive_targets(&self) -> Vec<PathBuf> {
-        let mut out: Vec<_> = self
+        let mut out = Vec::with_capacity(self.private_paths.len() * 2 + self.isolated_homes.len() * 2 + 4);
+        for p in self
             .private_paths
             .iter()
-            .map(|p| canonicalize_best_effort(p))
-            .collect();
+            .chain(self.isolated_homes.iter())
+        {
+            out.push(canonicalize_best_effort(p));
+            // Also include the lexically normalized symlink path itself so bwrap/Seatbelt masks
+            // private symlinks even before dereferencing them.
+            out.push(lexically_normalize_abs(p));
+        }
         if self.mode == MainMode::WorkspaceWrite
             && let Some(home) = home_dir()
         {
             for rel in [".ssh", ".aws", ".gnupg", ".codex"] {
-                out.push(canonicalize_best_effort(&home.join(rel)));
+                let p = home.join(rel);
+                out.push(canonicalize_best_effort(&p));
+                out.push(lexically_normalize_abs(&p));
             }
         }
         out.sort_unstable();
@@ -435,12 +443,8 @@ impl WorkspacePolicy {
             let mem = canonicalize_best_effort(&self.memory_root);
             let _ = writeln!(sbpl, "(deny file-write* (subpath {}))", quote(&mem));
         }
-        // Protect both the target and the configured spelling of private symlinks.
-        for priv_path in self.sensitive_targets().into_iter().chain(
-            self.private_paths
-                .iter()
-                .filter_map(|path| std::path::absolute(path).ok()),
-        ) {
+        // Protect both the target and the configured spelling of private symlinks and isolated homes.
+        for priv_path in self.sensitive_targets() {
             let q = quote(&priv_path);
             let _ = writeln!(
                 sbpl,
@@ -457,7 +461,7 @@ fn home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-pub(crate) fn canonicalize_best_effort(path: &Path) -> PathBuf {
+pub(crate) fn lexically_normalize_abs(path: &Path) -> PathBuf {
     let abs = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -465,6 +469,29 @@ pub(crate) fn canonicalize_best_effort(path: &Path) -> PathBuf {
             .map(|d| d.join(path))
             .unwrap_or_else(|_| path.to_path_buf())
     };
+    let mut normalized = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::Prefix(p) => normalized.push(p.as_os_str()),
+            Component::RootDir => normalized.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                // Pop last normal component without popping above root `/`.
+                if matches!(normalized.components().next_back(), Some(Component::Normal(_))) {
+                    normalized.pop();
+                }
+            }
+            Component::Normal(part) => normalized.push(part),
+        }
+    }
+    normalized
+}
+
+pub(crate) fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    if let Ok(direct) = path.canonicalize() {
+        return direct;
+    }
+    let abs = lexically_normalize_abs(path);
     let mut tail = Vec::new();
     let mut cursor = abs.as_path();
     loop {
@@ -700,8 +727,8 @@ impl Tool for ShellTool {
 
         let result = json!({
             "exit_code": status.code().unwrap_or(-1),
-            "stdout": String::from_utf8_lossy(&out_bytes),
-            "stderr": String::from_utf8_lossy(&err_bytes),
+            "stdout": crate::reliability::utf8::lossy_trimmed_tail(&out_bytes, out_trunc),
+            "stderr": crate::reliability::utf8::lossy_trimmed_tail(&err_bytes, err_trunc),
             "truncated": out_trunc || err_trunc,
             "duration_ms": started.elapsed().as_millis() as i64,
         });
@@ -1399,6 +1426,15 @@ mod foreground_tests {
         assert_eq!(
             full.resolve_read_path(normal_file.to_str().unwrap())?,
             normal_file.canonicalize()?
+        );
+        // Shell/PTY sandbox `sensitive_targets` must also mask `peer_home` in FullAccess!
+        let peer_canon = peer_home.canonicalize()?;
+        assert!(full.sensitive_targets().contains(&peer_canon));
+        // Uncreated paths containing `..` after a missing directory must still normalize cleanly.
+        let uncreated_dotdot = tmp.path().join("missing-dir/../bob/future.db-wal");
+        assert_eq!(
+            canonicalize_best_effort(&uncreated_dotdot),
+            peer_canon.join("future.db-wal")
         );
         Ok(())
     }

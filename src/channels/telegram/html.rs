@@ -1027,7 +1027,7 @@ enum HtmlToken<'a> {
         name: &'a str,
     },
     Entity(&'a str),
-    Char(char),
+    Grapheme(&'a str),
 }
 
 fn parse_known_tag(tag_inner: &str) -> Option<Result<OpenTag, &str>> {
@@ -1084,7 +1084,7 @@ fn tokenize_html(html: &str) -> Vec<HtmlToken<'_>> {
         }
         if bytes[i] == b'&'
             && let Some(rel_semi) = html[i..].find(';')
-            && rel_semi <= 7
+            && (2..=11).contains(&rel_semi)
             && html[i + 1..i + rel_semi]
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'#')
@@ -1094,9 +1094,16 @@ fn tokenize_html(html: &str) -> Vec<HtmlToken<'_>> {
             i = end;
             continue;
         }
-        let ch = html[i..].chars().next().unwrap();
-        tokens.push(HtmlToken::Char(ch));
-        i += ch.len_utf8();
+        // Tokenize extended grapheme clusters atomically (stopping before `<` or `&` so tags and
+        // entities are never swallowed into a preceding cluster).
+        let cluster_end = crate::reliability::utf8::next_grapheme_cluster_end(html, i);
+        let safe_end = html[i..cluster_end]
+            .char_indices()
+            .skip(1)
+            .find(|&(_, c)| matches!(c, '<' | '&'))
+            .map_or(cluster_end, |(rel, _)| i + rel);
+        tokens.push(HtmlToken::Grapheme(&html[i..safe_end]));
+        i = safe_end;
     }
     tokens
 }
@@ -1105,13 +1112,24 @@ fn closing_chars_len(stack: &[OpenTag]) -> usize {
     stack.iter().map(|t| t.close_name.len() + 3).sum()
 }
 
-/// Maximum character length of a single atomic HTML entity token (`&` + `..=6` + `;` = `8`).
-const MAX_ATOMIC_ENTITY_CHARS: usize = 8;
+fn decode_numeric_entity(ent: &str) -> Option<char> {
+    let body = ent.strip_prefix("&#")?.strip_suffix(';')?;
+    let code = if let Some(hex) = body.strip_prefix('x').or_else(|| body.strip_prefix('X')) {
+        u32::from_str_radix(hex, 16).ok()?
+    } else {
+        body.parse::<u32>().ok()?
+    };
+    char::from_u32(code).filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+}
+
+/// Maximum character length of a single atomic HTML entity / ZWJ grapheme cluster token.
+const MAX_ATOMIC_ENTITY_CHARS: usize = 12;
 
 /// Splits a Telegram HTML string into chunks whose Unicode scalar (`char`) length (matching
 /// Telegram Bot API's 4096-character limit, including all balancing closing/reopening tags) is
-/// strictly `<= char_limit`, never splitting inside an HTML tag or `&...;` entity and
-/// automatically closing & reopening active tags across splits.
+/// strictly `<= char_limit`, never splitting inside an HTML tag, `&...;` entity, or multi-codepoint
+/// emoji ZWJ / flag / combining grapheme cluster, preferring paragraph/line/CJK-sentence/space
+/// breakpoints, and automatically closing & reopening active tags across splits.
 pub fn split_telegram_html_parts(html: &str, char_limit: usize) -> Vec<String> {
     if html.is_empty() {
         return Vec::new();
@@ -1130,7 +1148,7 @@ pub fn split_telegram_html_parts(html: &str, char_limit: usize) -> Vec<String> {
         let mut buf = String::new();
         let mut char_count = 0usize;
         // Only reopen tags from `active_stack` that still leave at least `MAX_ATOMIC_ENTITY_CHARS`
-        // chars of room for the first content token (including an `&...;` entity) + close tags.
+        // chars of room for the first content token (including an `&...;` entity / ZWJ emoji) + close tags.
         let mut reopened_stack = Vec::with_capacity(active_stack.len());
         for tag in &active_stack {
             let open_c = tag.open_markup.chars().count();
@@ -1147,18 +1165,35 @@ pub fn split_telegram_html_parts(html: &str, char_limit: usize) -> Vec<String> {
         // Checkpoints: `(next_idx, buf_byte_len, stack_snapshot)`
         let mut last_para_break: Option<(usize, usize, Vec<OpenTag>)> = None;
         let mut last_line_break: Option<(usize, usize, Vec<OpenTag>)> = None;
+        let mut last_cjk_sentence_break: Option<(usize, usize, Vec<OpenTag>)> = None;
         let mut last_space_break: Option<(usize, usize, Vec<OpenTag>)> = None;
+        let mut last_cjk_clause_break: Option<(usize, usize, Vec<OpenTag>)> = None;
         let mut before_trailing_open_tags: Option<(usize, usize, Vec<OpenTag>)> = None;
         let mut made_progress = false;
         let mut prev_was_newline = false;
 
         while idx < tokens.len() {
             let tok_chars = match &tokens[idx] {
-                HtmlToken::OpenTag { raw, .. } | HtmlToken::CloseTag { raw, .. } => {
-                    raw.chars().count()
+                HtmlToken::OpenTag { raw, .. } => raw.chars().count(),
+                HtmlToken::CloseTag { raw, name } => {
+                    if let Some(pos) = stack.iter().rposition(|t| t.close_name == *name) {
+                        if pos + 1 == stack.len() {
+                            raw.chars().count()
+                        } else {
+                            // Out-of-order close: temporarily close inner tags `(pos+1)..len`,
+                            // emit `</name>`, and reopen inner tags to keep strict LIFO HTML nesting.
+                            let inner = &stack[pos + 1..];
+                            let inner_close: usize =
+                                inner.iter().map(|t| t.close_name.len() + 3).sum();
+                            let inner_reopen: usize =
+                                inner.iter().map(|t| t.open_markup.chars().count()).sum();
+                            inner_close + raw.chars().count() + inner_reopen
+                        }
+                    } else {
+                        0
+                    }
                 }
-                HtmlToken::Entity(raw) => raw.chars().count(),
-                HtmlToken::Char(_) => 1,
+                HtmlToken::Entity(raw) | HtmlToken::Grapheme(raw) => raw.chars().count(),
             };
             let future_closing = match &tokens[idx] {
                 HtmlToken::OpenTag { tag, .. } => {
@@ -1175,11 +1210,13 @@ pub fn split_telegram_html_parts(html: &str, char_limit: usize) -> Vec<String> {
             };
 
             if made_progress && char_count + tok_chars + future_closing > char_limit {
-                // Prefer paragraph break -> line break -> space break -> before any trailing unpopulated open tag
+                // Prefer paragraph -> line -> CJK sentence -> space -> CJK clause -> before trailing open tag.
                 let chosen = last_para_break
                     .take()
                     .or_else(|| last_line_break.take())
+                    .or_else(|| last_cjk_sentence_break.take())
                     .or_else(|| last_space_break.take())
+                    .or_else(|| last_cjk_clause_break.take())
                     .or_else(|| before_trailing_open_tags.take());
                 let reopen_prefix_bytes: usize =
                     active_stack.iter().map(|t| t.open_markup.len()).sum();
@@ -1195,15 +1232,12 @@ pub fn split_telegram_html_parts(html: &str, char_limit: usize) -> Vec<String> {
 
             match &tokens[idx] {
                 HtmlToken::OpenTag { raw, tag } => {
-                    // Never push an OpenTag if even at the start of a chunk (`!made_progress`) it
-                    // leaves < `MAX_ATOMIC_ENTITY_CHARS` chars for the first content/entity token.
                     if char_count + tok_chars + future_closing + MAX_ATOMIC_ENTITY_CHARS
                         > char_limit
                     {
                         if made_progress {
                             break;
                         }
-                        // Drop oversized tag wrapper so content still splits cleanly <= char_limit.
                         idx += 1;
                         continue;
                     }
@@ -1217,9 +1251,27 @@ pub fn split_telegram_html_parts(html: &str, char_limit: usize) -> Vec<String> {
                 }
                 HtmlToken::CloseTag { raw, name } => {
                     if let Some(pos) = stack.iter().rposition(|t| t.close_name == *name) {
-                        buf.push_str(raw);
-                        char_count += tok_chars;
-                        stack.remove(pos);
+                        if pos + 1 == stack.len() {
+                            buf.push_str(raw);
+                            char_count += tok_chars;
+                            stack.pop();
+                        } else if char_count + tok_chars + future_closing <= char_limit {
+                            let inner: Vec<OpenTag> = stack.drain(pos + 1..).collect();
+                            for t in inner.iter().rev() {
+                                buf.push_str(&t.close_markup());
+                            }
+                            buf.push_str(raw);
+                            stack.pop();
+                            for t in inner {
+                                buf.push_str(&t.open_markup);
+                                stack.push(t);
+                            }
+                            char_count += tok_chars;
+                        } else if made_progress {
+                            break;
+                        } else {
+                            stack.remove(pos);
+                        }
                     }
                     before_trailing_open_tags = None;
                     prev_was_newline = false;
@@ -1231,12 +1283,30 @@ pub fn split_telegram_html_parts(html: &str, char_limit: usize) -> Vec<String> {
                     before_trailing_open_tags = None;
                     prev_was_newline = false;
                 }
-                HtmlToken::Char(ch) => {
-                    buf.push(*ch);
-                    char_count += 1;
-                    made_progress = true;
+                HtmlToken::Grapheme(raw) => {
+                    if !made_progress && char_count + tok_chars + future_closing > char_limit {
+                        // Pathological single grapheme cluster exceeding `char_limit` (e.g. >4096
+                        // combining marks): emit up to available `char` slots so we always make progress.
+                        let avail = char_limit.saturating_sub(char_count + future_closing).max(1);
+                        let mut taken = 0usize;
+                        for ch in raw.chars().take(avail) {
+                            buf.push(ch);
+                            taken += 1;
+                        }
+                        char_count += taken;
+                        made_progress = true;
+                        let consumed_bytes: usize =
+                            raw.chars().take(taken).map(char::len_utf8).sum();
+                        if consumed_bytes < raw.len() {
+                            // Remaining tail of oversized cluster is dropped cleanly at limit.
+                        }
+                    } else {
+                        buf.push_str(raw);
+                        char_count += tok_chars;
+                        made_progress = true;
+                    }
                     before_trailing_open_tags = None;
-                    if *ch == '\n' {
+                    if *raw == "\n" || *raw == "\r\n" {
                         if prev_was_newline {
                             last_para_break = Some((idx + 1, buf.len(), stack.clone()));
                         } else {
@@ -1244,8 +1314,14 @@ pub fn split_telegram_html_parts(html: &str, char_limit: usize) -> Vec<String> {
                         }
                         prev_was_newline = true;
                     } else {
-                        if *ch == ' ' {
+                        if *raw == " " {
                             last_space_break = Some((idx + 1, buf.len(), stack.clone()));
+                        } else if let Some(last_ch) = raw.chars().next_back() {
+                            if crate::reliability::utf8::is_cjk_sentence_punct(last_ch) {
+                                last_cjk_sentence_break = Some((idx + 1, buf.len(), stack.clone()));
+                            } else if crate::reliability::utf8::is_cjk_clause_punct(last_ch) {
+                                last_cjk_clause_break = Some((idx + 1, buf.len(), stack.clone()));
+                            }
                         }
                         prev_was_newline = false;
                     }
@@ -1264,8 +1340,8 @@ pub fn split_telegram_html_parts(html: &str, char_limit: usize) -> Vec<String> {
     parts
 }
 
-/// Strips known Telegram HTML tags and unescapes HTML entities to produce a clean plain-text
-/// fallback if the Telegram Bot API ever rejects an entity payload.
+/// Strips known Telegram HTML tags and unescapes named & numeric HTML entities to produce a clean
+/// plain-text fallback if the Telegram Bot API ever rejects an entity payload.
 pub fn strip_telegram_html_tags(html: &str) -> String {
     let mut out = String::with_capacity(html.len());
     for tok in tokenize_html(html) {
@@ -1276,10 +1352,16 @@ pub fn strip_telegram_html_tags(html: &str) -> String {
                 "&gt;" => out.push('>'),
                 "&amp;" => out.push('&'),
                 "&quot;" => out.push('"'),
-                "&#39;" => out.push('\''),
-                other => out.push_str(other),
+                "&#39;" | "&apos;" => out.push('\''),
+                other => {
+                    if let Some(decoded) = decode_numeric_entity(other) {
+                        out.push(decoded);
+                    } else {
+                        out.push_str(other);
+                    }
+                }
             },
-            HtmlToken::Char(ch) => out.push(ch),
+            HtmlToken::Grapheme(raw) => out.push_str(raw),
         }
     }
     out
@@ -1458,5 +1540,43 @@ fn add(a: i32, b: i32) -> bool {
 
         // Escaped angle brackets & ampersand (`\<tag\> \&`) drop markdown backslash cleanly
         assert_eq!(markdown_to_telegram_html("\\<tag\\> \\&"), "&lt;tag&gt; &amp;");
+    }
+
+    #[test]
+    fn preserves_zwj_families_flags_cjk_sentences_numeric_entities_and_repairs_interleaved_tags() {
+        // ZWJ family (`👨‍👩‍👧‍👦`, 7 chars) + flag pair (`🇺🇸`, 2 chars) inside bold CJK sentences
+        let cjk_zwj = format!(
+            "<b>第一段说明👨‍👩‍👧‍👦🇺🇸已完成。{}收尾确认！</b>",
+            "核心链路稳定运行👨‍👩‍👧‍👦，".repeat(8)
+        );
+        let parts = split_telegram_html_parts(&cjk_zwj, 48);
+        assert!(parts.len() >= 2);
+        for (idx, part) in parts.iter().enumerate() {
+            assert!(part.chars().count() <= 48, "part {idx}: {part}");
+            assert_eq!(part.matches("<b>").count(), part.matches("</b>").count());
+            // Neither a dangling ZWJ nor a torn half-flag may appear at chunk edges!
+            let stripped = strip_telegram_html_tags(part);
+            assert!(!stripped.starts_with('\u{200D}') && !stripped.ends_with('\u{200D}'));
+            let ri_count = stripped
+                .chars()
+                .filter(|&c| ('\u{1F1E6}'..='\u{1F1FF}').contains(&c))
+                .count();
+            assert_eq!(ri_count % 2, 0, "torn flag in part {idx}: {part}");
+        }
+        assert!(parts[0].ends_with("。</b>"), "expected CJK sentence break: {}", parts[0]);
+
+        // 9-char decimal/hex numeric HTML entities (`&#128640;`, `&#x1F680;`) decode cleanly & never split
+        assert_eq!(
+            strip_telegram_html_tags("<b>&#128640; &amp; &#x1F680; &#39;ok&#39;</b>"),
+            "🚀 & 🚀 'ok'"
+        );
+
+        // Out-of-order closing tags (`<b><i>text</b> tail</i>`) emit strictly valid LIFO nesting
+        let repaired = split_telegram_html_parts("<b><i>alpha</b> beta</i> ".repeat(4).trim(), 36);
+        for part in &repaired {
+            assert!(!part.contains("<b><i>alpha</b>"), "interleaved close tag leaked: {part}");
+            assert_eq!(part.matches("<b>").count(), part.matches("</b>").count());
+            assert_eq!(part.matches("<i>").count(), part.matches("</i>").count());
+        }
     }
 }

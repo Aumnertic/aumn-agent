@@ -91,6 +91,15 @@ pub fn validate_and_next_occurrence_ms(
             cursor_ms = utc_minute_at_or_after(change.timestamp());
             continue;
         }
+        // Historical sub-minute LMT offsets can shift `utc_minute_at_or_after` into the next
+        // local wall minute; verify `candidate` actually matches `cron` before returning.
+        let candidate_ts = Timestamp::from_millisecond(candidate)?;
+        if !cron_matches_at(&cron, &tz, candidate_ts)? {
+            cursor_ms = candidate
+                .checked_add(MINUTE_MS)
+                .context("next cron minute out of range")?;
+            continue;
+        }
         return Ok(Some(candidate));
     }
     Ok(None)
@@ -215,6 +224,11 @@ impl CronOccurrence {
     }
 }
 
+/// Maximum in-process missed-tick catch-up window (`15` minutes) while `cron::run` is active,
+/// preventing short laptop sleep / SQLite lock / CPU stalls >60s from dropping a cron firing
+/// while preserving cold-restart non-backfill behavior.
+const MAX_MISSED_TICK_CATCHUP_MINUTES: i64 = 15;
+
 pub(crate) fn enqueue_due_all(
     configs: &[CronTaskConfig],
     default_timezone: &str,
@@ -232,6 +246,7 @@ pub(super) async fn run(
 ) -> Result<()> {
     let tasks = compile_tasks(&cfg.scheduler.cron_tasks)?;
     crate::tools::schedule::refresh_existing_schedule_projections(store, cfg);
+    let mut last_checked_minute_ms: Option<i64> = None;
     let mut ticker = tokio::time::interval(Duration::from_secs(10));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -240,8 +255,18 @@ pub(super) async fn run(
             _ = shutdown.cancelled() => return Ok(()),
             _ = ticker.tick() => {}
         }
-        match enqueue_due_with_tz(&tasks, &cfg.timezone, store, now_ms()) {
-            Ok(_) => crate::tools::schedule::refresh_existing_schedule_projections(store, cfg),
+        let now = now_ms();
+        let current_minute_ms = now.div_euclid(MINUTE_MS) * MINUTE_MS;
+        let from_minute_ms = match last_checked_minute_ms {
+            Some(prev) if current_minute_ms > prev => (prev + MINUTE_MS)
+                .max(current_minute_ms - MAX_MISSED_TICK_CATCHUP_MINUTES * MINUTE_MS),
+            _ => current_minute_ms,
+        };
+        match enqueue_due_range_with_tz(&tasks, &cfg.timezone, store, from_minute_ms, now) {
+            Ok(_) => {
+                last_checked_minute_ms = Some(current_minute_ms);
+                crate::tools::schedule::refresh_existing_schedule_projections(store, cfg);
+            }
             Err(err) => warn!(%err, "could not enqueue due cron tasks"),
         }
     }
@@ -258,33 +283,56 @@ fn enqueue_due_with_tz(
     store: &Store,
     now: i64,
 ) -> Result<usize> {
-    // Match only the current UTC minute for static config tasks. A skipped local minute
-    // never matches, and repeated local minutes have distinct timestamps.
     let scheduled_at_ms = now.div_euclid(MINUTE_MS) * MINUTE_MS;
-    let scheduled_at = Timestamp::from_millisecond(scheduled_at_ms)?;
+    enqueue_due_range_with_tz(tasks, default_timezone, store, scheduled_at_ms, now)
+}
+
+fn enqueue_due_range_with_tz(
+    tasks: &[CronTask<'_>],
+    default_timezone: &str,
+    store: &Store,
+    from_minute_ms: i64,
+    now: i64,
+) -> Result<usize> {
+    let end_minute_ms = now.div_euclid(MINUTE_MS) * MINUTE_MS;
+    let start_minute_ms = from_minute_ms
+        .div_euclid(MINUTE_MS)
+        .saturating_mul(MINUTE_MS)
+        .min(end_minute_ms);
     let mut enqueued = 0;
     let mut static_ids = HashSet::with_capacity(tasks.len());
     for task in tasks {
         static_ids.insert(task.config.id.as_str());
-        if task.matches(scheduled_at)? {
-            let occurrence = CronOccurrence {
-                task_id: task.config.id.clone(),
-                scheduled_at_ms,
-            };
-            enqueued += usize::from(store.enqueue_wakeup_event(&NewWakeupEvent {
-                event_id: occurrence.event_id(),
-                source_kind: "timer_task".into(),
-                priority: PRIORITY_TIMER_TASK,
-                channel: None,
-                chat_id: None,
-                coalesce_key: None,
-                respect_quiet: false,
-                payload_json: serde_json::to_string(&occurrence)?,
-                debounce_ms: 0,
-                max_coalesce_ms: 0,
-                available_at_ms: Some(scheduled_at_ms),
-            })?);
+    }
+
+    let mut minute_ms = start_minute_ms;
+    while minute_ms <= end_minute_ms {
+        let scheduled_at = Timestamp::from_millisecond(minute_ms)?;
+        for task in tasks {
+            if task.matches(scheduled_at)? {
+                let occurrence = CronOccurrence {
+                    task_id: task.config.id.clone(),
+                    scheduled_at_ms: minute_ms,
+                };
+                enqueued += usize::from(store.enqueue_wakeup_event(&NewWakeupEvent {
+                    event_id: occurrence.event_id(),
+                    source_kind: "timer_task".into(),
+                    priority: PRIORITY_TIMER_TASK,
+                    channel: None,
+                    chat_id: None,
+                    coalesce_key: None,
+                    respect_quiet: false,
+                    payload_json: serde_json::to_string(&occurrence)?,
+                    debounce_ms: 0,
+                    max_coalesce_ms: 0,
+                    available_at_ms: Some(minute_ms),
+                })?);
+            }
         }
+        let Some(next) = minute_ms.checked_add(MINUTE_MS) else {
+            break;
+        };
+        minute_ms = next;
     }
     enqueued += store.enqueue_due_scheduled_jobs(default_timezone, &static_ids, now)?;
     Ok(enqueued)
@@ -485,6 +533,32 @@ prompt = "核查今天的日程"
                     .is_some()
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn catches_up_in_process_missed_cron_minutes_across_runtime_stall() -> Result<()> {
+        let store = Store::open_in_memory()?;
+        let configs = [task("heartbeat", "15,17 9 * * *", "Asia/Shanghai")];
+        let tasks = compile_tasks(&configs)?;
+        // Simulate last checked minute at 01:14Z (`09:14 CST`), followed by a 3-minute stall
+        // waking up at 01:17:20Z (`09:17:20 CST`): both 09:15 and 09:17 must be enqueued once!
+        let from_minute = ms("2026-12-09T01:15:00Z");
+        let stalled_now = ms("2026-12-09T01:17:20Z");
+        assert_eq!(
+            enqueue_due_range_with_tz(&tasks, "Asia/Shanghai", &store, from_minute, stalled_now)?,
+            2
+        );
+        assert!(
+            store
+                .get_wakeup_event(&format!("cron:heartbeat:{}", ms("2026-12-09T01:15:00Z")))?
+                .is_some()
+        );
+        assert!(
+            store
+                .get_wakeup_event(&format!("cron:heartbeat:{}", ms("2026-12-09T01:17:00Z")))?
+                .is_some()
+        );
         Ok(())
     }
 }
