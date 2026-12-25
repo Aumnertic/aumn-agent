@@ -9,7 +9,12 @@
 //! - Multi-signal indirect prompt-injection scanner, Unicode/encoding deobfuscator & canary watermarks
 //! - CaMeL information-flow taint-propagation lattice, DAG, span tracker & capability sink gate
 //! - Real-time DLP secret/PII detectors, reversible `<VAULT_TOKEN:id>` vault & host-scoped hydration
+//! - Tamper-evident hash-chained SQLite/JSONL audit ledger with RFC 6962 Merkle proofs
+//! - Linux `bwrap` + `seccomp-BPF` + `Landlock` + `rlimit` sandbox synthesizer & dynamic HITL matrix
 
+pub mod audit_event;
+pub mod audit_ledger;
+pub mod bwrap_profile;
 pub mod camel_planner;
 pub mod canary_watermark;
 pub mod capability_gate;
@@ -24,12 +29,20 @@ pub mod dlp_policy;
 pub mod entity;
 pub mod entropy;
 pub mod hierarchy;
+pub mod hitl_matrix;
 pub mod host_hydration;
 pub mod injection_patterns;
 pub mod injection_scanner;
+pub mod landlock_profile;
+pub mod merkle_proof;
 pub mod obfuscation_decoder;
 pub mod path_guard;
 pub mod pii_detectors;
+pub mod pipeline;
+pub mod risk_budget;
+pub mod rlimit_profile;
+pub mod sandbox_synthesizer;
+pub mod seccomp_profile;
 pub mod shell_lexer;
 pub mod shell_parser;
 pub mod shell_risk;
@@ -49,10 +62,20 @@ mod pr1_tests;
 mod pr2_tests;
 #[cfg(test)]
 mod test_pr3;
+#[cfg(test)]
+mod test_pr4;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub use audit_event::{AuditActor, AuditEvent, AuditEventKind, canonicalize_json_value};
+pub use audit_ledger::{
+    AuditLedgerError, AuditQueryFilter, JsonlAuditLedger, LedgerVerificationReport,
+    SealedAuditRecord, SignedLedgerCheckpoint, SqliteAuditLedger,
+};
+pub use bwrap_profile::{
+    BwrapMountRule, BwrapNamespaceFlags, BwrapProfileError, BwrapSandboxProfile,
+};
 pub use camel_planner::{
     AgentExecutionMode, CamelCapabilityInterpreter, CamelToolDecision, ProposedToolCall,
     ToolCapabilityManifest,
@@ -87,6 +110,10 @@ pub use dlp_policy::{
 pub use entity::{AttrValue, EntityError, EntityTypeName, EntityUid, FixedDecimal};
 pub use entropy::{CharsetClass, EntropyScanner, HighEntropyHit};
 pub use hierarchy::{EntityHierarchyStore, EntityNode};
+pub use hitl_matrix::{
+    ActionReversibility, BlastRadiusClass, HitlApprovalChallenge, HitlEscalationMatrix,
+    HitlEscalationTier, HitlMatrixEvaluation, HitlTicketError, RiskSignalVector,
+};
 pub use host_hydration::{
     HostScopedHydrator, HydratedOutboundRequest, HydrationError, OutboundHttpTemplate,
 };
@@ -96,9 +123,30 @@ pub use injection_patterns::{
 pub use injection_scanner::{
     IndirectInjectionScanner, InjectionDisposition, InjectionScanReport,
 };
+pub use landlock_profile::{
+    LandlockAbiVersion, LandlockFsAccess, LandlockPathBeneathRule, LandlockRulesetProfile,
+    LandlockTcpPortRule,
+};
+pub use merkle_proof::{AuditConsistencyProof, AuditInclusionProof, MerkleAuditTree};
 pub use obfuscation_decoder::{DecodedLayer, ObfuscationDecoder, ObfuscationEncoding};
 pub use path_guard::{FsOperationKind, PathConfinementGuard, PathGuardError};
 pub use pii_detectors::{PiiHit, PiiKind, PiiScanner};
+pub use pipeline::{
+    IngestedExternalPayload, PipelineError, PipelineStatusSummary, PreparedToolExecution,
+    ZeroTrustGuardrailPipeline,
+};
+pub use risk_budget::{
+    RecordedRiskSample, RiskEventSource, SessionPosture, SessionRiskBudgetTracker,
+    SessionRiskSnapshot,
+};
+pub use rlimit_profile::{RlimitBound, SandboxResourceQuotas};
+pub use sandbox_synthesizer::{
+    CompiledSandboxPlan, SandboxExecutionSpec, SandboxProfileSynthesizer, SandboxSynthesisError,
+};
+pub use seccomp_profile::{
+    SeccompAction, SeccompArch, SeccompArgConstraint, SeccompCmpOp, SeccompFilterProfile,
+    SeccompSyscallRule, SeccompTier,
+};
 pub use shell_lexer::{RedirectKind, ShellLexError, ShellLexer, ShellToken, ShellWord};
 pub use shell_parser::{
     AndOrChain, CommandListItem, IoRedirection, Pipeline, ShellCommand, ShellParseError,
@@ -172,6 +220,12 @@ pub enum GuardrailError {
 
     #[error(transparent)]
     DlpBlocked(#[from] DlpTransferBlockedError),
+
+    #[error(transparent)]
+    Sandbox(#[from] SandboxSynthesisError),
+
+    #[error(transparent)]
+    HitlTicket(#[from] HitlTicketError),
 }
 
 pub type GuardrailResult<T> = Result<T, GuardrailError>;
