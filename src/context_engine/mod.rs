@@ -36,6 +36,7 @@ pub mod knapsack;
 pub mod multimodal_tokens;
 pub mod offloader;
 pub mod provider_wire;
+pub mod router;
 pub mod tokenizer;
 pub mod types;
 
@@ -92,6 +93,20 @@ pub use offloader::{
 pub use provider_wire::{
     AnthropicWirePayload, CompiledProviderPayload, DeepSeekWirePayload, GeminiWirePayload,
     OpenAiWirePayload, WireFormatter,
+};
+pub use router::{
+    AdaptiveModelRouter, AdaptiveRouterConfig, CallTelemetrySample, CandidateScorer,
+    CandidateScoringReport, CircuitState, ClassificationInput, ClassifierWeights,
+    CounterfactualReplayReport, EndpointHealthRegistry, EndpointHealthSnapshot, FailoverChain,
+    FailoverConfig, FailoverDecision, FailoverPlanner, FeatureContribution, HealthTrackerConfig,
+    HedgeExecutionOutcome, HedgeTriggerPlan, HedgeWinner, HedgedRequestCoordinator, HedgingConfig,
+    LatencySensitivity, Modality, ModelCapabilities, ModelCatalog, ModelEndpoint, ModelPricing,
+    ModelTier, QueryClassification, QueryClassifier, ReasoningEffortLevel, RejectionReason,
+    RoutedBackendResponse, RoutedExecutionResult, RoutedInferenceBackend, RoutedTurnRecord,
+    RouterSummarySnapshot, RouterTelemetryLedger, RoutingConstraints, RoutingDecision,
+    RoutingRequest, ScoredCandidate, ScoringWeights, SessionCacheAffinity, ThinkingBudgetConfig,
+    ThinkingBudgetController, ThinkingDirective, ToolDepthHorizon, UpstreamFailureKind,
+    are_fault_isolated, classify_http_status,
 };
 pub use tokenizer::{
     CalibratedTokenizer, CalibrationObservation, CalibrationParameters, ScriptTokenBreakdown,
