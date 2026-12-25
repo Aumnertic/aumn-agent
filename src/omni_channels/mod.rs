@@ -27,11 +27,22 @@ pub mod matrix_wire;
 pub mod matrix_crypto_bridge;
 pub mod matrix_adapter;
 pub mod protocol_supervisor;
+pub mod feishu_auth_crypto;
+pub mod feishu_wire;
+pub mod feishu_adapter;
+pub mod dingtalk_wire;
+pub mod dingtalk_adapter;
+pub mod wecom_xml_crypto;
+pub mod wecom_adapter;
+pub mod generic_webhook_adapter;
+pub mod enterprise_router;
 
 #[cfg(test)]
 mod tests_pr1;
 #[cfg(test)]
 mod test_pr2;
+#[cfg(test)]
+mod test_pr3;
 
 use card_plaintext::PlainTextCardCompiler;
 use chunker::MarkdownChunker;
