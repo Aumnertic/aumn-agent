@@ -21,3 +21,4 @@ pub mod subagents;
 pub mod tools;
 pub mod tracking;
 pub mod wakeup;
+pub mod workflow_graph;
