@@ -5,7 +5,10 @@
 #![forbid(unsafe_code)]
 
 pub mod protocol;
+pub mod router;
 pub mod server;
+
+use std::sync::Arc;
 
 use thiserror::Error;
 
@@ -15,6 +18,9 @@ pub use self::protocol::{
     JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, McpProtocolVersion, ParsedWirePayload,
     ProgressToken, RequestId, RequestMeta, Role, RpcErrorCode, ServerCapabilities,
     parse_wire_payload,
+};
+pub use self::server::{
+    McpServerHost, McpServerHostConfig, McpServerSession, SessionLifecyclePhase,
 };
 
 /// Unified error type across the `mcp_hub` subsystem.
@@ -44,3 +50,25 @@ impl From<JsonRpcError> for McpHubError {
 
 /// Convenience result alias for `mcp_hub` operations.
 pub type HubResult<T> = Result<T, McpHubError>;
+
+/// High-level facade coordinating the Aumn-Agent MCP Server Host.
+#[derive(Clone, Debug, Default)]
+pub struct McpHub {
+    host: Arc<McpServerHost>,
+}
+
+impl McpHub {
+    pub fn new(cfg: McpServerHostConfig) -> Self {
+        Self {
+            host: Arc::new(McpServerHost::new(cfg, None)),
+        }
+    }
+
+    pub fn from_host(host: Arc<McpServerHost>) -> Self {
+        Self { host }
+    }
+
+    pub fn server_host(&self) -> &Arc<McpServerHost> {
+        &self.host
+    }
+}
