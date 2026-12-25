@@ -36,6 +36,15 @@ pub mod wecom_xml_crypto;
 pub mod wecom_adapter;
 pub mod generic_webhook_adapter;
 pub mod enterprise_router;
+pub mod sqlite_schema;
+pub mod identity_graph;
+pub mod account_pairing;
+pub mod presence_tracker;
+pub mod session_handoff;
+pub mod dnd_escalation;
+pub mod approval_state_machine;
+pub mod media_staging;
+pub mod notification_orchestrator;
 
 #[cfg(test)]
 mod tests_pr1;
@@ -43,6 +52,8 @@ mod tests_pr1;
 mod test_pr2;
 #[cfg(test)]
 mod test_pr3;
+#[cfg(test)]
+mod test_pr4;
 
 use card_plaintext::PlainTextCardCompiler;
 use chunker::MarkdownChunker;
