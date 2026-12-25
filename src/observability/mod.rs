@@ -10,6 +10,7 @@ pub mod baggage;
 pub mod budget_quota;
 pub mod burn_anomaly;
 pub mod cache_efficiency;
+pub mod chrome_trace;
 pub mod collector;
 pub mod commitment_ledger;
 pub mod cost_calculator;
@@ -29,10 +30,16 @@ pub mod model_downgrade;
 pub mod otlp_exporter;
 pub mod otlp_logs;
 pub mod pricing_registry;
+pub mod prometheus;
+pub mod query_engine;
+pub mod query_lexer;
+pub mod query_parser;
 pub mod sampler;
 pub mod semconv;
+pub mod slo_alerting;
 pub mod span;
 pub mod span_store;
+pub mod speedscope;
 pub mod spool_dlq;
 pub mod time_travel;
 pub mod timeseries_agg;
@@ -40,6 +47,7 @@ pub mod token_governor;
 pub mod trajectory_diff;
 pub mod vcr_cassette;
 pub mod w3c_context;
+pub mod webhook_dispatcher;
 
 use std::sync::Arc;
 
@@ -59,6 +67,7 @@ pub use burn_anomaly::{
 pub use cache_efficiency::{
     CacheEfficiencyAdvisory, CacheEfficiencyAnalyzer, CacheOptimizationKind, CacheWorkloadStats,
 };
+pub use chrome_trace::{ChromeTraceDocument, ChromeTraceEvent, ChromeTraceExporter};
 pub use collector::{
     AssembledSpanNode, AssembledTrace, CollectorConfig, InMemorySpanProcessor,
     RedactingSpanProcessor, SpanProcessor, TraceCollector, assemble_trace_tree,
@@ -113,6 +122,18 @@ pub use otlp_logs::{LogSeverity, OtelLogRecord, OtlpLogExporter, encode_otlp_log
 pub use pricing_registry::{
     LongContextTier, ModelPricingEntry, ModelPricingRegistry, ModelTier,
 };
+pub use prometheus::{
+    CONTENT_TYPE_OPENMETRICS_100, CONTENT_TYPE_PROMETHEUS_004, ExpositionDialect,
+    PrometheusExpositionFormatter,
+};
+pub use query_engine::{
+    QueryExecutionResult, QueryResultRow, TelemetryQueryEngine, evaluate_predicate,
+};
+pub use query_lexer::{QueryLexError, QueryLexer, QueryToken, QueryTokenKind};
+pub use query_parser::{
+    AggFunc, AggregationSpec, CompareOp, CompiledSqlFilter, OrderBySpec, PredicateExpr,
+    QueryLiteral, QueryParseError, TelemetryQuery, compile_sqlite_pushdown,
+};
 pub use sampler::{
     AlwaysOffSampler, AlwaysOnSampler, GenAiRuleBasedSampler, ParentBasedSampler,
     RateLimitingSampler, Sampler, SamplingDecision, SamplingParameters, SamplingResult,
@@ -123,12 +144,20 @@ pub use semconv::{
     ContentCapturePolicy, EmbeddingsAttributes, GenAiOperationKind, GenAiSystem, GenAiTokenUsage,
     ToolExecutionAttributes, truncate_utf8_chars,
 };
+pub use slo_alerting::{
+    MultiWindowBurnRule, SliDefinition, SloAlertSeverity, SloAlertState, SloBurnAlertEngine,
+    SloBurnAlertEvent, SloSpanProcessor, SloSpec, SloStatusSnapshot,
+};
 pub use span::{
     ActiveSpan, GenAiSpanSummary, InstrumentationScope, ResourceDescriptor, SpanData, SpanEvent,
     SpanKind, SpanLink, SpanStatus,
 };
 pub use span_store::{
     ModelUsageAggregate, SqliteSpanProcessor, SqliteSpanStore, StoredTraceSummary, TraceListFilter,
+};
+pub use speedscope::{
+    FlamegraphWeightKind, SpeedscopeDocument, SpeedscopeExporter, SpeedscopeFrame,
+    SpeedscopeProfile,
 };
 pub use spool_dlq::{DlqBatchEntry, DlqSignalKind, DlqSpoolConfig, DlqSpoolStats, OtlpDlqSpool};
 pub use time_travel::{
@@ -153,6 +182,11 @@ pub use vcr_cassette::{
 pub use w3c_context::{
     HEADER_TRACEPARENT, HEADER_TRACESTATE, HeaderCarrier, PropagatedContext, TraceParent,
     TraceState, W3cContextError, W3cPropagator,
+};
+pub use webhook_dispatcher::{
+    AlertWebhookDispatcher, UnifiedAlertNotification, WebhookDispatchStatsSnapshot,
+    WebhookPayloadFormat, WebhookTargetConfig, compute_webhook_hmac_signature,
+    verify_webhook_hmac_signature,
 };
 
 /// Integrated runtime facade wiring together `TraceCollector`, `GenAiMetricsRegistry`,
