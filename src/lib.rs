@@ -1,4 +1,5 @@
 pub mod cal_client;
+pub mod autonomy_loop;
 pub mod channels;
 pub mod config;
 pub mod doctor;
