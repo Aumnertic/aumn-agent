@@ -7,11 +7,20 @@
 
 pub mod attribution;
 pub mod baggage;
+pub mod budget_quota;
+pub mod burn_anomaly;
+pub mod cache_efficiency;
 pub mod collector;
+pub mod commitment_ledger;
 pub mod cost_calculator;
+pub mod cost_forecast;
+pub mod finops_policy_config;
+pub mod finops_report;
 pub mod finops_store;
+pub mod governance_engine;
 pub mod ids;
 pub mod metrics;
+pub mod model_downgrade;
 pub mod otlp_exporter;
 pub mod otlp_logs;
 pub mod pricing_registry;
@@ -20,6 +29,7 @@ pub mod semconv;
 pub mod span;
 pub mod span_store;
 pub mod spool_dlq;
+pub mod token_governor;
 pub mod w3c_context;
 
 use std::sync::Arc;
@@ -29,15 +39,40 @@ pub use attribution::{
     AttributionTags, SpendAggregate,
 };
 pub use baggage::{BaggageError, BaggageItem, HEADER_BAGGAGE, W3cBaggage};
+pub use budget_quota::{
+    BudgetPeriod, BudgetQuotaRule, BudgetScope, HierarchicalBudgetManager,
+    HierarchicalQuotaVerdict, QuotaAction, RuleEvaluationStatus,
+};
+pub use burn_anomaly::{
+    AnomalySeverity, BurnAnomalyAlert, BurnDetectorConfig, BurnRateAnomalyDetector,
+    StreamBaselineSnapshot,
+};
+pub use cache_efficiency::{
+    CacheEfficiencyAdvisory, CacheEfficiencyAnalyzer, CacheOptimizationKind, CacheWorkloadStats,
+};
 pub use collector::{
     AssembledSpanNode, AssembledTrace, CollectorConfig, InMemorySpanProcessor,
     RedactingSpanProcessor, SpanProcessor, TraceCollector, assemble_trace_tree,
+};
+pub use commitment_ledger::{
+    AmortizedSpendAllocation, CommitmentDiscountLedger, CommitmentKpiSummary, MultiCurrencyFxBook,
+    PrepaidCreditLot,
 };
 pub use cost_calculator::{
     BillableUsage, CostBreakdown, CostEnrichingSpanProcessor, FinOpsCostCalculator,
     NANO_USD_PER_DOLLAR,
 };
+pub use cost_forecast::{FinOpsCostForecaster, ForecastConfig, SpendForecastReport};
+pub use finops_policy_config::{
+    DeclarativeQuotaSpec, FinOpsConfigError, FinOpsPolicyManifest, FinOpsPolicySimulator,
+    PolicyDryRunReport,
+};
+pub use finops_report::{ChargebackLineItem, FinOpsExecutiveReport, FinOpsReportGenerator};
 pub use finops_store::{FinOpsStoreSpanProcessor, HourlySpendPoint, SqliteFinOpsStore};
+pub use governance_engine::{
+    FinOpsGovernanceEngine, FinOpsGovernanceSpanProcessor, PostSpanGovernanceOutcome,
+    PreFlightGovernancePlan,
+};
 pub use ids::{
     DeterministicIdGenerator, IdGenerator, IdParseError, RandomIdGenerator, SpanContext, SpanId,
     TimestampedIdGenerator, TraceFlags, TraceId, now_unix_ms, now_unix_ns,
@@ -45,6 +80,10 @@ pub use ids::{
 pub use metrics::{
     CounterInstrument, GenAiMetricsRegistry, HistogramInstrument, HistogramPoint, MetricLabels,
     MetricsSnapshot, MetricsSpanProcessor, UpDownGaugeInstrument,
+};
+pub use model_downgrade::{
+    DowngradePolicyConfig, DowngradeReason, ModelDowngradePolicyEngine, ModelRequestConstraints,
+    ModelRoutingDecision,
 };
 pub use otlp_exporter::{
     BatchOtlpExporter, OtlpExporterConfig, OtlpExporterStats, OtlpExporterStatsSnapshot,
@@ -72,6 +111,9 @@ pub use span_store::{
     ModelUsageAggregate, SqliteSpanProcessor, SqliteSpanStore, StoredTraceSummary, TraceListFilter,
 };
 pub use spool_dlq::{DlqBatchEntry, DlqSignalKind, DlqSpoolConfig, DlqSpoolStats, OtlpDlqSpool};
+pub use token_governor::{
+    AdmissionRejection, BudgetLease, GovernorConfig, TokenAdmissionGovernor,
+};
 pub use w3c_context::{
     HEADER_TRACEPARENT, HEADER_TRACESTATE, HeaderCarrier, PropagatedContext, TraceParent,
     TraceState, W3cContextError, W3cPropagator,
