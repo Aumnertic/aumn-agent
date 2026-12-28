@@ -131,7 +131,7 @@ pub struct CalProactiveArgs {
     /// Whether the Todo is time-sensitive or has a near deadline. If inferred, include `"urgent"` in `inferred_fields`.
     #[serde(default)]
     pub urgent: Option<bool>,
-    /// Estimated effort block: `"short"` | `"medium"` | `"long"`. If inferred, include `"size"` in `inferred_fields`.
+    /// Order-of-magnitude effort scale (not a timer): `"short"` = minutes-scale (分钟级), `"medium"` = hours-scale (小时级), `"long"` = days-scale (天级). If inferred, include `"size"` in `inferred_fields`.
     #[serde(default)]
     pub size: Option<String>,
     /// Cognitive load: `"easy"` | `"hard"`. If inferred, include `"difficulty"` in `inferred_fields`.
