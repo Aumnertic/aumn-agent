@@ -2111,22 +2111,52 @@ impl MainAgent {
         untrusted_payload: &str,
         task_instruction: &str,
     ) -> Result<String> {
-        let agent = self
-            .background_agent_builder("aumn-main-report-filter", "background_report.md")?
-            .default_max_turns(1)
-            .build();
-
         let data = wrap_untrusted_background_data(untrusted_payload);
         let prompt = format!("{data}\n\n{task_instruction}");
 
-        let resp = agent
-            .prompt(prompt)
-            .max_turns(1)
-            .run()
-            .await
-            .context("MainAgent background report rendering failed")?;
+        let primary_err = match self
+            .background_agent_builder("aumn-main-report-filter", "background_report.md")
+        {
+            Ok(builder) => match builder
+                .default_max_turns(1)
+                .build()
+                .prompt(prompt.clone())
+                .max_turns(1)
+                .run()
+                .await
+            {
+                Ok(resp) => return Ok(resp.output().trim().to_string()),
+                Err(err) => anyhow::Error::from(err),
+            },
+            Err(err) => err,
+        };
 
-        Ok(resp.output().trim().to_string())
+        if let Some(Ok(builder)) =
+            self.background_fallback_agent_builder("aumn-main-report-filter", "background_report.md")
+        {
+            warn!(
+                err = %format!("{primary_err:#}"),
+                "background report rendering failed on main model; trying main_fallback"
+            );
+            match builder
+                .default_max_turns(1)
+                .build()
+                .prompt(prompt)
+                .max_turns(1)
+                .run()
+                .await
+            {
+                Ok(resp) => return Ok(resp.output().trim().to_string()),
+                Err(fb_err) => {
+                    warn!(
+                        err = %format!("{fb_err:#}"),
+                        "background report rendering failed on main_fallback"
+                    );
+                }
+            }
+        }
+
+        Err(primary_err).context("MainAgent background report rendering failed")
     }
 
     fn background_agent_builder(&self, name: &str, template: &'static str) -> Result<AgentBuilder> {
@@ -2138,6 +2168,29 @@ impl MainAgent {
             .temperature(self.cfg.models.main.temperature)
             .on_unsupported(OnUnsupported::Ignore);
         Ok(Self::with_reasoning(builder, self.models.main_reasoning()))
+    }
+
+    fn background_fallback_agent_builder(
+        &self,
+        name: &str,
+        template: &'static str,
+    ) -> Option<Result<AgentBuilder>> {
+        let model = match self.models.main_fallback_model()? {
+            Ok(model) => model,
+            Err(err) => return Some(Err(err)),
+        };
+        let mut preamble = self.cfg.role_prompt(template);
+        self.memory_ref().append_delivery_context(&mut preamble);
+        let (temp, reasoning) = self
+            .models
+            .main_fallback_generation()
+            .unwrap_or((self.cfg.models.main.temperature, None));
+        let builder = AgentBuilder::new(model)
+            .name(name)
+            .preamble(preamble)
+            .temperature(temp)
+            .on_unsupported(OnUnsupported::Ignore);
+        Some(Ok(Self::with_reasoning(builder, reasoning)))
     }
 
     fn with_reasoning(builder: AgentBuilder, reasoning: Option<Reasoning>) -> AgentBuilder {

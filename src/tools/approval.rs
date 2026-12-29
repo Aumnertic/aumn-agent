@@ -4,9 +4,11 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use rig_core::completion::{CompletionRequest, Effort, OnUnsupported, Reasoning};
+use rig_core::operation::Completion;
 use rig_core::tool::ToolContext;
+use rig_core::DynModel;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -37,15 +39,17 @@ struct Verdict {
     reason: String,
 }
 
-pub(crate) async fn judge(models: &ModelRegistry, input: Value) -> Result<(bool, String)> {
+const JUDGE_TIMEOUT: Duration = Duration::from_secs(15);
+
+async fn call_judge_model(model: &DynModel<Completion>, input: &str) -> Result<(bool, String)> {
     let request = async {
-        let request = CompletionRequest::new(input.to_string())
+        let request = CompletionRequest::new(input.to_owned())
             .preamble(RULES)
             .temperature(0.0)
             .reasoning(Reasoning::Effort(Effort::Low))
             .output_schema(schemars::schema_for!(Verdict))
             .on_unsupported(OnUnsupported::Ignore);
-        let reply = models.worker_model()?.call(request).await?;
+        let reply = model.call(request).await?;
         ensure!(
             matches!(reply.stop(), rig_core::message::StopReason::Stop),
             "incomplete review"
@@ -62,9 +66,74 @@ pub(crate) async fn judge(models: &ModelRegistry, input: Value) -> Result<(bool,
         ensure!(!verdict.reason.trim().is_empty(), "missing review reason");
         Ok((verdict.allow, verdict.reason))
     };
-    tokio::time::timeout(Duration::from_secs(15), request)
+    tokio::time::timeout(JUDGE_TIMEOUT, request)
         .await
         .context("approval timed out")?
+}
+
+async fn judge_with_preference(
+    models: &ModelRegistry,
+    input: Value,
+    prefer_fallback: bool,
+) -> Result<((bool, String), &'static str)> {
+    let input_text = input.to_string();
+    let mut candidates: Vec<(&'static str, Result<DynModel<Completion>>)> = Vec::with_capacity(2);
+    let worker = ("worker", models.worker_model());
+    let fallback = models
+        .main_fallback_model()
+        .map(|res| ("main_fallback", res));
+
+    if prefer_fallback && models.worker_uses_main_route() {
+        if let Some(fb) = fallback {
+            candidates.push(fb);
+        }
+        candidates.push(worker);
+    } else {
+        candidates.push(worker);
+        if let Some(fb) = fallback {
+            candidates.push(fb);
+        }
+    }
+
+    let total = candidates.len();
+    let mut last_err: Option<anyhow::Error> = None;
+    for (idx, (route, model_res)) in candidates.into_iter().enumerate() {
+        let has_next = idx + 1 < total;
+        let model = match model_res {
+            Ok(model) => model,
+            Err(err) => {
+                if has_next {
+                    tracing::warn!(
+                        route,
+                        err = %format!("{err:#}"),
+                        "approval model build failed; trying fallback route"
+                    );
+                }
+                last_err = Some(err);
+                continue;
+            }
+        };
+        match call_judge_model(&model, &input_text).await {
+            Ok(verdict) => return Ok((verdict, route)),
+            Err(err) => {
+                if has_next {
+                    tracing::warn!(
+                        route,
+                        err = %format!("{err:#}"),
+                        "approval model call failed; trying fallback route"
+                    );
+                }
+                last_err = Some(err);
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow!("no approval model configured")))
+}
+
+pub(crate) async fn judge(models: &ModelRegistry, input: Value) -> Result<(bool, String)> {
+    judge_with_preference(models, input, false)
+        .await
+        .map(|(verdict, _)| verdict)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -155,6 +224,7 @@ pub(crate) struct ReviewCall {
     observations: Vec<Value>,
     status: Mutex<ReviewStatus>,
     call_digest: Option<String>,
+    prefer_fallback: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -200,7 +270,13 @@ impl ReviewCall {
             observations,
             status: Mutex::new(ReviewStatus::NotReviewed),
             call_digest: None,
+            prefer_fallback: false,
         }
+    }
+
+    pub(crate) fn prefer_fallback(mut self, prefer: bool) -> Self {
+        self.prefer_fallback = prefer;
+        self
     }
 
     pub(crate) fn bind_call(mut self, name: &str, args: &str) -> Result<Self> {
@@ -306,24 +382,39 @@ impl ReviewCall {
             "mode": self.turn.workspace.mode,
             "proposed_action": action,
         });
-        let verdict = judge(&self.turn.models, input).await;
-        let status = match &verdict {
-            Ok((true, _)) => "allow",
-            Ok(_) => "deny",
-            Err(_) => "unavailable",
-        };
-        tracing::info!(operation=%self.operation, decision=status, elapsed_ms=start.elapsed().as_millis(), "foreground destructive approval");
+        let verdict = judge_with_preference(&self.turn.models, input, self.prefer_fallback).await;
         match verdict {
-            Ok((true, _)) => {
+            Ok(((true, _), route)) => {
+                tracing::info!(
+                    operation = %self.operation,
+                    decision = "allow",
+                    route,
+                    elapsed_ms = start.elapsed().as_millis(),
+                    "foreground destructive approval"
+                );
                 *self.status.lock().unwrap() = ReviewStatus::Allowed;
                 Ok(Decision::Execute(permit))
             }
-            Ok((false, reason)) => {
+            Ok(((false, reason), route)) => {
+                tracing::info!(
+                    operation = %self.operation,
+                    decision = "deny",
+                    route,
+                    elapsed_ms = start.elapsed().as_millis(),
+                    "foreground destructive approval"
+                );
                 let state = ReceiptState::Denied(reason);
                 permit.persist(state.clone(), false)?;
                 Ok(Decision::Return(self.replay(state)))
             }
-            Err(_) => {
+            Err(err) => {
+                tracing::warn!(
+                    operation = %self.operation,
+                    decision = "unavailable",
+                    elapsed_ms = start.elapsed().as_millis(),
+                    err = %format!("{err:#}"),
+                    "foreground destructive approval"
+                );
                 *self.status.lock().unwrap() = ReviewStatus::Unavailable;
                 Ok(Decision::Return(
                     json!({"approval":"unavailable","reason":"审批暂不可用，命令未启动。"}),

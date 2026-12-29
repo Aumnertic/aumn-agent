@@ -409,6 +409,7 @@ impl UserTurn<'_> {
                 replay_operation.map(str::to_owned),
                 turn.observations.clone(),
             )
+            .prefer_fallback(turn.using_fallback.unwrap_or(false))
             .bind_call(name, args)?,
         );
         if let Some(value) = call.checkpoint_result()? {
