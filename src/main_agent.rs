@@ -857,6 +857,10 @@ impl MainAgent {
                                     s.is_client_error()
                                         && !matches!(s.as_u16(), 408 | 409 | 425 | 429)
                                 });
+                            let max_turns_hit = match err.downcast_ref::<PromptError>() {
+                                Some(PromptError::MaxTurns { max_turns, .. }) => Some(*max_turns),
+                                _ => None,
+                            };
                             let exhausted = matches!(
                                 err.downcast_ref::<PromptError>(),
                                 Some(
@@ -878,7 +882,34 @@ impl MainAgent {
                                 } else {
                                     1
                                 };
+                            let max_turns_delivery = if let Some(max_turns) = max_turns_hit
+                                && attempts == 1
+                            {
+                                let notice = StoredChatReply {
+                                    channel: Some(channel.clone()),
+                                    chat_id: Some(chat_id.clone()),
+                                    text: format!(
+                                        "这条消息在达到最大工具调用轮数（{max_turns} 轮）后中止，未能完成回复。如有需要请重试或拆成更具体的指令。"
+                                    ),
+                                    messages: Vec::new(),
+                                    tracked_item_id: None,
+                                    briefing: None,
+                                    reschedule_prompt: false,
+                                    stopped_calendar_update: None,
+                                }
+                                .into_outbox(format!("outbox_max_turns_{channel}_{uid}"))?;
+                                if self.store.enqueue_inbound_notice(&channel, uid, &notice)? {
+                                    Some(notice.delivery_id)
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
                             self.store.fail_inbound_attempt(&channel, uid, attempts)?;
+                            if let Some(delivery_id) = max_turns_delivery {
+                                let _ = self.deliver_outbox(&delivery_id).await;
+                            }
                         }
                         return Err(err);
                     }
