@@ -172,14 +172,23 @@ vips = [str(v).strip().lower() for v in (urgency_cfg.get("vip_senders") or []) i
 watches = urgency_cfg.get("watch_rules") or []
 urgent = []
 for ev in events:
-    pol = (ev.get("policy") or "").lower()
+    pol = str(ev.get("policy") or "").strip().lower()
     meta = ev.get("meta_json") or {}
-    urg_hint = ((meta.get("hints") or {}).get("urgency") or "").lower() if isinstance(meta, dict) else ""
+    hints = meta.get("hints") if isinstance(meta, dict) else None
+    raw_urg = hints.get("urgency") if isinstance(hints, dict) else None
+    urg_hint = str(raw_urg).strip().lower() if raw_urg is not None else ""
     sender_id = str(ev.get("sender_id") or "").lower()
     sender_name = str(ev.get("sender_name") or "").lower()
     source = str(ev.get("source") or "").lower()
     conv_id = str(ev.get("conversation_id") or "").lower()
-    text = " ".join([ev.get("conversation_title") or "", ev.get("title") or "", ev.get("body") or ""]).lower()
+    text = " ".join(
+        str(x)
+        for x in (
+            ev.get("conversation_title") or "",
+            ev.get("title") or "",
+            ev.get("body") or "",
+        )
+    ).lower()
     is_vip = any(v and (v in sender_id or v in sender_name) for v in vips)
     is_watch = False
     for rule in watches:
@@ -201,7 +210,7 @@ for ev in events:
             if pat.lower() in text:
                 is_watch = True
                 break
-    if pol == "priority" or urg_hint == "critical" or is_vip or is_watch or any(k.lower() in text for k in keywords if k):
+    if pol == "priority" or urg_hint in ("critical", "2") or is_vip or is_watch or any(k.lower() in text for k in keywords if k):
         urgent.append(ev.get("id"))
 
 os.makedirs(os.path.dirname(state_file), exist_ok=True)
@@ -424,18 +433,19 @@ pub(crate) fn is_recognized_builtin_script(name: &str, script: &str) -> bool {
     if script == current {
         return true;
     }
-    // Exact fingerprints of the bundled v9 and v10–12 bodies. A name can also
+    // Exact fingerprints of prior bundled bodies. A name can also
     // belong to a user-supplied hook, so it cannot establish trust by itself.
-    let legacy = match name {
-        "hub-urgent" => [
+    let legacy: &[&str] = match name {
+        "hub-urgent" => &[
             "05d54844c4de3c3a8faadb3fe160c95233c37320532a8687252f80efbeb23ca0",
             "780e4e0324cc6a1524d07a14f15a859bd931537a0f4218ef5b4eb157e87cf9ab",
+            "8482cc0aaec5e54b986aa26f8c4fd347b8305214d4d515f98bd69f423193fae0",
         ],
-        "hub-digest" => [
+        "hub-digest" => &[
             "ef6f6833beb28404710397035c0f5f5c0dd80ff030e4d0ad83afe786f181f7e1",
             "98869e998765173f92a677be36fc4cb46056c154db9fc1cccd75a2356e84c3d7",
         ],
-        "cal-reminders" => [
+        "cal-reminders" => &[
             "b6e575bba0162e3bd4eb860c56f487787c6e0690ae9e906c30a1fdb1fda2ac6b",
             "c6824f777b8c2625ba36f7269d9b8ff3fe713172ce7291a932c07d3e5b2ba730",
         ],
@@ -1626,5 +1636,121 @@ impl Tool for HookCalProposeTool {
             guard.push(event.clone());
         }
         Ok(json!({ "proposed_event": event }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{Json, Router, extract::State, routing::get};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn hub_urgent_probe_handles_numeric_urgency_hint() -> Result<()> {
+        let phase = Arc::new(AtomicUsize::new(0));
+        let app = Router::new()
+            .route(
+                "/v1/consumers/{consumer}",
+                get(|| async { Json(json!({"last_event_id": 0})) }),
+            )
+            .route(
+                "/v1/inbox",
+                get({
+                    let phase = Arc::clone(&phase);
+                    move |State(_): State<()>| {
+                        let phase = Arc::clone(&phase);
+                        async move {
+                            let p = phase.load(Ordering::SeqCst);
+                            let ev = if p == 0 {
+                                json!({
+                                    "id": 1,
+                                    "source": "dingtalk",
+                                    "policy": "digest",
+                                    "sender_id": "u1",
+                                    "sender_name": "Alice",
+                                    "conversation_id": "c1",
+                                    "conversation_title": "闲聊",
+                                    "title": "通知",
+                                    "body": "普通消息",
+                                    "meta_json": {"hints": {"urgency": 1}}
+                                })
+                            } else {
+                                json!({
+                                    "id": 2,
+                                    "source": "dingtalk",
+                                    "policy": "digest",
+                                    "sender_id": "u2",
+                                    "sender_name": "Bob",
+                                    "conversation_id": "c1",
+                                    "conversation_title": "告警",
+                                    "title": "提醒",
+                                    "body": "普通正文",
+                                    "meta_json": {"hints": {"urgency": 2}}
+                                })
+                            };
+                            Json(json!({"events": [ev]}))
+                        }
+                    }
+                }),
+            )
+            .with_state(());
+        let sock = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = sock.local_addr()?;
+        tokio::spawn(async move { axum::serve(sock, app).await.unwrap() });
+
+        let tmp = tempfile::tempdir()?;
+        let runtime = tmp.path().join("runtime.sh");
+        let state = tmp.path().join("hub-urgent.state");
+        std::fs::write(&runtime, HOOK_RUNTIME_SH)?;
+
+        let run_probe = |phase_val: usize| {
+            phase.store(phase_val, Ordering::SeqCst);
+            let runtime = runtime.clone();
+            let state = state.clone();
+            let url = format!("http://{addr}");
+            let script = format!("source \"$AUMN_HOOK_RUNTIME\"\n{BUILTIN_HUB_URGENT_SCRIPT}");
+            async move {
+                let output = Command::new("bash")
+                    .arg("-c")
+                    .arg(script)
+                    .env("AUMN_HOOK_RUNTIME", &runtime)
+                    .env("AUMN_HOOK_FD", "1")
+                    .env("AUMN_HOOK_STATE_FILE", &state)
+                    .env("AUMN_HUB_SOCKET", "")
+                    .env("AUMN_HUB_URL", url)
+                    .env("AUMN_HUB_TOKEN", "")
+                    .env("AUMN_HUB_CONSUMER", "aumn-agent-patrol")
+                    .output()
+                    .await?;
+                Ok::<_, anyhow::Error>(output)
+            }
+        };
+
+        // urgency=1 (normal int) must not crash with AttributeError and should stay silent.
+        let out0 = run_probe(0).await?;
+        assert!(
+            out0.status.success(),
+            "phase 0 failed: {}",
+            String::from_utf8_lossy(&out0.stderr)
+        );
+        assert!(
+            out0.stdout.starts_with(b"silent\0"),
+            "stdout0={:?}",
+            String::from_utf8_lossy(&out0.stdout)
+        );
+
+        // urgency=2 (FreeDesktop critical int) must wake.
+        let out1 = run_probe(1).await?;
+        assert!(
+            out1.status.success(),
+            "phase 1 failed: {}",
+            String::from_utf8_lossy(&out1.stderr)
+        );
+        assert!(
+            out1.stdout.starts_with(b"wake\0"),
+            "stdout1={:?}",
+            String::from_utf8_lossy(&out1.stdout)
+        );
+        Ok(())
     }
 }

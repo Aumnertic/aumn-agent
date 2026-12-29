@@ -67,6 +67,9 @@ async fn temporary_review_failure_resumes_the_same_tool_and_denial_survives_take
             .any(|(_, s)| s.contains("审批暂不可用"))
     );
     assert!(!tmp.path().join("writes.txt").exists());
+    // A malformed verdict is unavailable, so both the worker and fallback are tried.
+    let unavailable_review_requests = st.review.requests.lock().unwrap().len();
+    assert_eq!(unavailable_review_requests, 2);
     drop(main);
     drop(store);
     let store = Store::open(&cfg.db_path)?;
@@ -75,7 +78,11 @@ async fn temporary_review_failure_resumes_the_same_tool_and_denial_survives_take
     let main = build_main(&cfg, store.clone(), channel, &tx);
     main.handle_event(event(&rec)).await?;
     assert!(!tmp.path().join("writes.txt").exists());
-    assert_eq!(st.review.requests.lock().unwrap().len(), 2);
+    // The resumed call is denied by the first reviewer; no fallback review may run.
+    assert_eq!(
+        st.review.requests.lock().unwrap().len(),
+        unavailable_review_requests + 1
+    );
     assert!(
         st.model_faults
             .fallback_requests

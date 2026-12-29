@@ -8,7 +8,8 @@ use sha2::{Digest, Sha256};
 
 use super::{AgentToolError, format_ms_in_tz, parse_flexible_time_ms};
 use crate::cal_client::{
-    CalClient, CalTodo, CalendarEvent, DirectCalendarRequest, PatchCalendarRequest,
+    CALX3_TODO_FIELDS, CalClient, CalTodo, CalendarEvent, DirectCalendarRequest,
+    PatchCalendarRequest,
 };
 use crate::channels::{CardRouter, Channel};
 use crate::inbox_client::{http_status, url_encode};
@@ -79,6 +80,18 @@ pub(crate) enum TodoWrite {
         tracked_item_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         priority: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        important: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        urgent: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        size: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        difficulty: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repeat_rule: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inferred_fields: Option<Vec<String>>,
         due_date: Option<String>,
         due_at_ms: Option<i64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -129,6 +142,12 @@ impl TodoWrite {
                 goal_id,
                 tracked_item_id,
                 priority,
+                important,
+                urgent,
+                size,
+                difficulty,
+                repeat_rule,
+                inferred_fields,
                 due_date,
                 due_at_ms,
                 ..
@@ -149,6 +168,26 @@ impl TodoWrite {
                 }
                 if let Some(p) = priority {
                     body["priority"] = serde_json::json!(p);
+                }
+                if let Some(v) = important {
+                    body["important"] = serde_json::json!(v);
+                }
+                if let Some(v) = urgent {
+                    body["urgent"] = serde_json::json!(v);
+                }
+                if let Some(v) = size {
+                    body["size"] = serde_json::json!(v);
+                }
+                if let Some(v) = difficulty {
+                    body["difficulty"] = serde_json::json!(v);
+                }
+                if let Some(v) = repeat_rule {
+                    body["repeat_rule"] = serde_json::json!(v);
+                }
+                if let Some(v) = inferred_fields
+                    && !v.is_empty()
+                {
+                    body["inferred_fields"] = serde_json::json!(v);
                 }
                 if let Some(d) = due_date {
                     body["due_date"] = serde_json::json!(d);
@@ -209,7 +248,16 @@ impl TodoWrite {
                 }
                 if let Some(expected_fields) = patch.as_object() {
                     let current_val = serde_json::to_value(&current)?;
+                    let calx1_server = current.important.is_none()
+                        && current.urgent.is_none()
+                        && current.size.is_none()
+                        && current.difficulty.is_none()
+                        && current.repeat_rule.is_none()
+                        && current.inferred_fields.is_none();
                     let all_match = expected_fields.iter().all(|(k, expected_v)| {
+                        if calx1_server && CALX3_TODO_FIELDS.contains(&k.as_str()) {
+                            return true;
+                        }
                         let actual_v = current_val.get(k).unwrap_or(&serde_json::Value::Null);
                         actual_v == expected_v
                     });

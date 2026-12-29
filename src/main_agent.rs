@@ -857,6 +857,10 @@ impl MainAgent {
                                     s.is_client_error()
                                         && !matches!(s.as_u16(), 408 | 409 | 425 | 429)
                                 });
+                            let max_turns_hit = match err.downcast_ref::<PromptError>() {
+                                Some(PromptError::MaxTurns { max_turns, .. }) => Some(*max_turns),
+                                _ => None,
+                            };
                             let exhausted = matches!(
                                 err.downcast_ref::<PromptError>(),
                                 Some(
@@ -878,7 +882,34 @@ impl MainAgent {
                                 } else {
                                     1
                                 };
+                            let max_turns_delivery = if let Some(max_turns) = max_turns_hit
+                                && attempts == 1
+                            {
+                                let notice = StoredChatReply {
+                                    channel: Some(channel.clone()),
+                                    chat_id: Some(chat_id.clone()),
+                                    text: format!(
+                                        "这条消息在达到最大工具调用轮数（{max_turns} 轮）后中止，未能完成回复。如有需要请重试或拆成更具体的指令。"
+                                    ),
+                                    messages: Vec::new(),
+                                    tracked_item_id: None,
+                                    briefing: None,
+                                    reschedule_prompt: false,
+                                    stopped_calendar_update: None,
+                                }
+                                .into_outbox(format!("outbox_max_turns_{channel}_{uid}"))?;
+                                if self.store.enqueue_inbound_notice(&channel, uid, &notice)? {
+                                    Some(notice.delivery_id)
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
                             self.store.fail_inbound_attempt(&channel, uid, attempts)?;
+                            if let Some(delivery_id) = max_turns_delivery {
+                                let _ = self.deliver_outbox(&delivery_id).await;
+                            }
                         }
                         return Err(err);
                     }
@@ -2111,22 +2142,52 @@ impl MainAgent {
         untrusted_payload: &str,
         task_instruction: &str,
     ) -> Result<String> {
-        let agent = self
-            .background_agent_builder("aumn-main-report-filter", "background_report.md")?
-            .default_max_turns(1)
-            .build();
-
         let data = wrap_untrusted_background_data(untrusted_payload);
         let prompt = format!("{data}\n\n{task_instruction}");
 
-        let resp = agent
-            .prompt(prompt)
-            .max_turns(1)
-            .run()
-            .await
-            .context("MainAgent background report rendering failed")?;
+        let primary_err = match self
+            .background_agent_builder("aumn-main-report-filter", "background_report.md")
+        {
+            Ok(builder) => match builder
+                .default_max_turns(1)
+                .build()
+                .prompt(prompt.clone())
+                .max_turns(1)
+                .run()
+                .await
+            {
+                Ok(resp) => return Ok(resp.output().trim().to_string()),
+                Err(err) => anyhow::Error::from(err),
+            },
+            Err(err) => err,
+        };
 
-        Ok(resp.output().trim().to_string())
+        if let Some(Ok(builder)) =
+            self.background_fallback_agent_builder("aumn-main-report-filter", "background_report.md")
+        {
+            warn!(
+                err = %format!("{primary_err:#}"),
+                "background report rendering failed on main model; trying main_fallback"
+            );
+            match builder
+                .default_max_turns(1)
+                .build()
+                .prompt(prompt)
+                .max_turns(1)
+                .run()
+                .await
+            {
+                Ok(resp) => return Ok(resp.output().trim().to_string()),
+                Err(fb_err) => {
+                    warn!(
+                        err = %format!("{fb_err:#}"),
+                        "background report rendering failed on main_fallback"
+                    );
+                }
+            }
+        }
+
+        Err(primary_err).context("MainAgent background report rendering failed")
     }
 
     fn background_agent_builder(&self, name: &str, template: &'static str) -> Result<AgentBuilder> {
@@ -2138,6 +2199,29 @@ impl MainAgent {
             .temperature(self.cfg.models.main.temperature)
             .on_unsupported(OnUnsupported::Ignore);
         Ok(Self::with_reasoning(builder, self.models.main_reasoning()))
+    }
+
+    fn background_fallback_agent_builder(
+        &self,
+        name: &str,
+        template: &'static str,
+    ) -> Option<Result<AgentBuilder>> {
+        let model = match self.models.main_fallback_model()? {
+            Ok(model) => model,
+            Err(err) => return Some(Err(err)),
+        };
+        let mut preamble = self.cfg.role_prompt(template);
+        self.memory_ref().append_delivery_context(&mut preamble);
+        let (temp, reasoning) = self
+            .models
+            .main_fallback_generation()
+            .unwrap_or((self.cfg.models.main.temperature, None));
+        let builder = AgentBuilder::new(model)
+            .name(name)
+            .preamble(preamble)
+            .temperature(temp)
+            .on_unsupported(OnUnsupported::Ignore);
+        Some(Ok(Self::with_reasoning(builder, reasoning)))
     }
 
     fn with_reasoning(builder: AgentBuilder, reasoning: Option<Reasoning>) -> AgentBuilder {

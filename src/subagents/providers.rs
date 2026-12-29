@@ -1258,6 +1258,10 @@ impl ModelRegistry {
         }
     }
 
+    pub(crate) fn worker_uses_main_route(&self) -> bool {
+        uses_main_route(&self.cfg.models.worker.provider)
+    }
+
     pub fn worker_model(&self) -> Result<DynModel<Completion>> {
         if uses_main_route(&self.cfg.models.worker.provider) {
             return self.main_model();

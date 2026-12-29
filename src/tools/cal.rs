@@ -10,7 +10,10 @@ use super::{
     calendar::{LegacyTodoPosition, TodoWrite},
     InboundToolCall, parse_flexible_time_ms,
 };
-use crate::cal_client::CalMilestone;
+use crate::cal_client::{
+    CalMilestone, canonicalize_inferred_fields, canonicalize_repeat_rule,
+    validate_todo_difficulty, validate_todo_size,
+};
 use crate::inbox_client::url_encode;
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -59,6 +62,27 @@ pub struct CalArgs {
     /// Priority (`0` low .. `3` urgent) for Todos or Goals.
     #[serde(default)]
     pub priority: Option<u8>,
+    /// Whether the Todo matters for medium/long-term outcomes. If not explicitly stated by the user, infer from title/notes/context and include `"important"` in `inferred_fields`.
+    #[serde(default)]
+    pub important: Option<bool>,
+    /// Whether the Todo is time-sensitive or has a near/tight deadline. If not explicitly stated by the user, infer from title/notes/context and include `"urgent"` in `inferred_fields`.
+    #[serde(default)]
+    pub urgent: Option<bool>,
+    /// Order-of-magnitude effort scale (not a timer): `"short"` = minutes-scale (分钟级), `"medium"` = hours-scale (小时级), `"long"` = days-scale (天级, multi-day work). If not stated, infer from the task and include `"size"` in `inferred_fields`.
+    #[serde(default)]
+    pub size: Option<String>,
+    /// Cognitive load: `"easy"` (routine/light) or `"hard"` (deep focus/complex). If not stated, infer from the task and include `"difficulty"` in `inferred_fields`.
+    #[serde(default)]
+    pub difficulty: Option<String>,
+    /// Recurrence rule for repeating habits: `"daily"`, `"weekdays"`, `"weekends"`, `"workdays"`, `"offdays"`, or an ISO weekday JSON array like `"[1,3,5]"` (1=Mon..7=Sun). Pass `""` on `update_todo` to clear. If inferred, include `"repeat_rule"` in `inferred_fields`.
+    #[serde(default)]
+    pub repeat_rule: Option<String>,
+    /// Field names from `["important","urgent","size","difficulty","repeat_rule"]` that you inferred from title/description/context rather than being explicitly stated by the user.
+    #[serde(default)]
+    pub inferred_fields: Option<Vec<String>>,
+    /// Optional `YYYY-MM-DD` date for `flow`, `daily_done_todo`, or `daily_skip_todo` (defaults to today).
+    #[serde(default)]
+    pub date: Option<String>,
     /// Optional status transition reason for Goal operations.
     #[serde(default)]
     pub reason: Option<String>,
@@ -94,6 +118,17 @@ impl CalTool {
                 };
                 cal.call_json(Method::GET, &path, None).await
             }
+            "flow" => {
+                let date = match args.date.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(raw) => Some(
+                        raw.parse::<jiff::civil::Date>()
+                            .context("date must be YYYY-MM-DD")?
+                            .to_string(),
+                    ),
+                    None => None,
+                };
+                cal.flow(date.as_deref()).await
+            }
             "list_todos" => {
                 let mut params = Vec::new();
                 if let Some(status) = &args.status {
@@ -127,6 +162,27 @@ impl CalTool {
                 if let Some(p) = args.priority {
                     ensure!(p <= 3, "priority must be 0..=3");
                 }
+                let size = args
+                    .size
+                    .as_deref()
+                    .map(validate_todo_size)
+                    .transpose()?;
+                let difficulty = args
+                    .difficulty
+                    .as_deref()
+                    .map(validate_todo_difficulty)
+                    .transpose()?;
+                let repeat_rule = match args.repeat_rule.as_deref().map(str::trim) {
+                    Some("") | None => None,
+                    Some(raw) => Some(canonicalize_repeat_rule(raw)?),
+                };
+                let inferred_fields = match &args.inferred_fields {
+                    Some(fields) => {
+                        let canon = canonicalize_inferred_fields(fields)?;
+                        (!canon.is_empty()).then_some(canon)
+                    }
+                    None => None,
+                };
                 let (due_date, due_at_ms) = if let Some(due) = &args.due {
                     if let Ok(date) = due.trim().parse::<jiff::civil::Date>() {
                         (Some(date.to_string()), None)
@@ -151,6 +207,12 @@ impl CalTool {
                             goal_id: args.goal_id.clone(),
                             tracked_item_id: args.tracked_item_id.clone(),
                             priority: args.priority,
+                            important: args.important,
+                            urgent: args.urgent,
+                            size,
+                            difficulty,
+                            repeat_rule,
+                            inferred_fields,
                             due_date,
                             due_at_ms,
                             legacy_external_id: None,
@@ -220,6 +282,35 @@ impl CalTool {
                 }
                 if let Some(p) = args.priority {
                     patch.insert("priority".into(), json!(p));
+                }
+                if let Some(important) = args.important {
+                    patch.insert("important".into(), json!(important));
+                }
+                if let Some(urgent) = args.urgent {
+                    patch.insert("urgent".into(), json!(urgent));
+                }
+                if let Some(size) = &args.size {
+                    patch.insert("size".into(), json!(validate_todo_size(size)?));
+                }
+                if let Some(difficulty) = &args.difficulty {
+                    patch.insert(
+                        "difficulty".into(),
+                        json!(validate_todo_difficulty(difficulty)?),
+                    );
+                }
+                if let Some(repeat_rule) = &args.repeat_rule {
+                    let raw = repeat_rule.trim();
+                    if raw.is_empty() {
+                        patch.insert("repeat_rule".into(), Value::Null);
+                    } else {
+                        patch.insert("repeat_rule".into(), json!(canonicalize_repeat_rule(raw)?));
+                    }
+                }
+                if let Some(inferred) = &args.inferred_fields {
+                    patch.insert(
+                        "inferred_fields".into(),
+                        json!(canonicalize_inferred_fields(inferred)?),
+                    );
                 }
                 if let Some(due) = &args.due {
                     let raw = due.trim();
@@ -402,6 +493,38 @@ impl CalTool {
                     .await?;
                 Ok(serde_json::to_value(goal)?)
             }
+            op @ ("daily_done_todo" | "daily_done" | "daily_skip_todo" | "daily_skip") => {
+                let todo_id = args
+                    .todo_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .context("todo_id is required")?;
+                let date = match args.date.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(raw) => Some(
+                        raw.parse::<jiff::civil::Date>()
+                            .context("date must be YYYY-MM-DD")?
+                            .to_string(),
+                    ),
+                    None => None,
+                };
+                let keyed = match InboundToolCall::from_context(context)
+                    .map_err(|e| anyhow::anyhow!(e.0))?
+                {
+                    Some(k) => cal.with_write_key(&k),
+                    None => cal.clone(),
+                };
+                let todo = if matches!(op, "daily_done_todo" | "daily_done") {
+                    keyed
+                        .daily_done_todo(todo_id, args.version, true, date.as_deref())
+                        .await?
+                } else {
+                    keyed
+                        .daily_skip_todo(todo_id, args.version, true, date.as_deref())
+                        .await?
+                };
+                Ok(serde_json::to_value(todo)?)
+            }
             op => {
                 let (action, expected_status) = match op {
                     "confirm_todo" => ("confirm", "todo"),
@@ -443,10 +566,11 @@ impl Tool for CalTool {
     type Error = AgentToolError;
 
     fn description(&self) -> String {
-        "Read and manage the local calendar, personal todos, and long-horizon goals in aumn-cal. \
-         Read ops: agenda, list, list_todos, list_goals, get_goal. \
+        "Read and manage the local calendar, personal todos, execution flow, and long-horizon goals in aumn-cal. \
+         Read ops: agenda, flow, list, list_todos, list_goals, get_goal. \
          Event ops: create_confirmed, reschedule, update, cancel, restore. \
-         Todo ops: add_todo, propose_todo (sends confirmation card), update_todo, confirm_todo, dismiss_todo, complete_todo, reopen_todo, cancel_todo (supports subtasks via parent_id, priority 0..3, list, goal_id, tracked_item_id). \
+         Todo ops: add_todo, propose_todo (sends confirmation card), update_todo, confirm_todo, dismiss_todo, complete_todo, reopen_todo, cancel_todo, daily_done_todo, daily_skip_todo (supports subtasks via parent_id, priority 0..3, list, goal_id, tracked_item_id, 4D attributes important/urgent/size/difficulty, repeat_rule, and inferred_fields). \
+         When creating, proposing, or triaging a todo whose attributes (important, urgent, size, difficulty, repeat_rule) were not explicitly stated by the user, infer sensible values from the task title, notes, and context rather than leaving them unset, and record every model-inferred field name in inferred_fields; existing todos missing attributes can also be backfilled via update_todo. \
          Goal ops: add_goal, update_goal, complete_goal, pause_goal, reopen_goal, archive_goal, toggle_goal_milestone.".into()
     }
 

@@ -241,7 +241,8 @@ impl Store {
             "builtin hook script must match the bundled probe"
         );
         let now = now_ms();
-        let rows = self.lock().execute(
+        let conn = self.lock();
+        let rows = conn.execute(
             "INSERT INTO hooks (
                 name, description, script, poll_interval_secs, wake_prompt, priority,
                 debounce_ms, worker_profile, expires_at_ms, enabled,
@@ -263,6 +264,23 @@ impl Store {
                 now,
             ],
         )?;
+        if rows == 0
+            && let Some(existing_script) = conn
+                .query_row(
+                    "SELECT script FROM hooks WHERE name=?1",
+                    [&hook.name],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+            && existing_script != hook.script
+            && is_recognized_builtin_script(&hook.name, &existing_script)
+        {
+            conn.execute(
+                "UPDATE hooks SET script=?2, builtin=1, updated_at_ms=?3 WHERE name=?1",
+                params![hook.name, hook.script, now],
+            )?;
+            return Ok(true);
+        }
         Ok(rows > 0)
     }
 

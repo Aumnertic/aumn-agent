@@ -44,6 +44,89 @@ pub(crate) struct Reminders {
     pub reminders: Vec<CalReminder>,
 }
 
+/// Todo fields introduced in Calx 3.0 that older Calx 1.x servers reject under `deny_unknown_fields`.
+pub const CALX3_TODO_FIELDS: &[&str] = &[
+    "important",
+    "urgent",
+    "size",
+    "difficulty",
+    "repeat_rule",
+    "inferred_fields",
+];
+
+/// Todo attributes that may be recorded in `inferred_fields`.
+pub const INFERABLE_TODO_FIELDS: &[&str] = &[
+    "important",
+    "urgent",
+    "size",
+    "difficulty",
+    "repeat_rule",
+];
+
+/// Validate a Calx 3.0 todo `size` value (`"short"` | `"medium"` | `"long"`).
+pub fn validate_todo_size(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    ensure!(
+        matches!(trimmed, "short" | "medium" | "long"),
+        "size must be one of short, medium, long"
+    );
+    Ok(trimmed.to_owned())
+}
+
+/// Validate a Calx 3.0 todo `difficulty` value (`"easy"` | `"hard"`).
+pub fn validate_todo_difficulty(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    ensure!(
+        matches!(trimmed, "easy" | "hard"),
+        "difficulty must be one of easy, hard"
+    );
+    Ok(trimmed.to_owned())
+}
+
+/// Validate and canonicalize a Calx 3.0 `repeat_rule`.
+pub fn canonicalize_repeat_rule(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if matches!(
+        trimmed,
+        "daily" | "weekdays" | "weekends" | "workdays" | "offdays"
+    ) {
+        return Ok(trimmed.to_owned());
+    }
+    if trimmed.starts_with('[') {
+        let mut days: Vec<i64> = serde_json::from_str(trimmed).map_err(|_| {
+            anyhow::anyhow!(
+                "repeat_rule must be daily, weekdays, weekends, workdays, offdays, or a non-empty JSON array of ISO weekdays 1..=7"
+            )
+        })?;
+        ensure!(
+            !days.is_empty() && days.iter().all(|&d| (1..=7).contains(&d)),
+            "custom repeat_rule must be a non-empty JSON array of ISO weekdays 1..=7"
+        );
+        days.sort_unstable();
+        days.dedup();
+        return Ok(serde_json::to_string(&days)?);
+    }
+    anyhow::bail!(
+        "repeat_rule must be daily, weekdays, weekends, workdays, offdays, or a non-empty JSON array of ISO weekdays 1..=7"
+    )
+}
+
+/// Validate, deduplicate, and canonically sort `inferred_fields`.
+pub fn canonicalize_inferred_fields(fields: &[String]) -> Result<Vec<String>> {
+    let mut out = Vec::with_capacity(fields.len());
+    for raw in fields {
+        let trimmed = raw.trim();
+        ensure!(
+            INFERABLE_TODO_FIELDS.contains(&trimmed),
+            "unknown inferred_fields entry `{trimmed}`; expected one of important, urgent, size, difficulty, repeat_rule"
+        );
+        out.push(trimmed.to_owned());
+    }
+    out.sort();
+    out.dedup();
+    Ok(out)
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct CalTodo {
     pub id: String,
@@ -66,6 +149,22 @@ pub struct CalTodo {
     pub tracked_item_id: Option<String>,
     #[serde(default = "default_priority")]
     pub priority: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub important: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub urgent: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub difficulty: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repeat_rule: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_done_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_skipped_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inferred_fields: Option<Vec<String>>,
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completed_at_ms: Option<i64>,
@@ -866,11 +965,12 @@ impl CalClient {
     }
 
     pub async fn add_todo(&self, body: &Value) -> Result<CalTodo> {
-        self.call(Method::POST, "/v1/todos", Some(body), None).await
+        self.call_todo_with_calx1_fallback(Method::POST, "/v1/todos", body)
+            .await
     }
 
     pub async fn propose_todo(&self, body: &Value) -> Result<CalTodo> {
-        self.call(Method::POST, "/v1/todos/proposals", Some(body), None)
+        self.call_todo_with_calx1_fallback(Method::POST, "/v1/todos/proposals", body)
             .await
     }
 
@@ -908,8 +1008,74 @@ impl CalClient {
             obj.insert("version".into(), json!(version));
         }
         let path = format!("/v1/todos/{}", url_encode(todo_id));
-        self.call(Method::PATCH, &path, Some(&patch_fields), None)
+        self.call_todo_with_calx1_fallback(Method::PATCH, &path, &patch_fields)
             .await
+    }
+
+    pub async fn daily_done_todo(
+        &self,
+        todo_id: &str,
+        version: Option<i64>,
+        done: bool,
+        date: Option<&str>,
+    ) -> Result<CalTodo> {
+        let mut body = json!({ "done": done });
+        if let Some(v) = version {
+            body["version"] = json!(v);
+        }
+        if let Some(d) = date.map(str::trim).filter(|s| !s.is_empty()) {
+            body["date"] = json!(d);
+        }
+        let path = format!("/v1/todos/{}/daily-done", url_encode(todo_id));
+        self.call(Method::POST, &path, Some(&body), None).await
+    }
+
+    pub async fn daily_skip_todo(
+        &self,
+        todo_id: &str,
+        version: Option<i64>,
+        skip: bool,
+        date: Option<&str>,
+    ) -> Result<CalTodo> {
+        let mut body = json!({ "skip": skip });
+        if let Some(v) = version {
+            body["version"] = json!(v);
+        }
+        if let Some(d) = date.map(str::trim).filter(|s| !s.is_empty()) {
+            body["date"] = json!(d);
+        }
+        let path = format!("/v1/todos/{}/daily-skip", url_encode(todo_id));
+        self.call(Method::POST, &path, Some(&body), None).await
+    }
+
+    pub async fn flow(&self, date: Option<&str>) -> Result<Value> {
+        let path = match date.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(d) => format!("/v1/flow?date={}", url_encode(d)),
+            None => "/v1/flow".to_string(),
+        };
+        self.call_json(Method::GET, &path, None).await
+    }
+
+    async fn call_todo_with_calx1_fallback(
+        &self,
+        method: Method,
+        path: &str,
+        body: &Value,
+    ) -> Result<CalTodo> {
+        match self.call(method.clone(), path, Some(body), None).await {
+            Ok(todo) => Ok(todo),
+            Err(err) if is_calx3_unknown_field_error(&err) => {
+                let Some(fallback_body) = strip_calx3_todo_fields(body) else {
+                    return Err(err);
+                };
+                tracing::debug!(
+                    %path,
+                    "aumn-cal rejected Calx 3.0 todo fields; retrying without 3.0 fields for Calx 1.x compatibility"
+                );
+                self.call(method, path, Some(&fallback_body), None).await
+            }
+            Err(err) => Err(err),
+        }
     }
 
     pub async fn list_goals(
@@ -1171,4 +1337,32 @@ pub(crate) fn extract_goal_id_from_refs(refs: &[String]) -> Option<&str> {
         .find_map(|r| r.trim().strip_prefix("goal:"))
         .map(str::trim)
         .filter(|s| !s.is_empty())
+}
+
+fn is_calx3_unknown_field_error(err: &anyhow::Error) -> bool {
+    let Some(http_err) = err.downcast_ref::<ServiceHttpError>() else {
+        return false;
+    };
+    if http_err.status != reqwest::StatusCode::BAD_REQUEST {
+        return false;
+    }
+    let lower = http_err.body.to_ascii_lowercase();
+    CALX3_TODO_FIELDS.iter().any(|field| {
+        lower.contains(&format!("unknown field `{field}`"))
+            || lower.contains(&format!("unknown field \"{field}\""))
+            || lower.contains(&format!("unknown field '{field}'"))
+            || lower.contains(&format!("unknown field {field}"))
+    })
+}
+
+fn strip_calx3_todo_fields(body: &Value) -> Option<Value> {
+    let obj = body.as_object()?;
+    let mut stripped = obj.clone();
+    let mut removed = false;
+    for field in CALX3_TODO_FIELDS {
+        if stripped.remove(*field).is_some() {
+            removed = true;
+        }
+    }
+    removed.then_some(Value::Object(stripped))
 }

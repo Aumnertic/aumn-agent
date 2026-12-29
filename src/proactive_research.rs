@@ -125,6 +125,24 @@ pub struct CalProactiveArgs {
     pub progress_pct: Option<i64>,
     #[serde(default)]
     pub priority: Option<i64>,
+    /// Whether the Todo matters for medium/long-term outcomes. If inferred, include `"important"` in `inferred_fields`.
+    #[serde(default)]
+    pub important: Option<bool>,
+    /// Whether the Todo is time-sensitive or has a near deadline. If inferred, include `"urgent"` in `inferred_fields`.
+    #[serde(default)]
+    pub urgent: Option<bool>,
+    /// Order-of-magnitude effort scale (not a timer): `"short"` = minutes-scale (分钟级), `"medium"` = hours-scale (小时级), `"long"` = days-scale (天级). If inferred, include `"size"` in `inferred_fields`.
+    #[serde(default)]
+    pub size: Option<String>,
+    /// Cognitive load: `"easy"` | `"hard"`. If inferred, include `"difficulty"` in `inferred_fields`.
+    #[serde(default)]
+    pub difficulty: Option<String>,
+    /// Recurrence rule: `"daily"` | `"weekdays"` | `"weekends"` | `"workdays"` | `"offdays"` or ISO weekday JSON array like `"[1,3,5]"`. Pass `""` on `update_todo` to clear.
+    #[serde(default)]
+    pub repeat_rule: Option<String>,
+    /// Field names from `["important","urgent","size","difficulty","repeat_rule"]` inferred from context rather than stated explicitly.
+    #[serde(default)]
+    pub inferred_fields: Option<Vec<String>>,
     #[serde(default)]
     pub milestones: Option<Vec<Value>>,
     #[serde(default)]
@@ -151,7 +169,7 @@ impl Tool for CalProactiveTool {
     type Error = AgentToolError;
 
     fn description(&self) -> String {
-        "Read agenda/events/goals/todos or constructively create/update Goals, Todos, and tentative calendar event proposals in aumn-cal (no destructive deletes)."
+        "Read agenda/events/goals/todos or constructively create/update Goals, Todos (with 4D attributes important/urgent/size/difficulty, repeat_rule, and inferred_fields for model-inferred fields), and tentative calendar event proposals in aumn-cal (no destructive deletes)."
             .into()
     }
 
@@ -302,6 +320,29 @@ impl CalProactiveTool {
                 if let Some(p) = args.priority {
                     body["priority"] = json!(p);
                 }
+                if let Some(v) = args.important {
+                    body["important"] = json!(v);
+                }
+                if let Some(v) = args.urgent {
+                    body["urgent"] = json!(v);
+                }
+                if let Some(v) = args.size.as_deref() {
+                    body["size"] = json!(crate::cal_client::validate_todo_size(v)?);
+                }
+                if let Some(v) = args.difficulty.as_deref() {
+                    body["difficulty"] = json!(crate::cal_client::validate_todo_difficulty(v)?);
+                }
+                if let Some(v) = args.repeat_rule.as_deref().map(str::trim)
+                    && !v.is_empty()
+                {
+                    body["repeat_rule"] = json!(crate::cal_client::canonicalize_repeat_rule(v)?);
+                }
+                if let Some(fields) = &args.inferred_fields {
+                    let canon = crate::cal_client::canonicalize_inferred_fields(fields)?;
+                    if !canon.is_empty() {
+                        body["inferred_fields"] = json!(canon);
+                    }
+                }
                 let todo = if args.op.trim() == "propose_todo" {
                     self.cal.propose_todo(&body).await?
                 } else {
@@ -328,6 +369,38 @@ impl CalProactiveTool {
                 }
                 if let Some(gid) = args.goal_id {
                     patch.insert("goal_id".into(), json!(gid));
+                }
+                if let Some(v) = args.important {
+                    patch.insert("important".into(), json!(v));
+                }
+                if let Some(v) = args.urgent {
+                    patch.insert("urgent".into(), json!(v));
+                }
+                if let Some(v) = args.size.as_deref() {
+                    patch.insert("size".into(), json!(crate::cal_client::validate_todo_size(v)?));
+                }
+                if let Some(v) = args.difficulty.as_deref() {
+                    patch.insert(
+                        "difficulty".into(),
+                        json!(crate::cal_client::validate_todo_difficulty(v)?),
+                    );
+                }
+                if let Some(v) = args.repeat_rule.as_deref() {
+                    let raw = v.trim();
+                    if raw.is_empty() {
+                        patch.insert("repeat_rule".into(), Value::Null);
+                    } else {
+                        patch.insert(
+                            "repeat_rule".into(),
+                            json!(crate::cal_client::canonicalize_repeat_rule(raw)?),
+                        );
+                    }
+                }
+                if let Some(fields) = &args.inferred_fields {
+                    patch.insert(
+                        "inferred_fields".into(),
+                        json!(crate::cal_client::canonicalize_inferred_fields(fields)?),
+                    );
                 }
                 let updated = self.cal.patch_todo(tid, Value::Object(patch), None).await?;
                 Ok(json!({ "todo": updated }))
