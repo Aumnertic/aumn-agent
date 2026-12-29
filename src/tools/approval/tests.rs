@@ -401,3 +401,135 @@ Read sample
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn approval_falls_back_on_primary_outage_and_never_bypasses_denial() -> Result<()> {
+    use axum::{http::StatusCode, response::IntoResponse};
+
+    let primary_hits = Arc::new(AtomicUsize::new(0));
+    let primary_mode = Arc::new(AtomicUsize::new(0)); // 0 = 429, 1 = explicit deny
+    let primary_app = Router::new()
+        .route(
+            "/v1beta/models/{model}",
+            post({
+                let primary_hits = Arc::clone(&primary_hits);
+                let primary_mode = Arc::clone(&primary_mode);
+                move || {
+                    let primary_hits = Arc::clone(&primary_hits);
+                    let primary_mode = Arc::clone(&primary_mode);
+                    async move {
+                        primary_hits.fetch_add(1, Ordering::SeqCst);
+                        if primary_mode.load(Ordering::SeqCst) == 0 {
+                            (
+                                StatusCode::TOO_MANY_REQUESTS,
+                                Json(json!({"error":{"code":429,"message":"quota exceeded"}})),
+                            )
+                                .into_response()
+                        } else {
+                            Json(json!({
+                                "candidates": [{
+                                    "content": {
+                                        "role": "model",
+                                        "parts": [{"text": r#"{"allow":false,"reason":"越权删除"}"#}]
+                                    },
+                                    "finishReason": "STOP"
+                                }]
+                            }))
+                            .into_response()
+                        }
+                    }
+                }
+            }),
+        );
+    let primary_sock = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let primary_addr = primary_sock.local_addr()?;
+    tokio::spawn(async move { axum::serve(primary_sock, primary_app).await.unwrap() });
+
+    let fallback_hits = Arc::new(AtomicUsize::new(0));
+    let fallback_app = Router::new().route(
+        "/chat/completions",
+        post({
+            let fallback_hits = Arc::clone(&fallback_hits);
+            move || {
+                let fallback_hits = Arc::clone(&fallback_hits);
+                async move {
+                    fallback_hits.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({
+                        "id": "chatcmpl-test",
+                        "object": "chat.completion",
+                        "created": 0,
+                        "model": "deepseek-flash",
+                        "choices": [{
+                            "index": 0,
+                            "message": {
+                                "role": "assistant",
+                                "content": r#"{"allow":true,"reason":"清理临时探针文件"}"#
+                            },
+                            "finish_reason": "stop"
+                        }]
+                    }))
+                }
+            }
+        }),
+    );
+    let fallback_sock = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let fallback_addr = fallback_sock.local_addr()?;
+    tokio::spawn(async move { axum::serve(fallback_sock, fallback_app).await.unwrap() });
+
+    let temp = tempfile::tempdir()?;
+    let store = Store::open(&temp.path().join("agent.db"))?;
+    store.enqueue_inbound_update(&inbound(1, "帮我清理临时文件"))?;
+
+    let mut cfg = AgentConfig::default();
+    cfg.models.main.provider = "gemini".into();
+    cfg.models.main.model = "gemini-3.8-flash".into();
+    cfg.models.main.api_base_url = format!("http://{primary_addr}");
+    cfg.models.main.api_key = Some("primary-fixture".into());
+    cfg.models.worker.provider = "main".into();
+
+    let mut fb = cfg.models.main.clone();
+    fb.provider = "deepseek".into();
+    fb.model = "deepseek-flash".into();
+    fb.api_base_url = format!("http://{fallback_addr}");
+    fb.api_key = Some("fallback-fixture".into());
+    cfg.models.main_fallback = Some(fb);
+
+    let turn = ReviewTurn::new(
+        ModelRegistry::new(cfg.clone()),
+        &store,
+        Some(("telegram", 1)),
+        Arc::new(WorkspacePolicy::foreground(&cfg, MainMode::WorkspaceWrite)),
+        "帮我清理临时文件",
+        "chat",
+    )?;
+    let action = json!({"command": "rm -f _probe", "cwd": temp.path()});
+
+    // 1. Primary returns 429 -> automatically falls back to main_fallback and allows.
+    let Decision::Execute(_) = call(&turn, 0).review(action.clone()).await? else {
+        panic!("expected fallback allow when primary returns 429");
+    };
+    assert_eq!(primary_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(fallback_hits.load(Ordering::SeqCst), 1);
+
+    // 2. When turn is already on fallback and worker inherits main, skip primary directly.
+    let Decision::Execute(_) = call(&turn, 1)
+        .prefer_fallback(true)
+        .review(action.clone())
+        .await?
+    else {
+        panic!("expected prefer_fallback allow");
+    };
+    assert_eq!(primary_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(fallback_hits.load(Ordering::SeqCst), 2);
+
+    // 3. Explicit deny from primary MUST NOT fall back to main_fallback.
+    primary_mode.store(1, Ordering::SeqCst);
+    let Decision::Return(denied) = call(&turn, 2).review(action).await? else {
+        panic!("expected primary denial to be honored without fallback");
+    };
+    assert_eq!(denied["approval"], "denied");
+    assert_eq!(primary_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(fallback_hits.load(Ordering::SeqCst), 2);
+
+    Ok(())
+}
